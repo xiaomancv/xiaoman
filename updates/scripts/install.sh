@@ -16,7 +16,8 @@ MAGPIE_PORT_BASE="${MAGPIE_PORT:-4430}"
 BIND_HOST="${XIAOMAN_BIND_HOST:-0.0.0.0}"
 SERVICE_USER="${XIAOMAN_USER:-root}"
 AUTO_START="${XIAOMAN_AUTOSTART:-1}"
-UPDATE_URL="${XIAOMAN_UPDATE_URL:-}"
+DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates"
+UPDATE_URL="${XIAOMAN_UPDATE_URL:-$DEFAULT_UPDATE_URL}"
 
 log() { echo "[xiaoman] $*"; }
 die() { echo "[xiaoman] 错误：$*" >&2; exit 1; }
@@ -156,7 +157,7 @@ touch "$APP_DIR/.xiaoman-installed"
 if [ ! -s "$DATA_ROOT/update.conf" ]; then
   cat > "$DATA_ROOT/update.conf" <<EOF
 # 小满热更新源：一个目录 URL，里面放 manifest.json 和增量包
-XIAOMAN_UPDATE_URL="${UPDATE_URL:-https://UPDATE_HOST/xiaoman-updates/}"
+XIAOMAN_UPDATE_URL="${UPDATE_URL:-$DEFAULT_UPDATE_URL}"
 # 大文件（内核/magpie）从 GitHub Releases 下载慢时，按顺序尝试这些镜像前缀（空格分隔）
 XIAOMAN_MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
 EOF

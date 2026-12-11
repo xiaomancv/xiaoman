@@ -1,12 +1,7 @@
 {
   "version": "20261211.1",
-  "generated": "2026-12-11T06:21:19Z",
+  "generated": "2026-12-11T06:59:42Z",
   "files": [
-    {
-      "path": "VERSION",
-      "sha256": "6484704e68b7628808d5aec29d04c762727a948353571a436f085e7d9bd7a826",
-      "size": 11
-    },
     {
       "path": "bin/magpie",
       "sha256": "0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731",
@@ -34,8 +29,8 @@
     },
     {
       "path": "gateway/auth-gateway.js",
-      "sha256": "36f64a81a430f4e6df560592dc626e74d2ac49c2f0c7aa553cebfb66e9189172",
-      "size": 76780
+      "sha256": "07fd746900d885515bc272ee08d4806b1d8229c32037dced8aa5500e890a1a82",
+      "size": 76947
     },
     {
       "path": "scripts/docker-entrypoint.sh",
@@ -44,18 +39,23 @@
     },
     {
       "path": "scripts/install.sh",
-      "sha256": "f32563d1b0273d8cc131d3333af8ccfb19bba5dcf36e2bd475ae6990285a4eca",
-      "size": 10780
+      "sha256": "d77d9aa7cd0407db7a2da2575f53155e50338fdba9260df322a2a955873731df",
+      "size": 10957
     },
     {
       "path": "scripts/make-manifest.sh",
-      "sha256": "80053f8fd2058fcca08cf9bf3bcb658d0c646a54460a1f0f683e2919f627cfce",
-      "size": 1496
+      "sha256": "3d44f3487cdd4622217dfc5821d4b7e4af8a3c00365a0ca56680e1558a5201ab",
+      "size": 2298
     },
     {
       "path": "scripts/update.sh",
-      "sha256": "eedbf31dab6c239fc2627ba70ee5ba7247f5d0571495925f560ee55fc3e572d7",
-      "size": 7876
+      "sha256": "66411d5c4c1e455347ae26b8d7a17ef80c4db28dc32180aef01d0b9943a4bc6c",
+      "size": 10192
+    },
+    {
+      "path": "VERSION",
+      "sha256": "6484704e68b7628808d5aec29d04c762727a948353571a436f085e7d9bd7a826",
+      "size": 11
     },
     {
       "path": "web/_app/assets/app.js",

@@ -784,9 +784,14 @@ async function handleUpdateApi(req, res, action) {
 
 // ---------- 小满插件市场（发现/导入/卸载，代浏览器下载落盘） ----------
 const MARKET_SOURCE_FILE = path.join(DATA_DIR, "market-source.json");
+const DEFAULT_MARKET_SOURCE = process.env.XIAOMAN_MARKET_SOURCE_URL ||
+  "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json";
 
 function readMarketSource() {
-  try { return String(JSON.parse(fs.readFileSync(MARKET_SOURCE_FILE, "utf8")).url || ""); } catch { return ""; }
+  try {
+    const saved = String(JSON.parse(fs.readFileSync(MARKET_SOURCE_FILE, "utf8")).url || "").trim();
+    return saved || DEFAULT_MARKET_SOURCE;
+  } catch { return DEFAULT_MARKET_SOURCE; }
 }
 function writeMarketSource(url) {
   fs.writeFileSync(MARKET_SOURCE_FILE, JSON.stringify({ url }), { mode: 0o600 });

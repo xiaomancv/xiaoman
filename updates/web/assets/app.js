@@ -498,17 +498,15 @@ function modelOptionLabel(value) {
 
 function modelDisplayName(entry) {
   const [value, , display] = entry;
-  if (display) return display;
-  return modelOptionLabel(value);
+  if (display && display !== value && display !== "default" && display !== "custom") return display;
+  const parts = String(value || "").split(".");
+  if (parts.length >= 3) return `${parts[1]}/${parts.slice(2).join(".")}`;
+  return parts[parts.length - 1] || String(value || "");
 }
 
 function renderModelOptions() {
   const current = state.modelProvider;
-  const currentKnown = state.modelOptions.find(([value]) => value === current);
-  const currentOption = current && !currentKnown
-    ? `<option value="${escapeHtml(current)}" selected>${escapeHtml(modelOptionLabel(current))}（未勾选）</option>`
-    : "";
-  if (!state.modelOptions.length) return currentOption || `<option value="">暂无模型</option>`;
+  if (!state.modelOptions.length) return `<option value="">暂无模型</option>`;
   const seen = new Set();
   const rows = [];
   for (const entry of state.modelOptions) {
@@ -519,9 +517,9 @@ function renderModelOptions() {
     const isMagpie = modelGroup(`${value} ${uri}`) === "magpie";
     const label = isMagpie ? `${name || value}（路由组）` : name;
     const title = [name, value, uri].filter(Boolean).join(" · ");
-    rows.push(`<option value="${escapeHtml(value)}" title="${escapeHtml(title)}" ${value === state.modelProvider ? "selected" : ""}>${escapeHtml(label)}</option>`);
+    rows.push(`<option value="${escapeHtml(value)}" title="${escapeHtml(title)}" ${value === current ? "selected" : ""}>${escapeHtml(label)}</option>`);
   }
-  return currentOption + (rows.join("") || `<option value="">暂无模型</option>`);
+  return rows.join("") || `<option value="">暂无模型</option>`;
 }
 
 async function loadChatSettings() {
@@ -531,23 +529,24 @@ async function loadChatSettings() {
   const currentProvider = String(chat.provider || status.current || "");
   const checked = Array.isArray(status.checked) ? status.checked : [];
   const checkedSet = new Set(checked);
-  const withChecked = (value) => checkedSet.size === 0 || checkedSet.has(value) || value === currentProvider;
   const options = new Map();
   for (const item of status.custom || []) {
     if (!item || !item.value) continue;
-    options.set(item.value, { uri: String(item.uri || ""), model: String(item.model || "") });
+    const value = String(item.value);
+    const model = String(item.model || "");
+    if (!model || model === "default" || model === "custom") continue;
+    if (checkedSet.size && !checkedSet.has(value) && value !== currentProvider) continue;
+    options.set(value, { uri: String(item.uri || ""), model });
   }
   for (const group of status.groups || []) {
     if (!group || !group.provider) continue;
-    options.set(group.provider, { uri: "magpie://" + (group.id || ""), model: String(group.name || group.id || "") });
+    const value = String(group.provider);
+    if (checkedSet.size && !checkedSet.has(value) && value !== currentProvider) continue;
+    options.set(value, { uri: "magpie://" + (group.id || ""), model: String(group.name || group.id || "") });
   }
   state.modelOptions = [...options.entries()]
     .map(([value, info]) => [value, info.uri, info.model])
-    .filter(([value]) => withChecked(value))
     .sort((a, b) => a[0].localeCompare(b[0]));
-  if (currentProvider && !state.modelOptions.some(([value]) => value === currentProvider)) {
-    state.modelOptions.unshift([currentProvider, "", ""]);
-  }
   const thinkingLevel = String(chat.thinking_level || "");
   const autonomyLevel = String(chat.autonomy_level || chat.autonomy_agent || "");
   state.modelProvider = String(currentProvider || state.modelOptions[0]?.[0] || "");
@@ -1593,6 +1592,7 @@ async function renderPlugins() {
 
 async function renderPluginInstalled(box, data) {
   const qq = await loadQQChannel().catch(() => null);
+  const showQQ = Boolean(qq && qq.compiled);
   const qqError = qq ? "" : "读取渠道失败";
   const enabled = Boolean(data.plugins_enabled);
   const wasm = Boolean(data.wasm_plugins_available);
@@ -1606,6 +1606,7 @@ async function renderPluginInstalled(box, data) {
       <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
       <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
     </div>
+    ${showQQ ? `
     <div class="card" style="margin-top:14px">
       <div class="card-title">QQ 机器人</div>
       <div class="list">
@@ -1615,7 +1616,6 @@ async function renderPluginInstalled(box, data) {
           <span class="tag ${qq?.enabled ? "on" : "off"}">${qq?.enabled ? "已启用" : "未启用"}</span>
         </div>
       </div>
-      ${qq && !qq.compiled ? `<div class="error" style="margin-top:10px">这个预编译二进制没有包含 QQ 适配器（上游 <code>channel-qq</code> 是独立 feature，不在默认渠道包里）。下面填写的配置会正常保存，但必须换一个带 <code>--features channel-qq</code> 编译的二进制才会真正连上 QQ。</div>` : ""}
       ${qqError ? `<div class="error" style="margin-top:10px">${escapeHtml(qqError)}</div>` : ""}
       <form id="qq-form" style="margin-top:14px">
         <div class="field">
@@ -1635,7 +1635,7 @@ async function renderPluginInstalled(box, data) {
           <span class="muted" id="qq-status"></span>
         </div>
       </form>
-    </div>
+    </div>` : ""}
     <div class="card" style="margin-top:14px">
       <div class="card-title">插件目录</div>
       <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
@@ -1712,27 +1712,23 @@ async function renderPluginMarket(box, localData) {
   const installedNames = new Set(installed.map((p) => String(p.name || p.alias || "")));
   const items = (catalog && Array.isArray(catalog.plugins) ? catalog.plugins : []).filter((p) => p && p.url);
   box.innerHTML = `
-    ${catalogError ? `<div class="error">读取市场清单失败：${escapeHtml(catalogError)}${source ? "" : "（还没配置市场源，先在下面填地址）"}</div>` : ""}
+    ${catalogError ? `<div class="error">读取市场清单失败：${escapeHtml(catalogError)}</div>` : ""}
     ${catalog && !items.length ? `<div class="empty">市场清单里还没有插件</div>` : ""}
     <div class="card">
       <div class="card-title">导入插件</div>
-      <div class="muted">填插件包的 HTTP(S) 地址或服务器本机路径（.wasm 文件），可选填 SHA256 校验值。装完自动重载。</div>
-      <form id="plugin-import-form" style="margin-top:10px">
-        <div class="field"><label for="plugin-import-url">插件地址</label><input id="plugin-import-url" type="text" placeholder="https://…/my-plugin.wasm 或 /root/my-plugin.wasm" autocomplete="off"></div>
-        <div class="field"><label for="plugin-import-sha">SHA256（可选，用于校验完整性）</label><input id="plugin-import-sha" type="text" placeholder="64 位十六进制，留空跳过校验" autocomplete="off"></div>
-        <div style="display:flex;gap:10px;align-items:center">
-          <button class="btn primary" type="submit" id="plugin-import-btn">导入安装</button>
-          <span class="muted" id="plugin-import-msg">${escapeHtml(marketState.msg)}</span>
-        </div>
-      </form>
+      <div class="muted">从插件包地址安装，装完自动重载。</div>
+      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
+        <button class="btn primary" id="plugin-import-open">导入安装</button>
+        <span class="muted" id="plugin-import-msg">${escapeHtml(marketState.msg)}</span>
+      </div>
     </div>
     <div class="card" style="margin-top:14px">
       <div class="card-title">市场源</div>
-      <div class="muted">指向清单 manifest.json 的 HTTP(S) 地址。仓库建好后把地址填在这里并保存。</div>
-      <div class="field" style="margin-top:10px"><label for="market-source-input">市场源地址</label><input id="market-source-input" type="text" value="${escapeHtml(source)}" placeholder="https://raw.githubusercontent.com/你/仓库/main/manifest.json" autocomplete="off"></div>
+      <div class="muted">官方仓库地址已默认配置，切换到其他清单时才需要修改。</div>
+      <div class="field" style="margin-top:10px"><label for="market-source-input">市场源地址</label><input id="market-source-input" type="text" value="${escapeHtml(source)}" placeholder="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json" autocomplete="off"></div>
       <div style="display:flex;gap:10px;align-items:center">
         <button class="btn" id="market-source-save">保存市场源</button>
-        <span class="muted">${source ? escapeHtml(source) : "未配置"}</span>
+        <span class="muted">${source ? escapeHtml(source) : "使用默认官方源"}</span>
       </div>
     </div>
     <div class="card" style="margin-top:14px">
@@ -1751,25 +1747,48 @@ async function renderPluginMarket(box, localData) {
         `).join("") || `<div class="empty">${catalog ? "市场清单为空" : "配置市场源后这里会列出可安装的插件"}</div>`}
       </div>
     </div>`;
-  const importForm = document.getElementById("plugin-import-form");
-  importForm.onsubmit = async (event) => {
-    event.preventDefault();
-    const url = document.getElementById("plugin-import-url").value.trim();
-    const sha = document.getElementById("plugin-import-sha").value.trim();
-    const msg = document.getElementById("plugin-import-msg");
-    const btn = document.getElementById("plugin-import-btn");
-    if (!url) { msg.textContent = "先填插件地址"; return; }
-    if (sha && !/^[0-9a-fA-F]{64}$/.test(sha)) { msg.textContent = "SHA256 要 64 位十六进制"; return; }
-    btn.disabled = true;
-    msg.textContent = "正在下载安装…";
-    try {
-      const r = await api("/auth/market/import", { method: "POST", body: JSON.stringify({ url, sha256: sha }) });
-      msg.textContent = `已安装 ${r.file || ""}，正在重载…`;
-      setTimeout(() => renderApp(), 1200);
-    } catch (error) {
-      msg.textContent = `导入失败：${error.message}`;
-      btn.disabled = false;
-    }
+  document.getElementById("plugin-import-open").onclick = () => {
+    document.getElementById("msg-full-overlay")?.remove();
+    const overlay = document.createElement("div");
+    overlay.className = "msg-full-overlay";
+    overlay.id = "msg-full-overlay";
+    overlay.innerHTML = `
+      <div class="msg-full" style="max-width:560px">
+        <div class="msg-full-head"><span>导入插件</span><button class="btn" id="plugin-import-close">关闭</button></div>
+        <form class="msg-full-body" id="plugin-import-form" style="white-space:normal">
+          <div class="field"><label for="plugin-import-url">插件地址</label><input id="plugin-import-url" type="text" placeholder="https://…/my-plugin.wasm 或 /root/my-plugin.wasm" autocomplete="off"></div>
+          <div class="field"><label for="plugin-import-sha">SHA256（可选，用于校验完整性）</label><input id="plugin-import-sha" type="text" placeholder="64 位十六进制，留空跳过校验" autocomplete="off"></div>
+          <div class="muted">填插件包的 HTTP(S) 地址或服务器本机路径（.wasm 文件），可选填 SHA256 校验值。</div>
+          <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
+            <button class="btn primary" type="submit" id="plugin-import-btn">确认导入</button>
+            <span class="muted" id="plugin-import-modal-msg"></span>
+          </div>
+        </form>
+      </div>`;
+    document.body.appendChild(overlay);
+    document.getElementById("plugin-import-close").onclick = () => overlay.remove();
+    overlay.onclick = (event) => { if (event.target === overlay) overlay.remove(); };
+    const form = document.getElementById("plugin-import-form");
+    form.onsubmit = async (event) => {
+      event.preventDefault();
+      const url = document.getElementById("plugin-import-url").value.trim();
+      const sha = document.getElementById("plugin-import-sha").value.trim();
+      const msg = document.getElementById("plugin-import-modal-msg");
+      const btn = document.getElementById("plugin-import-btn");
+      if (!url) { msg.textContent = "先填插件地址"; return; }
+      if (sha && !/^[0-9a-fA-F]{64}$/.test(sha)) { msg.textContent = "SHA256 要 64 位十六进制"; return; }
+      btn.disabled = true;
+      msg.textContent = "正在下载安装…";
+      try {
+        const r = await api("/auth/market/import", { method: "POST", body: JSON.stringify({ url, sha256: sha }) });
+        msg.textContent = `已安装 ${r.file || ""}，正在重载…`;
+        marketState.msg = msg.textContent;
+        setTimeout(() => { overlay.remove(); renderApp(); }, 1200);
+      } catch (error) {
+        msg.textContent = `导入失败：${error.message}`;
+        btn.disabled = false;
+      }
+    };
   };
   document.getElementById("market-source-save").onclick = async () => {
     const input = document.getElementById("market-source-input");

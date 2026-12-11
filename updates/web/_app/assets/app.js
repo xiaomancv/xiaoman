@@ -110,6 +110,8 @@ async function loadMagpieSources(setOutput, backup) {
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   const isForm = options.body instanceof FormData;
+  const isObjectBody = options.body && !isForm && typeof options.body === "object" && !(options.body instanceof ArrayBuffer) && !ArrayBuffer.isView(options.body);
+  if (isObjectBody) options = { ...options, body: JSON.stringify(options.body) };
   if (options.body && !isForm && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin" });
   const text = await response.text();

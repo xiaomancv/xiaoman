@@ -58,7 +58,7 @@ fetch() {
     cands=("$rel")
   else
     [ -n "$src" ] && [ "$src" != "https://UPDATE_HOST/xiaoman-updates/" ] || return 2
-    if [[ "$src" =~ ^https?:// ]]; then cands=("${src%/}/$rel"); else cands=("${src%/}/$rel"); fi
+    cands+=("${src%/}/$rel")
   fi
   for u in "${XM_MIRROR_PREFIXES[@]}"; do
     [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
@@ -141,12 +141,12 @@ case "$ACTION" in
       [ -n "$rel" ] || continue
       case "$rel" in /*|*..*) die "非法路径：$rel";; esac
       # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
-      if [ -n "$furl" ]; then SAVED_MIRRORS=("${XM_MIRROR_PREFIXES[@]}"); XM_MIRROR_PREFIXES=(${mirrors//,/ } "${SAVED_MIRRORS[@]}")
-        fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"
-        XM_MIRROR_PREFIXES=("${SAVED_MIRRORS[@]}")
-      else
-        fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"
-      fi
+      # 条目自带 mirrors（如 GitHub Releases 的镜像前缀）时优先插到候选最前
+      SAVED_MIRRORS=("${XM_MIRROR_PREFIXES[@]}")
+      [ -n "$mirrors" ] && XM_MIRROR_PREFIXES=(${mirrors//,/ } "${SAVED_MIRRORS[@]}")
+      if [ -n "$furl" ]; then fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"
+      else fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"; fi
+      XM_MIRROR_PREFIXES=("${SAVED_MIRRORS[@]}")
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
     done < "$TMP/filelist"

@@ -1,11 +1,10 @@
 {
   "version": "20261211.2",
-  "generated": "2026-12-11T08:08:08Z",
+  "generated": "2026-12-11T08:13:04Z",
   "files": [
     {"path":"VERSION","sha256":"27684edbf85c1746814024f1e39b99418b88f46da439b5a80b25f8c62194cf6d","size":10},
     {"path":"config.toml.example","sha256":"0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805","size":16755},
     {"path":"gateway/auth-gateway.js","sha256":"85abb990d0ec2717ce38c535bfdade8a0f3bbf462056217dc5f9916427e6e73b","size":77184},
-    {"path":"gateway/auth-gateway.js.bak-20261211-ui","sha256":"07fd746900d885515bc272ee08d4806b1d8229c32037dced8aa5500e890a1a82","size":76947},
     {"path":"scripts/docker-entrypoint.sh","sha256":"8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b","size":2468},
     {"path":"scripts/install.sh","sha256":"d77d9aa7cd0407db7a2da2575f53155e50338fdba9260df322a2a955873731df","size":10957},
     {"path":"scripts/make-manifest.sh","sha256":"3d44f3487cdd4622217dfc5821d4b7e4af8a3c00365a0ca56680e1558a5201ab","size":2298},
@@ -14,12 +13,10 @@
     {"path":"web/_app/assets/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042},
     {"path":"web/_app/index.html","sha256":"cb31e06eee9b89598486b32b49a7d1841619878674a116fea0bbf52b7a52f9ac","size":376},
     {"path":"web/app.js","sha256":"2802c8070b5c98bf7e014a2b05315681b335f047e110a5eb76fae5632f0220c2","size":113533},
-    {"path":"web/app.js.bak-20261211-ui","sha256":"cb079abef591d48c8ee594864096830ecbb2ef6b06db02fb70a757020bfd0ade","size":112799},
     {"path":"web/assets/app.js","sha256":"2802c8070b5c98bf7e014a2b05315681b335f047e110a5eb76fae5632f0220c2","size":113533},
     {"path":"web/assets/index.html","sha256":"cb31e06eee9b89598486b32b49a7d1841619878674a116fea0bbf52b7a52f9ac","size":376},
     {"path":"web/assets/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042},
     {"path":"web/index.html","sha256":"cb31e06eee9b89598486b32b49a7d1841619878674a116fea0bbf52b7a52f9ac","size":376},
-    {"path":"web/index.html.bak-20261211-ui","sha256":"823b8390ed7a7778556aa1772d154c305434d18cecce97ec07fd502052add6b1","size":394},
     {"path":"web/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042}
   ]
 }

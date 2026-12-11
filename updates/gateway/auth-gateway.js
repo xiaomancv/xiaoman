@@ -1521,6 +1521,180 @@ async function handleModelsApi(req, res, action) {
   }
 }
 
+// ---------- Responses 协议适配代理 ----------
+// 少数第三方站点只提供 OpenAI Responses API（POST /v1/responses），而内核只会发
+// Chat Completions。这里把后者转成前者再转回来，内核无需改二进制。
+// 用法：控制台自定义模型接口地址填
+//   http://127.0.0.1:<网关端口>/model-proxy/<别名>?up=https%3A%2F%2Fopenminds.one%2Fv1
+// API Key 仍由内核放在 Authorization 头里带来，网关不另存、不落盘。
+function responsesText(value) {
+  if (value == null) return "";
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map((part) => responsesText(part)).join("");
+  if (typeof value === "object") {
+    if (typeof value.text === "string") return value.text;
+    if (typeof value.content !== "undefined") return responsesText(value.content);
+  }
+  return "";
+}
+
+function responsesRequestFromChat(body) {
+  const instructions = [];
+  const input = [];
+  for (const msg of Array.isArray(body.messages) ? body.messages : []) {
+    const text = responsesText(msg && msg.content);
+    const role = String((msg && msg.role) || "user");
+    if (role === "system" || role === "developer") { if (text) instructions.push(text); continue; }
+    if (role === "tool") continue;
+    input.push({ role: role === "assistant" ? "assistant" : "user", content: text });
+  }
+  const out = { model: String(body.model || ""), input };
+  if (instructions.length) out.instructions = instructions.join("\n");
+  if (Number.isFinite(body.max_tokens) && body.max_tokens > 0) out.max_output_tokens = body.max_tokens;
+  if (Number.isFinite(body.temperature)) out.temperature = body.temperature;
+  if (typeof body.stream_reasoning !== "undefined") out.stream_reasoning = Boolean(body.stream_reasoning);
+  out.store = false;
+  return out;
+}
+
+function responsesTextFromPayload(payload) {
+  let text = "";
+  for (const item of (payload && payload.output) || []) {
+    if (!item || item.type !== "message") continue;
+    for (const part of item.content || []) {
+      if (part && (part.type === "output_text" || typeof part.text === "string")) text += String(part.text || "");
+    }
+  }
+  if (!text && typeof payload?.output_text === "string") text = payload.output_text;
+  return text;
+}
+
+function responsesReasoningFromPayload(payload) {
+  let text = "";
+  for (const item of (payload && payload.output) || []) {
+    if (!item) continue;
+    for (const key of ["reasoning", "summary"]) {
+      const content = item[key];
+      if (Array.isArray(content)) {
+        for (const part of content) if (part && typeof part.text === "string") text += part.text;
+      } else if (typeof content === "string") text += content;
+    }
+  }
+  return text;
+}
+
+async function handleResponsesProxy(req, res, tail, upstream) {
+  const remote = String(req.socket && req.socket.remoteAddress || "");
+  if (remote && !/^(::1|::ffff:127\.0\.0\.1|127\.0\.0\.1)$/.test(remote)) {
+    return sendJson(res, 403, { error: "此端点只允许本机调用" });
+  }
+  let up;
+  try {
+    const u = new URL(String(upstream || ""));
+    if (!/^https?:$/.test(u.protocol)) throw new Error("协议无效");
+    up = u.href.replace(/\/+$/, "");
+  } catch {
+    return sendJson(res, 400, { error: "上游地址无效，检查 uri 里的 up 参数" });
+  }
+  const auth = String(req.headers.authorization || "");
+  if (!auth) return sendJson(res, 401, { error: "缺少 Authorization，控制台 API Key 未设置" });
+  let body;
+  try { body = await readJson(req); } catch (error) { return sendJson(res, 400, { error: error.message }); }
+  const payload = responsesRequestFromChat(body);
+  const stream = Boolean(body.stream);
+  if (stream) payload.stream = true;
+  const requestHeaders = {
+    "content-type": "application/json",
+    authorization: auth,
+    accept: stream ? "text/event-stream" : "application/json",
+    "user-agent": "xiaoman-responses-adapter/1.0",
+  };
+  let upstreamRes;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 300000);
+    upstreamRes = await fetch(`${up}/responses`, {
+      method: "POST", headers: requestHeaders, body: JSON.stringify(payload), signal: controller.signal,
+    });
+    req.on("close", () => controller.abort());
+    clearTimeout(timer);
+  } catch (error) {
+    return sendJson(res, 502, { error: `连接上游失败：${String(error && error.message || error)}` });
+  }
+  const requestId = String(body.model || "responses") + "-" + Date.now().toString(36);
+  const created = Math.floor(Date.now() / 1000);
+  if (!stream) {
+    const raw = await upstreamRes.text();
+    if (!upstreamRes.ok) {
+      let detail = raw.slice(0, 400);
+      try { const j = JSON.parse(raw); detail = String(j?.message || j?.error?.message || j?.error || detail); } catch {}
+      return sendJson(res, upstreamRes.status, { error: `上游返回 ${upstreamRes.status}：${detail}` });
+    }
+    let data;
+    try { data = JSON.parse(raw); } catch { return sendJson(res, 502, { error: "上游返回不是 JSON" }); }
+    const usage = data.usage || {};
+    return sendJson(res, 200, {
+      id: requestId, object: "chat.completion", created, model: String(body.model || ""),
+      choices: [{ index: 0, message: { role: "assistant", content: responsesTextFromPayload(data), ...(responsesReasoningFromPayload(data) ? { reasoning_content: responsesReasoningFromPayload(data) } : {}) }, finish_reason: "stop" }],
+      usage: { prompt_tokens: Number(usage.input_tokens || 0), completion_tokens: Number(usage.output_tokens || 0), total_tokens: Number(usage.total_tokens || (usage.input_tokens || 0) + (usage.output_tokens || 0)) },
+    });
+  }
+  if (!upstreamRes.ok || !upstreamRes.body) {
+    const raw = upstreamRes.body ? await upstreamRes.text() : "";
+    let detail = raw.slice(0, 400);
+    try { const j = JSON.parse(raw); detail = String(j?.message || j?.error?.message || j?.error || detail); } catch {}
+    return sendJson(res, upstreamRes.status, { error: `上游返回 ${upstreamRes.status}：${detail}` });
+  }
+  res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8", "Cache-Control": "no-cache", Connection: "keep-alive", "X-Accel-Buffering": "no" });
+  const chunk = (delta, finish) => res.write(`data: ${JSON.stringify({ id: requestId, object: "chat.completion.chunk", created, model: String(body.model || ""), choices: [{ index: 0, delta, finish_reason: finish || null }] })}\n\n`);
+  const reader = upstreamRes.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "", finished = false, finalUsage = null;
+  const handleEvent = (event) => {
+    const type = String(event.type || "");
+    const data = event && event.data && typeof event.data === "object" ? event.data : {};
+    if (type === "response.output_text.delta" || type === "response.text.delta") {
+      const delta = String(data.delta || "");
+      if (delta) chunk({ content: delta });
+    } else if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
+      const delta = String(data.delta || "");
+      if (delta) chunk({ reasoning_content: delta });
+    } else if (type === "response.completed" || type === "response.final") {
+      if (data.usage) finalUsage = data.usage;
+    } else if (type === "error" || type === "response.failed") {
+      const message = String(data?.error?.message || data?.message || "上游生成失败");
+      chunk({ content: `\n\n[上游错误] ${message}` }, "stop");
+      finished = true;
+    }
+  };
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let pos;
+      while ((pos = buffer.indexOf("\n\n")) >= 0) {
+        const rawEvent = buffer.slice(0, pos);
+        buffer = buffer.slice(pos + 2);
+        const event = {};
+        for (const line of rawEvent.split(/\r?\n/)) {
+          if (!line.startsWith("data:")) continue;
+          const payloadText = line.slice(5).trim();
+          if (payloadText === "[DONE]") continue;
+          try { const j = JSON.parse(payloadText); Object.assign(event, j, { data: j }); } catch {}
+        }
+        if (event.type) handleEvent(event);
+      }
+    }
+    if (!finished) chunk({}, "stop");
+    res.write(`data: ${JSON.stringify({ id: requestId, object: "chat.completion.chunk", created, model: String(body.model || ""), choices: [], usage: finalUsage ? { prompt_tokens: Number(finalUsage.input_tokens || 0), completion_tokens: Number(finalUsage.output_tokens || 0), total_tokens: Number(finalUsage.total_tokens || 0) } : undefined })}\n\n`);
+    res.write("data: [DONE]\n\n");
+    res.end();
+  } catch (error) {
+    if (!res.writableEnded) { chunk({ content: `\n\n[适配层错误] ${String(error && error.message || error)}` }, "stop"); res.end(); }
+  }
+}
+
 const server = http.createServer(async (req, res) => {
   let url;
   try { url = new URL(req.url, "http://localhost"); } catch { return sendJson(res, 400, { error: "请求路径错误" }); }
@@ -1575,6 +1749,10 @@ const server = http.createServer(async (req, res) => {
     return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));
   }
   if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
+  const modelProxy = url.pathname.match(/^\/model-proxy\/([A-Za-z0-9_-]+)\/v1\/chat\/completions\/?$/);
+  if (modelProxy && req.method === "POST") {
+    return handleResponsesProxy(req, res, modelProxy[1], url.searchParams.get("up") || "");
+  }
   if (url.pathname === "/auth/setup" && req.method === "POST") return handleSetup(req, res);
   if (url.pathname === "/auth/login" && req.method === "POST") return handleLogin(req, res);
   if (url.pathname === "/auth/logout" && req.method === "POST") {

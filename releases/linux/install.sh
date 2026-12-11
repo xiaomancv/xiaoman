@@ -51,7 +51,7 @@ python3 - "$WORK/manifest.json" > "$WORK/files.txt" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 for f in d["files"]:
-    print(f["path"], f["sha256"], f["size"])
+    print(f["path"], f["sha256"], f["size"], f.get("url", ""), ",".join(f.get("mirrors", [])))
 PY
 [ -s "$WORK/files.txt" ] || { echo "manifest 文件列表为空" >&2; exit 1; }
 N="$(wc -l < "$WORK/files.txt")"
@@ -59,13 +59,19 @@ echo "==> 版本 $(cat "$WORK/VERSION")，共 $N 个文件，开始下载并校�
 
 mkdir -p "$WORK/pkg"
 i=0
-while read -r rel sha size; do
+while IFS=$'\t' read -r rel sha size furl mirrors; do
   i=$((i+1))
   mkdir -p "$WORK/pkg/$(dirname "$rel")"
   attempt=0
   while :; do
     attempt=$((attempt+1))
-    if fetch "$rel" "$WORK/pkg/$rel"; then
+    if [ -n "$furl" ]; then get_url="$furl"; else get_url="$rel"; fi
+    saved_mirrors="${XIAOMAN_MIRRORS:-}"
+    [ -n "$mirrors" ] && XIAOMAN_MIRRORS="$mirrors $saved_mirrors"
+    ok=0
+    if fetch "$get_url" "$WORK/pkg/$rel"; then ok=1; fi
+    XIAOMAN_MIRRORS="$saved_mirrors"
+    if [ "$ok" -eq 1 ]; then
       act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi
       echo "  校验不符 $rel（期望 ${sha:0:12} 实际 ${act:0:12}），重下" >&2

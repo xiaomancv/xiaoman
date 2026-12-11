@@ -55,18 +55,25 @@ fetch() {
   mkdir -p "$(dirname "$dst")"
   local -a cands=()
   if [[ "$rel" =~ ^https?:// ]]; then
-    cands=("$rel")
+    # 绝对 URL（如 GitHub Releases 附件）先走镜像，直连兜底
+    for u in "${XM_MIRROR_PREFIXES[@]}"; do
+      [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
+    done
+    cands+=("$rel")
   else
     [ -n "$src" ] && [ "$src" != "https://UPDATE_HOST/xiaoman-updates/" ] || return 2
+    for u in "${XM_MIRROR_PREFIXES[@]}"; do
+      [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
+    done
     cands+=("${src%/}/$rel")
   fi
-  for u in "${XM_MIRROR_PREFIXES[@]}"; do
-    [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
-  done
+  # 非 GitHub 的目录源（自建静态站）直连即可，不必等镜像失败
+  if [[ "$rel" != http* ]] && [[ ! "$src" =~ github ]]; then cands=("${src%/}/$rel"); fi
   for u in "${cands[@]}"; do
     if fetch_url "$u" "$dst"; then return 0; fi
     [ -s "$dst" ] && rm -f "$dst"
   done
+  [[ "$rel" != http* ]] && [[ "$src" =~ github ]] && fetch_url "${src%/}/$rel" "$dst"
   return 1
 }
 

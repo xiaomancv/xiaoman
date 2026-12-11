@@ -1,0 +1,1589 @@
+const http = require("node:http");
+const https = require("node:https");
+const net = require("node:net");
+const fs = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+const { execFile } = require("node:child_process");
+const { promisify } = require("node:util");
+const runFile = promisify(execFile);
+
+const LISTEN_PORT = Number(process.env.AUTH_GATEWAY_PORT || 42717);
+const UPSTREAM_HOST = process.env.ZEROCLAW_HOST || "127.0.0.1";
+const UPSTREAM_PORT = Number(process.env.ZEROCLAW_PORT || 42617);
+const MAGPIE_HOST = process.env.MAGPIE_HOST || "127.0.0.1";
+const MAGPIE_PORT = Number(process.env.MAGPIE_PORT || 4430);
+const MAGPIE_PREFIX = "/magpie-web";
+const magpieCookieName = `magpie_web_${MAGPIE_PORT}`;
+const magpieCookieHas = (req) => new RegExp(`(?:^|;\\s*)${magpieCookieName}=`).test(String(req.headers.cookie || ""));
+// 把 magpie 的 key cookie 补进请求头（浏览器侧只能看到网关这一层，magpie 的登录 cookie
+// 由网关代为持有；浏览器 cookie 丢失时才会走到这里，值从 magpie 运行时取）。
+function seedMagpieCookie(req) {
+  const key = readMagpieWebKey();
+  const existing = String(req.headers.cookie || "");
+  const seeded = key ? `${magpieCookieName}=${key}` : "";
+  if (!existing) return seeded;
+  return seeded ? `${existing}; ${seeded}` : existing;
+}
+const NATIVE_PASSTHROUGH = /^\/(healthz|metrics|plugin-[a-z0-9-]+|static[\/]|favicon[a-z.]*|assets[\/])/i;
+function readMagpieWebKey() {
+  if (process.env.MAGPIE_WEB_KEY) return process.env.MAGPIE_WEB_KEY;
+  try {
+    const procDirs = fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name));
+    for (const pid of procDirs) {
+      let cmdline = "";
+      try { cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8"); } catch { continue; }
+      // magpie 官方二进制进程名是 "magpie"，旧的 magpie-cli 也兼容
+      if (!/(?:^|\/)magpie(?:-cli)?\0/.test(cmdline)) continue;
+      let environ = "";
+      try { environ = fs.readFileSync(`/proc/${pid}/environ`, "utf8"); } catch { continue; }
+      const match = environ.split("\0").find((line) => line.startsWith("MAGPIE_WEB_KEY="));
+      if (match && match.length > "MAGPIE_WEB_KEY=".length) return match.slice("MAGPIE_WEB_KEY=".length);
+    }
+  } catch {}
+  // 兜底：magpie 数据目录里的 web key 文件（HOME=/data/home 或盒子默认）
+  const keyFiles = [
+    ...(process.env.MAGPIE_CONFIG_DIR ? [path.join(process.env.MAGPIE_CONFIG_DIR, "web-key")] : []),
+    path.join(process.env.HOME || "/data/home", ".config/magpie/web-key"),
+    "/data/php/magpie/.config/magpie/web-key",
+    path.join(require("node:os").homedir(), ".config/magpie/web-key"),
+  ];
+  for (const file of keyFiles) {
+    try {
+      const val = fs.readFileSync(file, "utf8").trim();
+      if (/^[A-Za-z0-9_-]{16,}$/.test(val)) return val;
+    } catch {}
+  }
+  return "";
+}
+const DATA_DIR = process.env.AUTH_GATEWAY_DATA || "/data/zeroclaw/auth-gateway";
+// 小满的 HOME 决定数据/脚本位置（沙盒/推理机都是 /data/home，别处部署可用 ZC_HOME 覆盖）
+const ZC_HOME_DIR = process.env.ZC_HOME || path.join(process.env.HOME || "/data/home", ".zeroclaw");
+const MAGPIE_CONFIG_DIR = process.env.ZC_MAGPIE_DIR ||
+  path.join(process.env.HOME || "/data/home", ".config/magpie");
+const CREDENTIAL_FILE = path.join(DATA_DIR, "credential.json");
+const BACKUP_SETTINGS_FILE = path.join(ZC_HOME_DIR, "state/backup-settings.json");
+const BACKUP_SECRETS_FILE = path.join(DATA_DIR, "backup-secrets.json");
+const BACKUP_MASTER_KEY_FILE = path.join(DATA_DIR, "backup-master.key");
+const BACKUP_DIR = path.join(ZC_HOME_DIR, "state/backups");
+const BACKUP_SCRIPT = path.join(ZC_HOME_DIR, "scripts/backup.sh");
+const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const SESSION_COOKIE = "zc_auth_session";
+const MAX_BODY = 64 * 1024;
+const MAX_FAILS = 10;
+const LOCKOUT_MS = 15 * 60 * 1000;
+
+fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o700 });
+
+const sessions = new Map();
+const failures = new Map();
+
+function sendJson(res, status, value, extraHeaders = {}) {
+  const body = Buffer.from(JSON.stringify(value));
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": body.length,
+    "Cache-Control": "no-store",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > MAX_BODY) {
+        reject(new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+async function readJson(req) {
+  const raw = await readBody(req);
+  if (!raw) return {};
+  try {
+    return JSON.parse(raw);
+  } catch {
+    throw new Error("JSON 格式错误");
+  }
+}
+
+function clientKey(req) {
+  return req.socket.remoteAddress || "unknown";
+}
+
+function rateLimited(key) {
+  const item = failures.get(key);
+  if (!item) return false;
+  if (Date.now() >= item.until) {
+    failures.delete(key);
+    return false;
+  }
+  return item.count >= MAX_FAILS;
+}
+
+function recordFailure(key) {
+  const item = failures.get(key) || { count: 0, until: Date.now() + LOCKOUT_MS };
+  item.count += 1;
+  failures.set(key, item);
+}
+
+function clearFailures(key) {
+  failures.delete(key);
+}
+
+function deriveKey(password, salt) {
+  return crypto.scryptSync(password, salt, 32, { N: 32768, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
+}
+
+function encryptToken(token, password) {
+  const salt = crypto.randomBytes(16);
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", deriveKey(password, salt), iv);
+  const ciphertext = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+  return {
+    version: 1,
+    kdf: "scrypt",
+    salt: salt.toString("base64"),
+    iv: iv.toString("base64"),
+    tag: cipher.getAuthTag().toString("base64"),
+    ciphertext: ciphertext.toString("base64"),
+  };
+}
+
+function decryptToken(config, password) {
+  const salt = Buffer.from(config.salt, "base64");
+  const iv = Buffer.from(config.iv, "base64");
+  const tag = Buffer.from(config.tag, "base64");
+  const ciphertext = Buffer.from(config.ciphertext, "base64");
+  const decipher = crypto.createDecipheriv("aes-256-gcm", deriveKey(password, salt), iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(ciphertext), decipher.final()]).toString("utf8");
+}
+
+function loadCredential() {
+  try {
+    return JSON.parse(fs.readFileSync(CREDENTIAL_FILE, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function saveCredential(config) {
+  fs.writeFileSync(CREDENTIAL_FILE, JSON.stringify(config), { mode: 0o600 });
+  try { fs.chmodSync(CREDENTIAL_FILE, 0o600); } catch {}
+}
+
+function parseCookies(req) {
+  const result = {};
+  const raw = req.headers.cookie || "";
+  for (const part of raw.split(";")) {
+    const index = part.indexOf("=");
+    if (index < 0) continue;
+    result[part.slice(0, index).trim()] = part.slice(index + 1).trim();
+  }
+  return result;
+}
+
+function getSession(req) {
+  const id = parseCookies(req)[SESSION_COOKIE];
+  if (!id) return null;
+  const session = sessions.get(id);
+  if (!session) return null;
+  if (Date.now() >= session.expires) {
+    sessions.delete(id);
+    return null;
+  }
+  return { id, ...session };
+}
+
+function isSecureReq(req) {
+  const proto = String(req.headers["x-forwarded-proto"] || "").split(",")[0].trim().toLowerCase();
+  if (proto === "https") return true;
+  if (proto === "http") return false;
+  return Boolean(req.socket && req.socket.encrypted);
+}
+
+function setSession(res, token, req) {
+  const id = crypto.randomBytes(32).toString("hex");
+  sessions.set(id, { token, expires: Date.now() + SESSION_TTL_MS });
+  const secure = req && isSecureReq(req) ? "; Secure" : "";
+  res.setHeader("Set-Cookie", `${SESSION_COOKIE}=${id}; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=${Math.floor(SESSION_TTL_MS / 1000)}`);
+}
+
+function clearSession(req, res) {
+  const session = getSession(req);
+  if (session) sessions.delete(session.id);
+  const secure = isSecureReq(req) ? "; Secure" : "";
+  res.setHeader("Set-Cookie", `${SESSION_COOKIE}=; Path=/; HttpOnly${secure}; SameSite=Lax; Max-Age=0`);
+}
+
+function postUpstreamOnce(requestPath, headers, body, method) {
+  return new Promise((resolve, reject) => {
+    const requestHeaders = { ...headers };
+    if (body && !Object.keys(requestHeaders).some((name) => name.toLowerCase() === "content-type")) {
+      requestHeaders["content-type"] = "application/json";
+    }
+    const upstream = http.request({
+      hostname: UPSTREAM_HOST,
+      port: UPSTREAM_PORT,
+      path: requestPath,
+      method,
+      headers: requestHeaders,
+    }, (response) => {
+      const chunks = [];
+      response.on("data", (chunk) => chunks.push(chunk));
+      response.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        let data = null;
+        try { data = raw ? JSON.parse(raw) : null; } catch {}
+        resolve({ status: response.statusCode || 500, data, raw });
+      });
+    });
+    upstream.on("error", reject);
+    if (body) upstream.write(body);
+    upstream.end();
+  });
+}
+
+async function postUpstream(requestPath, headers, body, method = "POST") {
+  // 内核 reload 时会短暂停止监听（约 0.5-1 秒），这里对连接被拒做退避重试。
+  let lastError;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    try {
+      return await postUpstreamOnce(requestPath, headers, body, method);
+    } catch (error) {
+      if (error.code !== "ECONNREFUSED" && error.code !== "ECONNRESET") throw error;
+      lastError = error;
+      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
+function proxyHttp(req, res) {
+  const isMagpie = req.url === MAGPIE_PREFIX || req.url.startsWith(`${MAGPIE_PREFIX}/`) ||
+    req.url.startsWith(`${MAGPIE_PREFIX}-api/`) ||
+    (Boolean(process.env.MAGPIE_PASSTHROUGH) && NATIVE_PASSTHROUGH.test(req.url));
+  const headers = { ...req.headers };
+  delete headers.host;
+  if (isMagpie) {
+    // magpie 按 accept-encoding 决定回压缩还是明文；网关要改写正文（HTML/JS），
+    // 先解压再压回去不值当，干脆只要明文，让 magpie 直接给未压缩内容。
+    delete headers["accept-encoding"];
+    const url = new URL(req.url, "http://localhost");
+    const session = getSession(req);
+    if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+    // 页面在 /magpie-web/ 下写接口为 "/magpie-web/api/…"，路由表里也是带前缀的整路径
+    const magpieApi = url.pathname.startsWith(`${MAGPIE_PREFIX}-api/`) ||
+      url.pathname.startsWith(`${MAGPIE_PREFIX}/api/`);
+    const magpiePath = url.pathname.startsWith(`${MAGPIE_PREFIX}-api/`)
+      ? `/${url.pathname.slice(`${MAGPIE_PREFIX}-api/`.length)}`
+      : (url.pathname.slice(MAGPIE_PREFIX.length).replace(/^\/api(?=\/)/, "") || "/");
+    const magpieSearch = new URLSearchParams(url.searchParams);
+    // 原样透传浏览器请求，不再自己拼 k / 塞 cookie。magpie 只在「登录起点」
+    // （不带网关种下的 key cookie 又带 ?k=）时回 303 种 cookie，其它时刻都给 200；
+    // 网关若每请求都塞好 cookie 会让它永远 303 重定向。
+    // 浏览器没带 key cookie 时，网关替它走一次 magpie 的登录起点（?k=），
+    // 把 magpie 303 种下的 Set-Cookie 转发给浏览器，然后再服务真正的请求。
+    // 原来只在 magpie 自己带 loc= 时才跟跳，可 magpie 只在「带 k」时才走那条链，
+    // 于是手机浏览器一直卡在 401。
+    const chainedAuthorizer = /^(https?:|\/\/)/.test(url.searchParams.get("loc") || "");
+    if (chainedAuthorizer) {
+      // 手机浏览器同主机多端口下 cookie 可能被别的端口吃掉。顺着 magpie 的授权链
+      // （内层页发现没 cookie 会带 loc= 再跳一次）取下一跳，把 Set-Cookie 连到浏览器。
+      const key = readMagpieWebKey();
+      const loc = url.searchParams.get("loc");
+      const nextPath = `/${loc.replace(/^\//, "")}`;
+      const nextSearch = new URLSearchParams(loc.includes("?") ? loc.slice(loc.indexOf("?") + 1) : "");
+      if (key) nextSearch.set("k", key);
+      const upstreamPath2 = `${nextPath}${nextSearch.size ? `?${nextSearch}` : ""}`;
+      const authRequest = http.request({
+        hostname: MAGPIE_HOST, port: MAGPIE_PORT, path: upstreamPath2, method: "GET",
+        headers: { accept: "text/html", "user-agent": req.headers["user-agent"] || "" },
+      }, (authResponse) => {
+        const out = { ...authResponse.headers };
+        delete out["content-security-policy"];
+        delete out["x-frame-options"];
+        delete out["content-length"];
+            if (authResponse.statusCode === 200) {
+          // 下一跳直接吐页面：网关补上 magpie 应当种下的 key cookie（Path=/ 覆盖整站），
+          // 并把 HTML 资源路径补成 /magpie-web/ 前缀，浏览器不必再跳一次。
+          const generated = `magpie_web_${MAGPIE_PORT}=${key || ""}; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax`;
+          out["set-cookie"] = out["set-cookie"] ? [...[out["set-cookie"]].flat(), generated] : [generated];
+          const chunks = [];
+          authResponse.on("data", (chunk) => chunks.push(chunk));
+          authResponse.on("end", () => {
+            let body = Buffer.concat(chunks).toString("utf8");
+            body = body.replace(/(href|src)="(?!https?:|\/|#)([^"]+)"/g, `$1="${MAGPIE_PREFIX}/$2"`);
+            body = body.replace(/<base\b[^>]*>/gi, "");
+            // 前缀只加一次：别人二次处理时不会再叠成 /magpie-web/api/magpie-web/api/
+            body = body.replace(/\/api\//g, `${MAGPIE_PREFIX}/api/`);
+            body = body.replace(/\.get\("([a-z][\w-]*)"\)/g, `.get("${MAGPIE_PREFIX}/api/$1")`);
+            res.writeHead(200, out);
+            res.end(body);
+          });
+          return;
+        }
+        authResponse.resume();
+        res.writeHead(authResponse.statusCode || 303, out);
+        res.end();
+      });
+      authRequest.on("error", () => { if (!res.headersSent) res.writeHead(502); res.end(); });
+      authRequest.end();
+      return;
+    }
+    // magpie web 的路由：静态资源在 / 下，接口在 /api/ 下。页面按 "/magpie-web/…"
+    // 写静态、按 "/magpie-web/api/…" 写接口，网关分别翻回 / 和 /api/；旧的
+    // "/magpie-web-api/" 写法也继续认。
+    const magpieApiPath = magpieApi ? `/api${magpiePath}` : magpiePath;
+    // magpie 的三条规矩：带 k 一定 303 种 cookie、有 cookie 不带 k 才 200。
+    // 浏览器只认网关自己的 cookie（magpie 的 key cookie 由网关代为持有），
+    // 所以这里先把 key cookie 补进转发头，绝不往浏览器能看到的地方塞 k。
+    if (!magpieCookieHas(req)) {
+      const webKey = readMagpieWebKey();
+      // 从 magpie 打印的登录链接点进来（带 k）时不补 cookie，交给它正常 303 种 cookie
+      if (webKey && !magpieSearch.has("k")) headers.cookie = seedMagpieCookie(req);
+    }
+    const upstreamPath = `${magpieApiPath}${magpieSearch.size ? `?${magpieSearch}` : ""}`;
+    const upstream = http.request({
+      hostname: MAGPIE_HOST,
+      port: MAGPIE_PORT,
+      path: upstreamPath,
+      method: req.method,
+      headers,
+    }, (response) => forwardMagpie(req, res, response));
+    upstream.on("error", () => {
+      if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end("magpie 服务不可用");
+    });
+    req.pipe(upstream);
+    return;
+  }
+  function forwardMagpie(req2, res2, response) {
+      const responseHeaders = { ...response.headers };
+      // 网关会改写正文（HTML 化相对路径、JS 改 /api 前缀），上游若压缩过就不对了。
+      // 这里对静态与页面只让上游给明文；接口（JSON）无论压缩与否都原样转发。
+      const isText = /text\/html|javascript|text\/css/.test(String(responseHeaders["content-type"] || ""));
+      if (isText) delete responseHeaders["content-encoding"];
+      delete responseHeaders["content-security-policy"];
+      delete responseHeaders["content-security-policy-report-only"];
+      delete responseHeaders["x-frame-options"];
+      delete responseHeaders["content-length"];
+      if ((response.statusCode === 303 || response.statusCode === 302) &&
+          typeof responseHeaders.location === "string") {
+        // magpie 在没收到 key cookie 时对任何路径都回 303 Location: /，浏览器跟到网关根
+        // 就进了小满控制台，magpie 停在白屏。这里统一改成留在前缀内、带 k 重新种 cookie。
+        let location = responseHeaders.location;
+        if (location === "/" || location === `${MAGPIE_PREFIX}/`) location = `${MAGPIE_PREFIX}/`;
+        else if (!/^(https?:|\/\/)/.test(location)) {
+          location = `${MAGPIE_PREFIX}/${location.replace(/^\/|^\/magpie-web\//, "")}`;
+        }
+        const key = readMagpieWebKey();
+        if (key) {
+          const generated = `${magpieCookieName}=${key}; Path=/; Max-Age=34560000; HttpOnly; SameSite=Lax`;
+          responseHeaders["set-cookie"] = responseHeaders["set-cookie"]
+            ? [...[].concat(responseHeaders["set-cookie"]), generated] : [generated];
+        }
+        // magpie 种 cookie 的 303 只在「浏览器还没有这块 cookie」时出现。顺带说明：
+        // 浏览器按 host 存 cookie（不分端口），别的服务清站点数据会把它带走，所以这里
+        // 每次都把 Set-Cookie 转给浏览器，根路径再带上 k 让 magpie 重新认领一次。
+        // 但普通资源（boot.js、静态脚本）绝不加 k——否则每次都被 303 打断，
+        // 页面永远停在「重新载入中」。它们一旦 303，直接跳到根门路径即可。
+        const isRoot = location === "/" || location === `${MAGPIE_PREFIX}/` ||
+          location === `${MAGPIE_PREFIX}` || /^\/?\?/.test(location);
+        if (isRoot) {
+          location = `${MAGPIE_PREFIX}/`;
+          if (key && !/[?&]k=/.test(location)) location += `?k=${encodeURIComponent(key)}`;
+        } else if (key && !/[?&]k=/.test(location)) {
+          location += `${location.includes("?") ? "&" : "?"}k=${encodeURIComponent(key)}`;
+        }
+        responseHeaders.location = location;
+        response.resume();
+        res2.writeHead(response.statusCode || 303, responseHeaders);
+        res2.end();
+        return;
+      }
+      const contentType = String(responseHeaders["content-type"] || "");
+      if (/text\/html|javascript/.test(contentType)) {
+        const isHtml = /text\/html/.test(contentType);
+        const chunks = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () => {
+          let body = Buffer.concat(chunks).toString("utf8");
+          if (isHtml) {
+            body = body.replace(/(href|src)="(?!https?:|\/|#)([^"]+)"/g, `$1="${MAGPIE_PREFIX}/$2"`);
+            body = body.replace(/<base\b[^>]*>/gi, "");
+          }
+          body = body.replace(/\/api\//g, `${MAGPIE_PREFIX}/api/`);
+          body = body.replace(/\.get\("([a-z][\w-]*)"\)/g, `.get("${MAGPIE_PREFIX}/api/$1")`);
+          res2.writeHead(response.statusCode || 502, responseHeaders);
+          res2.end(body);
+        });
+        return;
+      }
+      res2.writeHead(response.statusCode || 502, responseHeaders);
+      response.pipe(res2);
+  }
+  const session = getSession(req);
+  if (req.url.startsWith("/admin/")) {
+    if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+    headers.authorization = `Bearer ${session.token}`;
+  } else if (session && req.url.startsWith("/api/")) {
+    headers.authorization = `Bearer ${session.token}`;
+  }
+  const upstream = http.request({
+    hostname: UPSTREAM_HOST,
+    port: UPSTREAM_PORT,
+    path: req.url,
+    method: req.method,
+    headers,
+  }, (response) => {
+    res.writeHead(response.statusCode || 502, response.headers);
+    response.pipe(res);
+  });
+  upstream.on("error", () => {
+    if (!res.headersSent) res.writeHead(502, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end("上游服务不可用");
+  });
+  req.pipe(upstream);
+}
+
+function proxyUpgrade(req, clientSocket, head) {
+  let targetPath = req.url;
+  const url = new URL(req.url, "http://localhost");
+  const session = getSession(req);
+  if (url.pathname === "/ws/chat" && session) {
+    url.searchParams.set("token", session.token);
+    targetPath = `${url.pathname}${url.search}`;
+  }
+  const rawHeaders = [];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    const name = req.rawHeaders[i];
+    const value = req.rawHeaders[i + 1];
+    if (name.toLowerCase() === "host") continue;
+    if (url.pathname === "/ws/chat" && name.toLowerCase() === "sec-websocket-protocol" && value.includes("bearer.")) continue;
+    rawHeaders.push(`${name}: ${value}`);
+  }
+  const upstream = net.connect(UPSTREAM_PORT, UPSTREAM_HOST, () => {
+    upstream.write(`${req.method} ${targetPath} HTTP/1.1\r\nHost: ${UPSTREAM_HOST}:${UPSTREAM_PORT}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`);
+    if (head && head.length) upstream.write(head);
+    clientSocket.pipe(upgrade);
+    upgrade.pipe(clientSocket);
+  });
+  const upgrade = upstream;
+  const close = () => {
+    try { upgrade.destroy(); } catch {}
+    try { clientSocket.destroy(); } catch {}
+  };
+  upgrade.on("error", close);
+  clientSocket.on("error", close);
+}
+
+async function handleSetup(req, res) {
+  const key = clientKey(req);
+  if (rateLimited(key)) return sendJson(res, 429, { error: "尝试过多，稍后再试" });
+  if (loadCredential()) return sendJson(res, 409, { error: "密码已经设置，直接登录即可" });
+  let body;
+  try { body = await readJson(req); } catch (error) { return sendJson(res, 400, { error: error.message }); }
+  const password = String(body.password || "");
+  const pairingCode = String(body.pairing_code || "").trim();
+  if (password.length < 10) return sendJson(res, 400, { error: "密码至少 10 位" });
+  if (!pairingCode) return sendJson(res, 400, { error: "请填写一次性配对码" });
+  let paired;
+  try {
+    paired = await postUpstream("/pair", {
+      "X-Pairing-Code": pairingCode,
+      "Content-Type": "application/json",
+    }, JSON.stringify({ device_name: "密码网关", device_type: "browser" }));
+  } catch {
+    recordFailure(key);
+    return sendJson(res, 502, { error: "无法连接 ZeroClaw 网关" });
+  }
+  if (paired.status < 200 || paired.status >= 300 || !paired.data?.token) {
+    recordFailure(key);
+    return sendJson(res, 401, { error: paired.data?.error || "配对码无效或已过期" });
+  }
+  saveCredential(encryptToken(paired.data.token, password));
+  setSession(res, paired.data.token, req);
+  clearFailures(key);
+  return sendJson(res, 200, { ok: true });
+}
+
+async function handleLogin(req, res) {
+  const key = clientKey(req);
+  if (rateLimited(key)) return sendJson(res, 429, { error: "尝试过多，稍后再试" });
+  const config = loadCredential();
+  if (!config) return sendJson(res, 409, { error: "尚未设置密码" });
+  let body;
+  try { body = await readJson(req); } catch (error) { return sendJson(res, 400, { error: error.message }); }
+  const password = String(body.password || "");
+  let token;
+  try {
+    token = decryptToken(config, password);
+  } catch {
+    recordFailure(key);
+    return sendJson(res, 401, { error: "密码错误" });
+  }
+  setSession(res, token, req);
+  clearFailures(key);
+  return sendJson(res, 200, { ok: true });
+}
+
+function loadBackupSettings() {
+  try { return JSON.parse(fs.readFileSync(BACKUP_SETTINGS_FILE, "utf8")); } catch { return {}; }
+}
+function saveBackupSettings(settings) {
+  fs.mkdirSync(path.dirname(BACKUP_SETTINGS_FILE), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(BACKUP_SETTINGS_FILE, JSON.stringify(settings, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(BACKUP_SETTINGS_FILE, 0o600); } catch {}
+}
+
+const MODEL_PREFS_FILE = path.join(DATA_DIR, "model-prefs.json");
+function loadModelPrefs() {
+  try {
+    const prefs = JSON.parse(fs.readFileSync(MODEL_PREFS_FILE, "utf8"));
+    return prefs && typeof prefs === "object" && !Array.isArray(prefs) ? prefs : {};
+  } catch { return {}; }
+}
+function saveModelPrefs(prefs) {
+  fs.writeFileSync(MODEL_PREFS_FILE, JSON.stringify(prefs, null, 2), { mode: 0o600 });
+  try { fs.chmodSync(MODEL_PREFS_FILE, 0o600); } catch {}
+}
+function agentChecked(prefs, agent) {
+  const list = prefs[agent];
+  return Array.isArray(list) ? list.filter((item) => typeof item === "string") : [];
+}
+function setAgentChecked(prefs, agent, list) {
+  const seen = new Set();
+  prefs[agent] = list.filter((item) => typeof item === "string" && item && !seen.has(item) && seen.add(item));
+  return prefs;
+}
+function backupMasterKey() {
+  try {
+    const key = fs.readFileSync(BACKUP_MASTER_KEY_FILE, "utf8").trim();
+    if (/^[0-9a-f]{64}$/.test(key)) return key;
+  } catch {}
+  const key = crypto.randomBytes(32).toString("hex");
+  fs.writeFileSync(BACKUP_MASTER_KEY_FILE, key, { mode: 0o600 });
+  try { fs.chmodSync(BACKUP_MASTER_KEY_FILE, 0o600); } catch {}
+  return key;
+}
+function loadBackupSecrets() {
+  try {
+    const wrapped = JSON.parse(fs.readFileSync(BACKUP_SECRETS_FILE, "utf8"));
+    return JSON.parse(decryptToken(wrapped, backupMasterKey()));
+  } catch { return {}; }
+}
+function saveBackupSecrets(secrets) {
+  const wrapped = encryptToken(JSON.stringify(secrets), backupMasterKey());
+  fs.writeFileSync(BACKUP_SECRETS_FILE, JSON.stringify(wrapped), { mode: 0o600 });
+  try { fs.chmodSync(BACKUP_SECRETS_FILE, 0o600); } catch {}
+}
+
+function mask(value) {
+  if (!value) return "";
+  const str = String(value);
+  return str.length <= 8 ? "••••" : `${str.slice(0, 4)}••••${str.slice(-4)}`;
+}
+
+async function runBackup({ push = false, restoreFile = "" } = {}) {
+  const settings = loadBackupSettings();
+  const secrets = loadBackupSecrets();
+  const env = {
+    ...process.env,
+    ZC_HOME: ZC_HOME_DIR,
+    ZC_INCLUDE: Array.isArray(settings.include) && settings.include.length ? settings.include.join(",") : "config,memory,sessions",
+    ZC_RETAIN: String(settings.retain || 7),
+  };
+  if (secrets.password) env.ZC_PASSWORD = secrets.password;
+  env.ZC_MAGPIE = "1";
+  env.ZC_MODELS_DIR = process.env.ZC_MODELS_DIR || "/data/models";
+  env.ZC_MAGPIE_DIR = MAGPIE_CONFIG_DIR;
+  env.ZC_TIMEOUT = "1800";
+  if (push && secrets.repo && secrets.token) {
+    env.ZC_PUSH = "1";
+    env.GIT_REPO = secrets.repo;
+    env.GIT_TOKEN = secrets.token;
+  }
+  const args = [];
+  if (restoreFile) {
+    args.push("restore");
+    env.ZC_RESTORE_FILE = path.basename(restoreFile);
+  }
+  const { stdout, stderr } = await runFile("/bin/sh", [BACKUP_SCRIPT, ...args], {
+    env,
+    timeout: 30 * 60 * 1000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return { stdout: String(stdout || ""), stderr: String(stderr || "") };
+}
+
+// 扫描当前可打包的数据（记忆 + 模型 + magpie 配置）：前端点备份前给预览，
+function scanBackupSizes() {
+  const memories = [];
+  const models = [];
+  const modelsDir = process.env.ZC_MODELS_DIR || "/data/models";
+  const magpieDir = MAGPIE_CONFIG_DIR;
+  const roots = [path.join(ZC_HOME_DIR, "data/memory"), MAGPIE_CONFIG_DIR];
+  let total = 0;
+  for (const root of roots) {
+    for (const name of walkDir(root, 0)) {
+      const { size } = name;
+      if (name.isDir) continue;
+      memories.push({ root, name: name.rel, size });
+      total += size;
+    }
+  }
+  const mstat = fs.existsSync(modelsDir) ? fs.statSync(modelsDir) : null;
+  if (mstat) {
+    for (const dirName of fs.readdirSync(modelsDir)) {
+      const dir = path.join(modelsDir, dirName);
+      let st;
+      try { st = fs.lstatSync(dir); } catch { continue; }
+      let size = 0;
+      if (st.isDirectory()) {
+        for (const f of walkDir(dir, 1, 3)) size += f.size;
+      } else if (st.isFile()) size = st.size;
+      models.push({ dir: dirName, size });
+    }
+  }
+  const data = { memories, models, models_dir: modelsDir, model_root_exists: Boolean(mstat),
+    magpie_dir: magpieDir, magpie_exists: fs.existsSync(magpieDir), total_bytes: total };
+  const lines = [];
+  if (memories.length) lines.push(`记忆文件 ${memories.length} 个 ${fmtBytes(total)}`);
+  lines.push(`模型目录 ${models.length} 个 ${fmtBytes(models.reduce((s, m) => s + m.size, 0))}`);
+  lines.push(`magpie 配置 ${data.magpie_exists ? "存在" : "缺失"}`);
+  return { data: { ...data, text: lines.join("\n") }, text: lines.join("\n") };
+}
+
+function fmtBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1) return "0";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, n = b;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+  return `${i === 0 ? Math.round(n) : n.toFixed(1)}${units[i]}`;
+}
+
+function walkDir(dir, depth, maxDepth = 6, rel = "") {
+  const out = [];
+  if (depth > maxDepth) return out;
+  let names;
+  try { names = fs.readdirSync(dir, { withFileTypes: true }); } catch { return out; }
+  for (const ent of names) {
+    const full = path.join(dir, ent.name);
+    const relPath = rel ? `${rel}/${ent.name}` : ent.name;
+    let st;
+    try { st = fs.statSync(full); } catch { continue; }
+    out.push({ rel: relPath, size: st.size, isDir: ent.isDirectory() });
+    if (ent.isDirectory()) out.push(...walkDir(full, depth + 1, maxDepth, relPath));
+  }
+  return out;
+}
+
+function listBackups() {
+  let names = [];
+  try { names = fs.readdirSync(BACKUP_DIR); } catch { return []; }
+  return names.filter((name) => /^snap-.*\.tar\.gz(\.enc)?$/.test(name)).map((name) => {
+    const stat = fs.statSync(path.join(BACKUP_DIR, name));
+    return { name, size: stat.size, mtime: stat.mtime.toISOString() };
+  }).sort((a, b) => b.mtime.localeCompare(a.mtime));
+}
+
+// ---------- 小满热更新（两段式：下载 → 客户确认重启） ----------
+const XIAOMAN_APP_DIR = process.env.XIAOMAN_APP_DIR ||
+  path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "app");
+const XIAOMAN_UPDATE_SCRIPT = path.join(XIAOMAN_APP_DIR, "scripts/update.sh");
+const XIAOMAN_UPDATE_STATE = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "update-state.json");
+
+function readUpdateState() {
+  try {
+    return JSON.parse(fs.readFileSync(XIAOMAN_UPDATE_STATE, "utf8"));
+  } catch {
+    return { current: "", status: "idle", pending: "", message: "" };
+  }
+}
+function runUpdater(action, extraArg) {
+  const args = [XIAOMAN_UPDATE_SCRIPT, action];
+  if (extraArg) args.push(String(extraArg));
+  return runFile("bash", args, {
+    env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
+    timeout: action === "download" || action === "check" ? 300000 : 60000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+}
+
+async function handleUpdateApi(req, res, action) {
+  if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+  if (!fs.existsSync(XIAOMAN_UPDATE_SCRIPT)) {
+    return sendJson(res, 200, { available: false, state: readUpdateState(), message: "未安装热更新组件（旧版程序）" });
+  }
+  try {
+    if (action === "status" && req.method === "GET") {
+      let remote = "";
+      try {
+        const r = await runUpdater("check");
+        const line = String(r.stdout || "").trim().split("\n").pop() || "";
+        if (line.startsWith("UPDATE_AVAILABLE")) remote = line.split(/\s+/)[2] || "";
+      } catch {}
+      const st = readUpdateState();
+      return sendJson(res, 200, {
+        available: true,
+        current: st.current || "",
+        remote: remote,
+        hasUpdate: Boolean(remote) && remote !== st.current,
+        state: st.status || "idle",
+        pending: st.pending || "",
+        message: st.message || "",
+      });
+    }
+    if (action === "download" && req.method === "POST") {
+      const body = await readJson(req);
+      const url = typeof body.url === "string" ? body.url.trim() : "";
+      // 地址只允许 http(s) 或本地绝对路径，避免注入
+      if (url && !/^https?:\/\//i.test(url) && !url.startsWith("/")) {
+        return sendJson(res, 400, { error: "更新地址必须是 http(s):// 开头或本机绝对路径" });
+      }
+      // URL 可临时覆盖：写入临时环境变量给子进程
+      const r = await runFile("bash", [XIAOMAN_UPDATE_SCRIPT, "download", url], {
+        env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
+        timeout: 300000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
+    }
+    if (action === "apply" && req.method === "POST") {
+      // 停服会先关掉网关自己，所以让子进程延迟执行，先给前端回包
+      setTimeout(() => {
+        try { runUpdater("apply"); } catch (e) { console.error("update apply:", e.message); }
+      }, 400);
+      return sendJson(res, 200, { ok: true, message: "正在重启并应用新版，页面 shortly 会断开，请稍后刷新" });
+    }
+    if (action === "cancel" && req.method === "POST") {
+      await runUpdater("cancel");
+      return sendJson(res, 200, { ok: true, state: readUpdateState() });
+    }
+    return sendJson(res, 404, { error: "未知更新操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: String(error.message || error).slice(0, 500) });
+  }
+}
+
+// ---------- 小满插件市场（发现/导入/卸载，代浏览器下载落盘） ----------
+const MARKET_SOURCE_FILE = path.join(DATA_DIR, "market-source.json");
+
+function readMarketSource() {
+  try { return String(JSON.parse(fs.readFileSync(MARKET_SOURCE_FILE, "utf8")).url || ""); } catch { return ""; }
+}
+function writeMarketSource(url) {
+  fs.writeFileSync(MARKET_SOURCE_FILE, JSON.stringify({ url }), { mode: 0o600 });
+}
+function sha256File(file) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(file));
+  return hash.digest("hex");
+}
+function downloadToFile(url, dest, redirects = 0) {
+  return new Promise((resolve, reject) => {
+    if (redirects > 4) return reject(new Error("重定向次数过多"));
+    let u;
+    try { u = new URL(url); } catch { return reject(new Error("URL 无效")); }
+    if (!/^https?:$/.test(u.protocol)) return reject(new Error("只支持 http(s) 下载"));
+    const lib = u.protocol === "https:" ? https : http;
+    const req = lib.get(u, { headers: { "user-agent": "xiaoman-market" } }, (up) => {
+      if (up.statusCode >= 300 && up.statusCode < 400 && up.headers.location) {
+        up.resume();
+        return resolve(downloadToFile(new URL(up.headers.location, u).href, dest, redirects + 1));
+      }
+      if (up.statusCode !== 200) { up.resume(); return reject(new Error(`下载失败 HTTP ${up.statusCode}`)); }
+      const hash = crypto.createHash("sha256");
+      const out = fs.createWriteStream(dest);
+      let size = 0, failed = false;
+      up.on("data", (chunk) => {
+        size += chunk.length;
+        if (size > 64 * 1024 * 1024) { failed = true; req.destroy(); out.destroy(); reject(new Error("文件超过 64MB 上限")); return; }
+        hash.update(chunk);
+      });
+      up.pipe(out);
+      out.on("finish", () => { if (!failed) resolve({ sha256: hash.digest("hex"), size }); });
+      out.on("error", reject);
+      up.on("error", reject);
+    });
+    req.on("timeout", () => req.destroy(new Error("下载超时")));
+    req.on("error", reject);
+  });
+}
+
+async function handleMarketApi(req, res, action) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  // 插件目录以内核 /api/plugins 返回的 plugins_dir 为准，拿不到才退回默认
+  const resolvePluginsDir = async () => {
+    const pluginsRes = await postUpstream("/api/plugins", headers, "", "GET").catch(() => ({ data: {} }));
+    return (pluginsRes.data && pluginsRes.data.plugins_dir) ||
+      process.env.XIAOMAN_PLUGINS_DIR || path.join(ZC_HOME_DIR, "plugins");
+  };
+  try {
+    if (action === "catalog" && req.method === "GET") {
+      const url = new URL(req.url, "http://localhost");
+      const source = url.searchParams.get("url") || readMarketSource();
+      const pluginsRes = await postUpstream("/api/plugins", headers, "", "GET").catch(() => ({ data: {} }));
+      const installed = (pluginsRes.data && pluginsRes.data.plugins) || [];
+      let catalog = null, catalogError = "";
+      if (source) {
+        const tmp = path.join(DATA_DIR, ".market-manifest.tmp");
+        try {
+          await downloadToFile(source, tmp);
+          catalog = JSON.parse(fs.readFileSync(tmp, "utf8"));
+        } catch (error) { catalogError = String(error.message || error); }
+        try { fs.unlinkSync(tmp); } catch {}
+      }
+      return sendJson(res, 200, {
+        source,
+        catalog,
+        catalogError,
+        installed,
+        pluginsDir: (pluginsRes.data && pluginsRes.data.plugins_dir) || "",
+      });
+    }
+    if (action === "source" && req.method === "POST") {
+      const body = await readJson(req);
+      const u = String(body.url || "").trim();
+      if (u && !/^https?:\/\//i.test(u) && !u.startsWith("/")) {
+        return sendJson(res, 400, { error: "市场源必须是 http(s):// 或本机绝对路径（指向 manifest.json）" });
+      }
+      writeMarketSource(u);
+      return sendJson(res, 200, { ok: true });
+    }
+    if ((action === "install" || action === "import") && req.method === "POST") {
+      const body = await readJson(req);
+      const u = String(body.url || "").trim();
+      const sha = String(body.sha256 || "").trim().toLowerCase();
+      let name = String(body.name || "").trim();
+      if (!/^https?:\/\//i.test(u) && !u.startsWith("/")) {
+        return sendJson(res, 400, { error: "插件地址必须是 http(s):// 或服务器本机绝对路径" });
+      }
+      if (!name) {
+        name = u.startsWith("/") ? path.basename(u) : (() => { try { return decodeURIComponent(new URL(u).pathname.split("/").pop() || ""); } catch { return ""; } })();
+      }
+      name = name.replace(/[^\w.-]/g, "_");
+      if (!name || name === "." || name === ".." || path.basename(name) !== name) {
+        return sendJson(res, 400, { error: "插件文件名不合法" });
+      }
+      const pluginsDir = await resolvePluginsDir();
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const dest = path.join(pluginsDir, name);
+      const tmp = `${dest}.download`;
+      let dl;
+      try {
+        if (u.startsWith("/")) {
+          fs.copyFileSync(u, tmp);
+          dl = { sha256: sha256File(tmp), size: fs.statSync(tmp).size };
+        } else {
+          dl = await downloadToFile(u, tmp);
+        }
+        if (sha && dl.sha256 !== sha) {
+          throw new Error(`SHA256 校验失败（期望 ${sha.slice(0, 12)}…，实际 ${dl.sha256.slice(0, 12)}…），已放弃安装`);
+        }
+        fs.renameSync(tmp, dest);
+      } catch (error) {
+        try { fs.unlinkSync(tmp); } catch {}
+        return sendJson(res, 400, { error: String(error.message || error).slice(0, 500) });
+      }
+      await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
+      return sendJson(res, 200, { ok: true, file: dest, sha256: dl.sha256, size: dl.size });
+    }
+    if (action === "uninstall" && req.method === "POST") {
+      const body = await readJson(req);
+      const name = String(body.name || "").trim();
+      if (!/^[\w.-]+$/.test(name) || name === "." || name === "..") {
+        return sendJson(res, 400, { error: "插件名不合法" });
+      }
+      const pluginsDir = await resolvePluginsDir();
+      const target = path.join(pluginsDir, name);
+      if (!target.startsWith(pluginsDir + path.sep)) return sendJson(res, 400, { error: "插件名不合法" });
+      if (!fs.existsSync(target)) return sendJson(res, 404, { error: "插件目录里没找到这个文件" });
+      fs.unlinkSync(target);
+      await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { error: "未知插件市场操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: String(error.message || error).slice(0, 500) });
+  }
+}
+
+async function handleBackupApi(req, res, action) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  try {
+    if (action === "status" && req.method === "GET") {
+      const settings = loadBackupSettings();
+      const secrets = loadBackupSecrets();
+      return sendJson(res, 200, {
+        settings: {
+          include: settings.include || ["config", "memory", "sessions"],
+          retain: settings.retain || 7,
+          encrypted: Boolean(secrets.password),
+          repo: mask(secrets.repo),
+          hasToken: Boolean(secrets.token),
+          autoPush: settings.autoPush === true,
+          pushHour: Number.isInteger(settings.pushHour) ? settings.pushHour : 4,
+          lastPush: settings.lastPush || "",
+          lastPushStatus: settings.lastPushStatus || "",
+        },
+        backups: listBackups(),
+      });
+    }
+    if (action === "settings" && req.method === "POST") {
+      const body = await readJson(req);
+      const settings = loadBackupSettings();
+      const secrets = loadBackupSecrets();
+      const allow = ["config", "memory", "sessions", "logs", "knowledge"];
+      if (Array.isArray(body.include)) {
+        settings.include = body.include.filter((item) => allow.includes(item));
+        if (!settings.include.length) settings.include = ["config"];
+      }
+      const retain = Number(body.retain);
+      if (Number.isInteger(retain) && retain >= 1 && retain <= 60) settings.retain = retain;
+      if (typeof body.autoPush === "boolean") settings.autoPush = body.autoPush;
+      const pushHour = Number(body.pushHour);
+      if (Number.isInteger(pushHour) && pushHour >= 0 && pushHour <= 23) settings.pushHour = pushHour;
+      if (typeof body.repo === "string") {
+        const repo = body.repo.trim();
+        if (repo && !repo.startsWith("https://")) return sendJson(res, 400, { error: "gitee 仓库地址必须是 https:// 开头" });
+        if (repo) secrets.repo = repo; else delete secrets.repo;
+      }
+      if (typeof body.token === "string" && body.token.trim()) secrets.token = body.token.trim();
+      if (typeof body.password === "string" && body.password) secrets.password = body.password;
+      if (body.clearPassword === true) delete secrets.password;
+      if (body.clearToken === true) delete secrets.token;
+      saveBackupSettings(settings);
+      saveBackupSecrets(secrets);
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action === "now" && req.method === "POST") {
+      const body = await readJson(req);
+      const result = await runBackup({ push: Boolean(body.push) });
+      const sizes = scanBackupSizes();
+      return sendJson(res, 200, {
+        ok: true,
+        output: result.stdout.trim(),
+        error: result.stderr.trim(),
+        sources_text: sizes.text,
+        sources: sizes.data,
+      });
+    }
+    if (action === "sources" && req.method === "GET") {
+      const sizes = scanBackupSizes();
+      return sendJson(res, 200, { ...sizes.data, text: sizes.text });
+    }
+    if (action === "restore" && req.method === "POST") {
+      const body = await readJson(req);
+      const name = String(body.name || "");
+      if (!/^snap-.*\.tar\.gz(\.enc)?$/.test(name)) return sendJson(res, 400, { error: "无效的备份文件名" });
+      const result = await runBackup({ restoreFile: name });
+      return sendJson(res, 200, { ok: true, output: result.stdout.trim(), error: result.stderr.trim() });
+    }
+    return sendJson(res, 404, { error: "未知备份接口" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "备份操作失败" });
+  }
+}
+
+async function maybeAutoPush() {
+  try {
+    const settings = loadBackupSettings();
+    if (settings.autoPush !== true) return;
+    const hour = Number.isInteger(settings.pushHour) ? settings.pushHour : 4;
+    if (new Date().getUTCHours() !== hour) return;
+    const day = new Date().toISOString().slice(0, 10);
+    if (settings.lastAutoPushDay === day) return;
+    settings.lastAutoPushDay = day;
+    saveBackupSettings(settings);
+    const result = await runBackup({ push: true });
+    settings.lastPush = new Date().toISOString();
+    settings.lastPushStatus = /PUSH ok/.test(result.stdout) ? "ok" : (result.stderr.trim() || "failed");
+    saveBackupSettings(settings);
+    console.log(`auto push ${day}: ${settings.lastPushStatus}`);
+  } catch (error) {
+    console.error("auto push error:", error.message);
+  }
+}
+
+
+const MAGPIE_CLI = process.env.MAGPIE_CLI || "/data/zeroclaw/magpie-cli";
+const MAGPIE_GATEWAY_URI = "http://127.0.0.1:3425/v1/chat/completions";
+
+async function upstreamApi(req, method, requestPath, body) {
+  const session = getSession(req);
+  if (!session) return { status: 401, data: { error: "请先登录控制台" } };
+  const headers = { authorization: `Bearer ${session.token}` };
+  let payload = "";
+  if (body !== undefined) {
+    headers["content-type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  return postUpstream(requestPath, headers, payload);
+}
+
+async function runMagpie(args) {
+  const { stdout, stderr } = await runFile(MAGPIE_CLI, args, {
+    env: { ...process.env, HOME: process.env.HOME || "/data/home" },
+    timeout: 30000,
+    maxBuffer: 1024 * 1024,
+  });
+  return { stdout: String(stdout || ""), stderr: String(stderr || "") };
+}
+
+function magpieModelName(id) {
+  return `group/${id.replace(/_/g, "-")}`;
+}
+
+function parseMagpieGroups(text) {
+  const groups = [];
+  const lines = String(text || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  for (const line of lines) {
+    if (/^(no routing groups|usage:|magpie |magnet)/i.test(line)) continue;
+    const parts = line.split(/\s+/);
+    const id = parts[0].replace(/^\*+/, "");
+    if (!/^[A-Za-z0-9_.-]+$/.test(id) || !parts.some((part) => part.startsWith("group/"))) continue;
+    groups.push({ id, name: id, models: "", routing: "", provider: `openai.magpie_${id}` });
+  }
+  const seen = new Set();
+  return groups.filter((group) => !seen.has(group.id) && seen.add(group.id));
+}
+
+function validAlias(value) {
+  return /^[a-z0-9][a-z0-9_]{0,63}$/.test(value);
+}
+
+function validFamily(value) {
+  return ["openai", "anthropic", "ollama"].includes(value);
+}
+
+const CHAT_SETTING_PATHS = [
+  /^agents\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/,
+  /^runtime_profiles\.[A-Za-z0-9_]+\.thinking\.default_level$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.level$/,
+];
+
+// 概览页要显示「当前 agent 实际配置的模型」。内核 /api/status 的 model 字段只是
+// 最近一次调用/兜底值，没接上模型时会显示 gpt-4o-mini 这类误导信息。这里按
+// agents.<agent>.model_provider 正推，外加端点可达性，得出可信的显示值。
+const DEFAULT_AGENT = process.env.ZEROCLAW_DEFAULT_AGENT || "complex_agent";
+
+// 内核 /api/status 的 agent_alias 常为 null，model_provider 是 "openai.agent_simple_agent"
+// 这种全局默认引用，不是 agent 名。只有像 complex_agent/simple_agent 这种不带点的才肯用。
+function pickDashboardAgent(status) {
+  const alias = String((status && status.agent_alias) || "").trim();
+  if (alias) return alias;
+  return DEFAULT_AGENT;
+}
+
+function providerEndpoint(entries, value) {
+  const out = { label: value, name: "", model: "", uri: "" };
+  const m = String(value || "").match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
+  if (!m) return out;
+  const prefix = `providers.models.${m[1]}.${m[2]}.`;
+  for (const e of entries) {
+    if (!e || !e.populated) continue;
+    if (e.path === `${prefix}name`) out.name = String(e.value || "");
+    if (e.path === `${prefix}model`) out.model = String(e.value || "");
+    if (e.path === `${prefix}uri`) out.uri = String(e.value || "");
+  }
+  return out;
+}
+
+// 前缀端点是否在线：http(s) 取 /v1/models，判定严格；非 http（如 magpie:// 协议）不做探测。
+async function probeEndpoint(uri) {
+  const url = String(uri || "");
+  if (!url) return { status: "unknown", ok: false };
+  // magpie:// 这类内部协议不做网络探测，交给 magpie 自己判断。
+  if (!/^https?:\/\//i.test(url)) return { status: "unknown", ok: false };
+  // 回环地址（本机推理服务）不走 fetch：本进程可能被 HTTPS_PROXY 之类的代理
+  // 环境变量带出去，探活结果会失真，而且容器/别处连不上 127.0.0.1。改直连。
+  if (/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(url)) return probeLocalEndpoint(url);
+  const base = url.replace(/\/v1\/chat\/completions\/?$/i, "").replace(/\/chat\/completions\/?$/i, "").replace(/\/+$/, "");
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 2500);
+  try {
+    const res = await fetch(`${base}/v1/models`, { signal: controller.signal, headers: { authorization: "Bearer " + (process.env.ZEROCLAW_PROBE_KEY || "local") } });
+    const body = await res.text();
+    const ok = res.ok || /"/.test(body.slice(0, 50));
+    let name = "", err = "";
+    try {
+      const json = JSON.parse(body);
+      // 形状兼容：OpenAI data[].id、llama.cpp/ollama models[].name|model、vLLM data[].id。
+      name = String((json.data && json.data[0] && (json.data[0].id || json.data[0].name))
+        || (json.models && json.models[0] && (json.models[0].name || json.models[0].model)) || "");
+      err = String(json.error?.message || json.error || "");
+    } catch {}
+    const online = res.ok || Boolean(name);
+    return { status: online ? "online" : "offline", ok: online, reachableName: name, detail: online ? "" : err || `HTTP ${res.status}` };
+  } catch (error) {
+    const msg = String(error && error.message || "");
+    const hint = /abort|timeout/i.test(msg) ? "连接超时"
+      : /fetch failed|ENOTFOUND|EAI_AGAIN/i.test(msg) ? "域名或网络不可达（该主机可能访问不了此地址）" : (msg || "网络不可达");
+    return { status: "offline", ok: false, detail: hint };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function describeNetError(error) {
+  const code = String((error && error.code) || "");
+  if (code === "ECONNREFUSED") return "端口没有服务在监听";
+  if (code === "ENOTFOUND") return "主机名解析失败";
+  if (code === "EHOSTUNREACH" || code === "ENETUNREACH") return "网络不可达";
+  if (code === "ECONNRESET") return "连接被重置";
+  return code || String((error && error.message) || "网络不可达");
+}
+
+// 本机回环端点直连探测：先取 /v1/models，失败再直接发一次最小 chat/completions。
+// 有的本地服务（llama.cpp 老版本、本机淘汰端口）没有 /v1/models，但仍然能用。
+async function probeLocalEndpoint(chatUrl) {
+  const base = chatUrl.replace(/\/v1\/chat\/completions\/?$/i, "").replace(/\/chat\/completions\/?$/i, "").replace(/\/v1\/?$/i, "").replace(/\/+$/, "");
+  const auth = "Bearer " + (process.env.ZEROCLAW_PROBE_KEY || "local");
+  const request = (target, payload) => new Promise((resolve) => {
+    let done = false;
+    const finish = (value) => { if (!done) { done = true; resolve(value); } };
+    let targetUrl;
+    try { targetUrl = new URL(target); } catch { return finish({ status: "offline", ok: false, detail: "地址格式无效" }); }
+    const lib = targetUrl.protocol === "https:" ? https : http;
+    const req = lib.request({
+      host: targetUrl.hostname, port: targetUrl.port || (targetUrl.protocol === "https:" ? 443 : 80),
+      path: targetUrl.pathname + targetUrl.search, method: payload ? "POST" : "GET",
+      headers: { authorization: auth, "content-type": "application/json" }, timeout: 4000,
+    }, (upstream) => {
+      const chunks = [];
+      let size = 0;
+      upstream.on("data", (chunk) => { if (size < 1 << 20) { chunks.push(chunk); size += chunk.length; } });
+      upstream.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8").slice(0, 1048576);
+        let name = "", err = "";
+        try {
+          const json = JSON.parse(body);
+          // 各家 /v1/models 返回形状不一：OpenAI 用 data[].id，llama.cpp/ollama 用 models[].name|model。
+          name = String((json.data && json.data[0] && (json.data[0].id || json.data[0].name))
+            || (json.models && json.models[0] && (json.models[0].name || json.models[0].model)) || "");
+          err = String(json.error?.message || json.error || "");
+        } catch {}
+        const ok = (upstream.statusCode >= 200 && upstream.statusCode < 300) || Boolean(name);
+        finish({ status: ok ? "online" : "offline", ok, reachableName: name, detail: ok ? "" : err || `HTTP ${upstream.statusCode}` });
+      });
+      upstream.on("error", (e) => finish({ status: "offline", ok: false, detail: describeNetError(e) }));
+    });
+    req.on("timeout", () => { req.destroy(); finish({ status: "offline", ok: false, detail: "连接超时" }); });
+    req.on("error", (e) => finish({ status: "offline", ok: false, detail: describeNetError(e) }));
+    if (payload) req.write(payload);
+    req.end();
+  });
+  // 用户可能填 base（.../v1）也可能填完整 chat URL，内核两种都接受。探活时统一拼成
+  // 完整 chat 端点再发 ping，避免拿 base 直接 POST 得到 404 File Not Found。
+  const chat = /\/chat\/completions\/?$/i.test(chatUrl) ? chatUrl.replace(/\?.*$/, "") : `${base}/v1/chat/completions`;
+  const ping = (model) => request(chat, JSON.stringify({
+    model, messages: [{ role: "user", content: "ping" }], max_tokens: 1, stream: false,
+  }));
+  const first = await request(`${base}/v1/models`);
+  if (first.ok) return first;
+  // 拿真实模型名先 ping 一次（有的服务不认任意 model 名，llama-server 对未知模型回 404）。
+  const second = await ping(first.reachableName || "probe");
+  if (second.ok) return { status: "online", ok: true, reachableName: second.reachableName || first.reachableName || "", detail: "" };
+  // /v1/models 已列出模型名、说明服务确实活着；此时 404 model not found 也算在线。
+  const listed = Boolean(first.reachableName || second.reachableName);
+  const notFound = /not.?found|404/i.test(String(second.detail || ""));
+  if (listed && notFound) return { status: "online", ok: true, reachableName: first.reachableName || second.reachableName, detail: "" };
+  // 地址填错（只填了域名没带服务路径）会走到这里：/v1/models 404、chat 也 404，两边都没模型名。
+  return { status: "offline", ok: false, detail: second.detail || first.detail || "" };
+}
+
+async function handleDashboardModel(req, res, agentParam) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    let agent = String(agentParam || "");
+    if (!agent) {
+      const st = await postUpstream("/api/status", headers, "", "GET").catch(() => ({ data: {} }));
+      agent = pickDashboardAgent(st.data);
+    }
+    const [list, prop] = await Promise.all([
+      postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET"),
+      postUpstream(`/api/config/prop?path=${encodeURIComponent(`agents.${agent}.model_provider`)}`, headers, "", "GET").catch(() => ({ data: {} })),
+    ]);
+    const entries = (list.data && list.data.entries) || [];
+    const providerValue = String((prop.data && (prop.data.value ?? prop.data.data)) || "").trim();
+    if (!providerValue) return sendJson(res, 200, { agent, value: "", label: "", uri: "", status: "unconfigured", show: false });
+    const info = providerEndpoint(entries, providerValue);
+    const probe = await probeEndpoint(info.uri);
+    // 展示名：(模型名) 或 (服务商/别名)
+    const label = info.model || info.name || providerValue;
+    const show = info.uri ? probe.status !== "offline" : true;
+    return sendJson(res, 200, {
+      agent,
+      value: providerValue,
+      label,
+      model: info.model,
+      uri: info.uri,
+      status: info.uri ? probe.status : "unconfigured",
+      show,
+    });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "读取模型状态失败" });
+  }
+}
+
+async function handleChatSetting(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "只支持 POST" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    const body = await readJson(req);
+    const path = String(body.path || "");
+    const value = String(body.value ?? "");
+    if (!CHAT_SETTING_PATHS.some((re) => re.test(path))) return sendJson(res, 400, { error: "不支持的设置项" });
+    const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
+    if (put.status < 200 || put.status >= 300) return sendJson(res, put.status, put.data || { error: "写入失败" });
+    const reload = await postUpstream("/admin/reload", headers, "");
+    if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请稍后再试" });
+    return sendJson(res, 200, { ok: true });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "设置失败" });
+  }
+}
+
+async function handleModelsApi(req, res, action) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  const url = new URL(req.url, "http://localhost");
+  try {
+    if (action === "status" && req.method === "GET") {
+      const agentName = String(url.searchParams.get("agent") || "simple_agent");
+      const propPath = (path) => `/api/config/prop?path=${encodeURIComponent(path)}`;
+      const [list, currentResult, runtimeResult, riskResult, agentResult, runtimeList, riskList] = await Promise.all([
+        postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET"),
+        postUpstream(propPath(`agents.${agentName}.model_provider`), headers, "", "GET").catch((e) => ({ status: 500, data: { error: e.message } })),
+        postUpstream(propPath(`agents.${agentName}.runtime_profile`), headers, "", "GET").catch(() => ({ data: {} })),
+        postUpstream(propPath(`agents.${agentName}.risk_profile`), headers, "", "GET").catch(() => ({ data: {} })),
+        postUpstream("/api/config/list?prefix=agents", headers, "", "GET").catch(() => ({ data: {} })),
+        postUpstream("/api/config/list?prefix=runtime_profiles", headers, "", "GET").catch(() => ({ data: {} })),
+        postUpstream("/api/config/list?prefix=risk_profiles", headers, "", "GET").catch(() => ({ data: {} })),
+      ]);
+      if (list.status < 200 || list.status >= 300) return sendJson(res, list.status, list.data || { error: "读取配置失败" });
+      const pickProp = (data) => {
+        const value = data?.value ?? data?.data;
+        return value === undefined || value === null ? "" : String(value);
+      };
+      const pickList = (data, path) => {
+        const entry = (data?.entries || []).find((item) => item.path === path);
+        return entry && entry.populated ? String(entry.value || "") : "";
+      };
+      const runtimeProfile = pickProp(runtimeResult.data) || "default";
+      const riskProfile = pickProp(riskResult.data) || "default";
+      const chat = {
+        provider: pickProp(currentResult.data),
+        runtime_profile: runtimeProfile,
+        thinking_level: pickList(runtimeList.data, `runtime_profiles.${runtimeProfile}.thinking.default_level`),
+        risk_profile: riskProfile,
+        autonomy_level: pickList(riskList.data, `risk_profiles.${riskProfile}.level`),
+        autonomy_agent: pickList(agentResult.data, `agents.${agentName}.autonomy`),
+      };
+      const fields = new Map();
+      for (const entry of list.data?.entries || []) {
+        if (!fields.has(entry.path)) fields.set(entry.path, entry);
+      }
+      const customMap = new Map();
+      for (const entry of fields.values()) {
+        const match = entry.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.(model|uri|api_key)$/);
+        if (!match) continue;
+        const [, family, alias, field] = match;
+        if (alias === "default" || alias.startsWith("agent_")) continue;
+        const value = `${family}.${alias}`;
+        if (!customMap.has(value)) customMap.set(value, { value, label: `${family}/${alias}`, model: "", uri: "", hasKey: false });
+        const item = customMap.get(value);
+        if (field === "model" && entry.populated) item.model = String(entry.value || "");
+        if (field === "uri" && entry.populated) item.uri = String(entry.value || "");
+        if (field === "api_key") item.hasKey = Boolean(entry.populated);
+      }
+      const custom = [...customMap.values()];
+      // 自定义模型逐个探活，给设置页一个绿点/红点，避免配错地址还以为是模型慢。
+      const probes = await Promise.all(custom.map((item) => probeEndpoint(item.uri)));
+      custom.forEach((item, index) => {
+        item.reach = probes[index].status;
+        item.reachName = probes[index].reachableName || "";
+        item.reachDetail = probes[index].detail || "";
+      });
+      let groups = [];
+      try {
+        const result = await runMagpie(["groups"]);
+        groups = parseMagpieGroups(result.stdout);
+      } catch {}
+      for (const group of groups) {
+        try {
+          const detail = await runMagpie(["group", group.id]);
+          for (const line of detail.stdout.split(/\r?\n/)) {
+            const match = line.match(/^\s*(models|routing|name)\s*[:=]\s*(.+)$/i);
+            if (!match) continue;
+            const key = match[1].toLowerCase();
+            if (key === "models") group.models = match[2].trim();
+            if (key === "routing") group.routing = match[2].trim();
+            if (key === "name") group.name = match[2].trim();
+          }
+        } catch {}
+      }
+      const current = chat.provider;
+      const prefs = loadModelPrefs();
+      const stored = agentChecked(prefs, agentName);
+      const allValues = [...custom.map((item) => item.value), ...groups.map((group) => group.provider)];
+      const checked = Array.isArray(prefs[agentName]) ? stored : allValues;
+      const checkedSet = new Set(checked);
+      for (const item of custom) { item.current = item.value === current; item.checked = checkedSet.has(item.value); }
+      for (const group of groups) { group.current = group.provider === current; group.checked = checkedSet.has(group.provider); }
+      return sendJson(res, 200, { custom, groups, current, checked, chat });
+    }
+    if (action === "custom" && req.method === "POST") {
+      const body = await readJson(req);
+      const family = String(body.family || "").trim().toLowerCase();
+      const alias = String(body.alias || "").trim();
+      const model = String(body.model || "").trim();
+      const uri = String(body.uri || "").trim();
+      const apiKey = String(body.apiKey || "").trim();
+      if (!validFamily(family)) return sendJson(res, 400, { error: "类型只能是 openai、anthropic 或 ollama" });
+      if (!validAlias(alias)) return sendJson(res, 400, { error: "别名只能用英文、数字、下划线或短横线，且以字母数字开头" });
+      if (model && /^[\x00-\x1f\x7f]/.test(model)) return sendJson(res, 400, { error: "模型名包含非法字符" });
+      if (uri && /^[\x00-\x1f\x7f]/.test(uri)) return sendJson(res, 400, { error: "接口地址包含非法字符" });
+      if (body.update && body.existing) {
+        const existing = String(body.existing);
+        if (existing !== `${family}.${alias}`) return sendJson(res, 400, { error: "别名和类型不允许修改" });
+      } else if (body.update) {
+        return sendJson(res, 400, { error: "缺少原始模型引用" });
+      }
+      if (!model) return sendJson(res, 400, { error: "请填写模型名" });
+      if (!/^https?:\/\//i.test(uri)) return sendJson(res, 400, { error: "接口地址必须是 http:// 或 https://" });
+      const prefix = `providers.models.${family}.${alias}`;
+      const writes = [[`${prefix}.model`, model], [`${prefix}.uri`, uri]];
+      if (apiKey) writes.push([`${prefix}.api_key`, apiKey]);
+      for (const [path, value] of writes) {
+        const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
+        if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
+      }
+      const reload = await postUpstream("/admin/reload", headers, "");
+      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
+      return sendJson(res, 200, { ok: true, value: `${family}.${alias}` });
+    }
+    if (action === "custom" && req.method === "DELETE") {
+      const body = await readJson(req);
+      const value = String(body.value || "");
+      const match = value.match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
+      if (!match || !validFamily(match[1]) || !validAlias(match[2])) return sendJson(res, 400, { error: "无效的模型引用" });
+      const fallback = String(body.fallback || "").trim();
+      if (fallback && fallback !== value) {
+        if (!/^[a-z]+\.[A-Za-z0-9_]+$/.test(fallback)) return sendJson(res, 400, { error: "无效的回退模型引用" });
+        const select = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${body.agent || "simple_agent"}.model_provider`, value: fallback }), "PUT");
+        if (select.status < 200 || select.status >= 300) return sendJson(res, select.status, select.data || { error: "切换回退模型失败" });
+      }
+      const result = await postUpstream(`/api/config/map-key?path=${encodeURIComponent("providers.models." + match[1])}&key=${encodeURIComponent(match[2])}`, headers, "", "DELETE");
+      if (result.status < 200 || result.status >= 300) {
+        const reason = result.data?.message ? `（${result.data.message}）` : "";
+        return sendJson(res, result.status, { error: `删除失败${reason}` });
+      }
+      const reload = await postUpstream("/admin/reload", headers, "");
+      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action === "group" && req.method === "POST") {
+      const body = await readJson(req);
+      const name = String(body.name || "").trim();
+      const models = String(body.models || "").trim();
+      const routing = String(body.routing || "order").trim();
+      if (!/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/.test(name)) return sendJson(res, 400, { error: "组名只能用英文、数字、空格、点、下划线或短横线" });
+      if (!models) return sendJson(res, 400, { error: "请填写成员模型" });
+      if (!["order", "free", "cheap", "fast", "drain", "weight"].includes(routing)) return sendJson(res, 400, { error: "路由策略无效" });
+      try {
+        const result = await runMagpie(["group", "add", name, `models=${models}`, `routing=${routing}`]);
+        const message = [result.stdout, result.stderr].join(" ").trim();
+        if (/unknown model|magpie knows no model/i.test(message)) return sendJson(res, 400, { error: "magpie 里还没有这些模型，请先在 magpie 添加 provider 或改用已存在的模型名" });
+        if (message && !/added|created|group/i.test(message)) return sendJson(res, 400, { error: message.slice(0, 500) });
+      } catch (error) {
+        const message = String(error.message || "");
+        if (/unknown model|magpie knows no model/i.test(message)) return sendJson(res, 400, { error: "magpie 里还没有这些模型，请先在 magpie 添加 provider 或改用已存在的模型名" });
+        return sendJson(res, 500, { error: message });
+      }
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action === "group" && req.method === "DELETE") {
+      const body = await readJson(req);
+      const id = String(body.id || "");
+      if (!/^[A-Za-z0-9_.-]+$/.test(id)) return sendJson(res, 400, { error: "无效的路由组 id" });
+      try { await runMagpie(["group", "rm", id]); }
+      catch (error) { return sendJson(res, 500, { error: error.message }); }
+      const remove = await postUpstream(`/api/config/map-key?path=${encodeURIComponent("providers.models.openai")}&key=${encodeURIComponent(`magpie_${id}`)}`, headers, "", "DELETE");
+      if (remove.status >= 300 && remove.status !== 404) return sendJson(res, remove.status, { error: "magpie 组已删，但清理 ZeroClaw provider 失败" });
+      const reload = await postUpstream("/admin/reload", headers, "");
+      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action === "probe" && req.method === "POST") {
+      // 只探用户已加的自定义模型，不探 magpie 内部协议。
+      const body = await readJson(req);
+      const family = String(body.family || "").trim().toLowerCase();
+      if (!validFamily(family)) return sendJson(res, 400, { error: "无效的模型类型" });
+      const alias = String(body.alias || "").trim();
+      if (!validAlias(alias)) return sendJson(res, 400, { error: "无效的别名" });
+      if (alias === "default" || alias.startsWith("agent_")) return sendJson(res, 400, { error: "内置模型不参与检测" });
+      let uri = String(body.uri || "").trim();
+      let model = String(body.model || "").trim();
+      // 前端只传 family/alias 时，从配置里补出真实 uri/model，避免探错地址。
+      if (!uri) {
+        try {
+          const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+          const prefix = `providers.models.${family}.${alias}.`;
+          for (const entry of (list.data && list.data.entries) || []) {
+            if (!entry || !entry.populated) continue;
+            if (entry.path === `${prefix}uri`) uri = String(entry.value || "");
+            if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");
+          }
+        } catch {}
+      }
+      if (!/^https?:\/\//i.test(uri)) return sendJson(res, 200, { status: "unknown", ok: false, detail: "没有可探测的 http 地址" });
+      const result = await probeEndpoint(uri);
+      const detail = String(result.detail || "").slice(0, 300);
+      return sendJson(res, 200, {
+        status: result.status, ok: Boolean(result.ok), reachable: result.reachableName || "",
+        model, detail: detail,
+      });
+    }
+    if (action === "toggle" && req.method === "POST") {
+      const body = await readJson(req);
+      const value = String(body.value || "").trim();
+      const agentName = String(body.agent || "simple_agent");
+      if (!validAlias(agentName)) return sendJson(res, 400, { error: "无效的 agent 名称" });
+      if (!/^[a-z]+\.[A-Za-z0-9_.-]+$/.test(value)) return sendJson(res, 400, { error: "无效的模型引用" });
+      const prefs = loadModelPrefs();
+      const list = new Set(agentChecked(prefs, agentName));
+      if (body.checked === false) list.delete(value); else list.add(value);
+      setAgentChecked(prefs, agentName, [...list]);
+      saveModelPrefs(prefs);
+      return sendJson(res, 200, { ok: true, checked: [...list] });
+    }
+    if (action === "select" && req.method === "POST") {
+      const body = await readJson(req);
+      const value = String(body.value || "");
+      const agentName = String(body.agent || "simple_agent");
+      if (!validAlias(agentName)) return sendJson(res, 400, { error: "无效的 agent 名称" });
+      if (body.kind === "group") {
+        const id = String(body.id || "");
+        if (!/^[A-Za-z0-9_.-]+$/.test(id)) return sendJson(res, 400, { error: "无效的路由组 id" });
+        const prefix = `providers.models.openai.magpie_${id}`;
+        const writes = [
+          [`${prefix}.uri`, MAGPIE_GATEWAY_URI],
+          [`${prefix}.model`, magpieModelName(id)],
+        ];
+        for (const [path, fieldValue] of writes) {
+          const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value: fieldValue }), "PUT");
+          if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
+        }
+      } else if (!/^[a-z]+\.[A-Za-z0-9_-]+$/.test(value)) {
+        return sendJson(res, 400, { error: "无效的模型引用" });
+      }
+      const selected = body.kind === "group" ? `openai.magpie_${body.id}` : value;
+      const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: selected }), "PUT");
+      if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: "切换模型失败" });
+      const reload = await postUpstream("/admin/reload", headers, "");
+      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
+      return sendJson(res, 200, { ok: true, value: selected });
+    }
+    return sendJson(res, 404, { error: "未知模型接口" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "模型操作失败" });
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  let url;
+  try { url = new URL(req.url, "http://localhost"); } catch { return sendJson(res, 400, { error: "请求路径错误" }); }
+
+  if (url.pathname === "/auth/status") {
+    return sendJson(res, 200, {
+      available: true,
+      configured: Boolean(loadCredential()),
+      authenticated: Boolean(getSession(req)),
+    });
+  }
+
+  // 直接访问路径：magpie 走网关前缀反代，浏览器带着网关 cookie 即可，不需要 web key。
+  // 例外：设置 MAGPIE_WEB_URL（例如沙盒公网隧道 4430 域名）时仍走独立地址并附上 key。
+  function magpieDirectUrl(req) {
+    const proto = isSecureReq(req) ? "https" : "http";
+    const host = String(req.headers["x-forwarded-host"] || req.headers.host || "");
+    return `${proto}://${host}${MAGPIE_PREFIX}/`;
+  }
+  function magpieTargetUrl(req) {
+    if (process.env.MAGPIE_WEB_URL) {
+      const magpieWebKey = readMagpieWebKey();
+      return `${process.env.MAGPIE_WEB_URL}/?k=${encodeURIComponent(magpieWebKey)}`;
+    }
+    return magpieDirectUrl(req);
+  }
+
+  if (url.pathname === "/auth/magpie-url") {
+    if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+    return sendJson(res, 200, { url: magpieTargetUrl(req) });
+  }
+
+  if (url.pathname === "/auth/magpie-open") {
+    if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+    res.writeHead(302, { Location: magpieTargetUrl(req), "Cache-Control": "no-store" });
+    return res.end();
+  }
+
+  if (url.pathname === "/auth/dashboard/model") {
+    return handleDashboardModel(req, res, url.searchParams.get("agent"));
+  }
+  if (url.pathname.startsWith("/auth/market/")) {
+    return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));
+  }
+  if (url.pathname.startsWith("/auth/backup/")) {
+    return handleBackupApi(req, res, url.pathname.slice("/auth/backup/".length));
+  }
+  if (url.pathname.startsWith("/auth/update/")) {
+    return handleUpdateApi(req, res, url.pathname.slice("/auth/update/".length));
+  }
+  if (url.pathname.startsWith("/auth/models/")) {
+    return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));
+  }
+  if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
+  if (url.pathname === "/auth/setup" && req.method === "POST") return handleSetup(req, res);
+  if (url.pathname === "/auth/login" && req.method === "POST") return handleLogin(req, res);
+  if (url.pathname === "/auth/logout" && req.method === "POST") {
+    clearSession(req, res);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  return proxyHttp(req, res);
+});
+
+server.on("upgrade", proxyUpgrade);
+if (require.main === module) {
+  server.listen(LISTEN_PORT, "0.0.0.0", () => {
+    console.log(`password gateway listening on 0.0.0.0:${LISTEN_PORT}`);
+  });
+  setInterval(maybeAutoPush, 60 * 1000);
+  setTimeout(maybeAutoPush, 10 * 1000);
+}
+
+module.exports = { server };

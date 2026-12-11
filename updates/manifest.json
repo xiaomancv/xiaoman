@@ -1,0 +1,98 @@
+{
+  "version": "20261211.1",
+  "generated": "2026-12-11T06:21:19Z",
+  "files": [
+    {
+      "path": "VERSION",
+      "sha256": "6484704e68b7628808d5aec29d04c762727a948353571a436f085e7d9bd7a826",
+      "size": 11
+    },
+    {
+      "path": "bin/magpie",
+      "sha256": "0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731",
+      "size": 70243000,
+      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie"
+    },
+    {
+      "path": "bin/zeroclaw",
+      "sha256": "1d24b201523d09ab43f2f4a2723e4ae7edcf0eb85a1790d285ede3322bf0e760",
+      "size": 78004528,
+      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/zeroclaw"
+    },
+    {
+      "path": "config.toml.example",
+      "sha256": "0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805",
+      "size": 16755
+    },
+    {
+      "path": "gateway/auth-gateway.js",
+      "sha256": "36f64a81a430f4e6df560592dc626e74d2ac49c2f0c7aa553cebfb66e9189172",
+      "size": 76780
+    },
+    {
+      "path": "scripts/docker-entrypoint.sh",
+      "sha256": "8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b",
+      "size": 2468
+    },
+    {
+      "path": "scripts/install.sh",
+      "sha256": "f32563d1b0273d8cc131d3333af8ccfb19bba5dcf36e2bd475ae6990285a4eca",
+      "size": 10780
+    },
+    {
+      "path": "scripts/make-manifest.sh",
+      "sha256": "80053f8fd2058fcca08cf9bf3bcb658d0c646a54460a1f0f683e2919f627cfce",
+      "size": 1496
+    },
+    {
+      "path": "scripts/update.sh",
+      "sha256": "eedbf31dab6c239fc2627ba70ee5ba7247f5d0571495925f560ee55fc3e572d7",
+      "size": 7876
+    },
+    {
+      "path": "web/_app/assets/app.js",
+      "sha256": "cb079abef591d48c8ee594864096830ecbb2ef6b06db02fb70a757020bfd0ade",
+      "size": 112799
+    },
+    {
+      "path": "web/_app/assets/styles.css",
+      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
+      "size": 23042
+    },
+    {
+      "path": "web/_app/index.html",
+      "sha256": "823b8390ed7a7778556aa1772d154c305434d18cecce97ec07fd502052add6b1",
+      "size": 394
+    },
+    {
+      "path": "web/app.js",
+      "sha256": "cb079abef591d48c8ee594864096830ecbb2ef6b06db02fb70a757020bfd0ade",
+      "size": 112799
+    },
+    {
+      "path": "web/assets/app.js",
+      "sha256": "cb079abef591d48c8ee594864096830ecbb2ef6b06db02fb70a757020bfd0ade",
+      "size": 112799
+    },
+    {
+      "path": "web/assets/index.html",
+      "sha256": "823b8390ed7a7778556aa1772d154c305434d18cecce97ec07fd502052add6b1",
+      "size": 394
+    },
+    {
+      "path": "web/assets/styles.css",
+      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
+      "size": 23042
+    },
+    {
+      "path": "web/index.html",
+      "sha256": "823b8390ed7a7778556aa1772d154c305434d18cecce97ec07fd502052add6b1",
+      "size": 394
+    },
+    {
+      "path": "web/styles.css",
+      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
+      "size": 23042
+    }
+  ]
+}

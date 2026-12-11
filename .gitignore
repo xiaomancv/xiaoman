@@ -1,0 +1,6 @@
+*.tar.gz
+*.log
+.staging/
+# 二进制走 GitHub Releases 附件（manifest 的 url 字段），不进 git 历史
+updates/bin/zeroclaw
+updates/bin/magpie

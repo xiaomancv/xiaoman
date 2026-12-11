@@ -1,0 +1,24 @@
+{
+  "version": "20261211.1",
+  "generated": "2026-12-11T05:52:26Z",
+  "files": [
+    {"path":"VERSION","sha256":"6484704e68b7628808d5aec29d04c762727a948353571a436f085e7d9bd7a826","size":11},
+    {"path":"bin/magpie","sha256":"0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731","size":70243000},
+    {"path":"bin/zeroclaw","sha256":"1d24b201523d09ab43f2f4a2723e4ae7edcf0eb85a1790d285ede3322bf0e760","size":78004528},
+    {"path":"config.toml.example","sha256":"0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805","size":16755},
+    {"path":"gateway/auth-gateway.js","sha256":"36f64a81a430f4e6df560592dc626e74d2ac49c2f0c7aa553cebfb66e9189172","size":76780},
+    {"path":"scripts/docker-entrypoint.sh","sha256":"8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b","size":2468},
+    {"path":"scripts/install.sh","sha256":"f32563d1b0273d8cc131d3333af8ccfb19bba5dcf36e2bd475ae6990285a4eca","size":10780},
+    {"path":"scripts/make-manifest.sh","sha256":"80053f8fd2058fcca08cf9bf3bcb658d0c646a54460a1f0f683e2919f627cfce","size":1496},
+    {"path":"scripts/update.sh","sha256":"97d1ad40f32491be916fbeb9fa87c8aec2f545bf862de0622484253c186026eb","size":7513},
+    {"path":"web/_app/assets/app.js","sha256":"6dc0955a615cb4f380a96443238abe69d5b15e402ee65f3a319422c4f97b35dd","size":112396},
+    {"path":"web/_app/assets/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042},
+    {"path":"web/_app/index.html","sha256":"7083a040a072544e74e3bd5a4c784654cc1d7b7169ccc11517b60c75374f8ae6","size":382},
+    {"path":"web/app.js","sha256":"6dc0955a615cb4f380a96443238abe69d5b15e402ee65f3a319422c4f97b35dd","size":112396},
+    {"path":"web/assets/app.js","sha256":"6dc0955a615cb4f380a96443238abe69d5b15e402ee65f3a319422c4f97b35dd","size":112396},
+    {"path":"web/assets/index.html","sha256":"7083a040a072544e74e3bd5a4c784654cc1d7b7169ccc11517b60c75374f8ae6","size":382},
+    {"path":"web/assets/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042},
+    {"path":"web/index.html","sha256":"7083a040a072544e74e3bd5a4c784654cc1d7b7169ccc11517b60c75374f8ae6","size":382},
+    {"path":"web/styles.css","sha256":"f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a","size":23042}
+  ]
+}

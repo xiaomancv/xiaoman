@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# 小满一键安装脚本（傻瓜式）
+# 用法：tar xzf xiaoman-installer.tar.gz && cd xiaoman-installer && sudo bash scripts/install.sh
+# 幂等：可重复运行；已有配置不覆盖；端口占用自动顺延；开机自启 systemd/cron 二选一。
+# 程序装到固定 APP_DIR（默认 /opt/xiaoman/app），数据留在 DATA_ROOT，热更新只动程序目录。
+# 搬家兼容：所有路径/端口可 env 覆盖，默认值等于标准部署。
+set -euo pipefail
+
+SOURCE_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+DATA_ROOT="${XIAOMAN_DATA_ROOT:-/opt/xiaoman}"
+APP_DIR="${XIAOMAN_APP_DIR:-$DATA_ROOT/app}"
+ZC_HOME="${XIAOMAN_ZC_HOME:-$DATA_ROOT/.zeroclaw}"
+ZC_PORT_BASE="${ZEROCLAW_PORT:-42617}"
+GW_PORT_BASE="${AUTH_GATEWAY_PORT:-42717}"
+MAGPIE_PORT_BASE="${MAGPIE_PORT:-4430}"
+BIND_HOST="${XIAOMAN_BIND_HOST:-0.0.0.0}"
+SERVICE_USER="${XIAOMAN_USER:-root}"
+AUTO_START="${XIAOMAN_AUTOSTART:-1}"
+UPDATE_URL="${XIAOMAN_UPDATE_URL:-}"
+
+log() { echo "[xiaoman] $*"; }
+die() { echo "[xiaoman] 错误：$*" >&2; exit 1; }
+
+detect_server_ip() {
+  local ip=""
+  for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com; do
+    ip="$(curl -fsSL --noproxy '*' --connect-timeout 3 --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]')" || continue
+    [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && { echo "$ip"; return 0; }
+  done
+  ip="$(hostname -I 2>/dev/null | awk '{print $1}')"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && { echo "$ip"; return 0; }
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '/src/{print $NF; exit}')"
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && echo "$ip"
+}
+
+[ "$(id -u)" -eq 0 ] || die "请用 root 运行（sudo bash scripts/install.sh）"
+[ -x "$SOURCE_DIR/bin/zeroclaw" ] || die "缺少 bin/zeroclaw，安装包不完整"
+[ -x "$SOURCE_DIR/bin/magpie" ] || die "缺少 bin/magpie，安装包不完整"
+command -v sha256sum >/dev/null || die "缺少 sha256sum"
+
+mkdir -p "$DATA_ROOT" "$ZC_HOME" "$DATA_ROOT/auth-gateway" "$DATA_ROOT/logs"
+chmod 700 "$DATA_ROOT/auth-gateway" "$ZC_HOME"
+
+# ---------- 1. 安装依赖（Node >= 18、magpie 运行库） ----------
+install_deps() {
+  local need_apt=0
+  if command -v node >/dev/null 2>&1; then
+    local v; v="$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)"
+    if [ "$v" -ge 18 ] 2>/dev/null; then
+      log "Node 已就绪：$(node --version)"
+    else
+      log "Node 版本过低（$v），将安装 Node 20"; need_apt=1
+    fi
+  else
+    log "未检测到 Node，将安装 Node 20"; need_apt=1
+  fi
+  local missing=""
+  for lib in libwayland-client.so.0 libgtk-3.so.0 libgdk-3.so.0 libwebkit2gtk-4.1.so.0 \
+             libjavascriptcoregtk-4.1.so.0 libsoup-3.0.so.0 libX11.so.6; do
+    ldconfig -p 2>/dev/null | grep -q "$lib" || missing="$missing $lib"
+  done
+  if [ -n "$missing" ]; then log "缺少 magpie 运行库：$missing"; need_apt=1
+  else log "magpie 运行库齐全"; fi
+
+  [ "$need_apt" -eq 1 ] || return 0
+  command -v apt-get >/dev/null || die "当前系统无 apt-get，请手动安装 Node>=18 与 GTK/WebKit 运行库后重试"
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update -qq
+  local pkgs=""
+  if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -lt 18 ] 2>/dev/null; then
+    pkgs="$pkgs nodejs npm"
+  fi
+  local gtk_pkg="libgtk-3-0"
+  local cand; cand="$(apt-cache policy libgtk-3-0t64 2>/dev/null | awk '/Candidate:/{print $2}')"
+  [ -n "$cand" ] && [ "$cand" != "(none)" ] && gtk_pkg="libgtk-3-0t64"
+  pkgs="$pkgs $gtk_pkg libwebkit2gtk-4.1-0 libwayland-client0 libx11-6"
+  log "apt 安装：$pkgs"
+  apt-get install -y -qq $pkgs
+  if command -v node >/dev/null 2>&1 && [ "$(node -p 'process.versions.node.split(".")[0]' 2>/dev/null || echo 0)" -lt 18 ] 2>/dev/null; then
+    log "仓库 Node 过低，改用 NodeSource Node 20"
+    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && apt-get install -y -qq nodejs
+  fi
+  command -v node >/dev/null || die "Node 安装失败"
+  log "Node 就绪：$(node --version)"
+}
+install_deps
+
+# ---------- 2. 停掉旧实例（幂等重装：覆盖二进制前必须先停进程，否则 Text file busy） ----------
+stop_running() {
+  command -v pkill >/dev/null 2>&1 || return 0
+  if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xiaoman.service 2>/dev/null; then
+    log "停止旧服务 xiaoman.service…"
+    systemctl stop xiaoman.service >/dev/null 2>&1 || true
+  fi
+  for pf in daemon magpie gateway; do
+    [ -f "$DATA_ROOT/$pf.pid" ] && kill "$(cat "$DATA_ROOT/$pf.pid")" 2>/dev/null || true
+  done
+  pkill -f '[b]in/zeroclaw' 2>/dev/null || true
+  pkill -f '[b]in/magpie' 2>/dev/null || true
+  pkill -f '[g]ateway/auth-gateway.js' 2>/dev/null || true
+  sleep 2
+}
+stop_running
+
+# ---------- 3. 端口自动分配 ----------
+pick_port() {
+  local base=$1 used=$2 p
+  for i in $(seq 0 100); do
+    p=$((base + i))
+    if ! echo "$used" | grep -qw "$p" && ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$p\$"; then
+      echo "$p"; return 0
+    fi
+  done
+  die "端口 $base 起连续 100 个都被占用"
+}
+USED=""
+ZC_PORT="$(pick_port "$ZC_PORT_BASE" "$USED")"; USED="$USED $ZC_PORT"
+MAGPIE_PORT="$(pick_port "$MAGPIE_PORT_BASE" "$USED")"; USED="$USED $MAGPIE_PORT"
+GW_PORT="$(pick_port "$GW_PORT_BASE" "$USED")"; USED="$USED $GW_PORT"
+log "端口分配：内核=$ZC_PORT magpie=$MAGPIE_PORT 网关=$GW_PORT"
+
+if [ ! -s "$DATA_ROOT/.env" ]; then
+  MAGPIE_KEY="$(openssl rand -hex 24 2>/dev/null || tr -dc 'a-f0-9' </dev/urandom | head -c 48)"
+  cat > "$DATA_ROOT/.env" <<EOF
+export XIAOMAN_DATA_ROOT="$DATA_ROOT"
+export XIAOMAN_APP_DIR="$APP_DIR"
+export XIAOMAN_ZC_HOME="$ZC_HOME"
+export ZEROCLAW_PORT="$ZC_PORT"
+export MAGPIE_PORT="$MAGPIE_PORT"
+export AUTH_GATEWAY_PORT="$GW_PORT"
+export XIAOMAN_BIND_HOST="$BIND_HOST"
+export MAGPIE_WEB_KEY="$MAGPIE_KEY"
+export HOME="$DATA_ROOT"
+EOF
+  chmod 600 "$DATA_ROOT/.env"
+else
+  log "已保留现有 .env（端口/密钥不覆盖）"
+fi
+
+# ---------- 3. 程序目录（固定位置，热更新只动这里） ----------
+if [ -d "$APP_DIR" ] && [ ! -f "$APP_DIR/.xiaoman-installed" ]; then
+  BACKUP="$DATA_ROOT/app-preinstall-$(date +%Y%m%d-%H%M%S)"
+  mv "$APP_DIR" "$BACKUP"
+  log "原目录非小满程序，已备份到 $BACKUP"
+fi
+mkdir -p "$APP_DIR"
+cp -a "$SOURCE_DIR"/bin/. "$APP_DIR"/bin/
+cp -a "$SOURCE_DIR"/gateway/. "$APP_DIR"/gateway/
+cp -a "$SOURCE_DIR"/web/. "$APP_DIR"/web/
+cp -a "$SOURCE_DIR"/scripts/. "$APP_DIR"/scripts/
+cp -f "$SOURCE_DIR/config.toml.example" "$APP_DIR"/ 2>/dev/null || true
+[ -f "$SOURCE_DIR/VERSION" ] && cp -f "$SOURCE_DIR/VERSION" "$APP_DIR"/
+touch "$APP_DIR/.xiaoman-installed"
+
+# 更新源配置（客户可改；默认随包里的 UPDATE_URL 决定）
+if [ ! -s "$DATA_ROOT/update.conf" ]; then
+  cat > "$DATA_ROOT/update.conf" <<EOF
+# 小满热更新源：一个目录 URL，里面放 manifest.json 和增量包
+XIAOMAN_UPDATE_URL="${UPDATE_URL:-https://UPDATE_HOST/xiaoman-updates/}"
+EOF
+  chmod 600 "$DATA_ROOT/update.conf"
+fi
+
+# ---------- 4. 配置（首次生成，不覆盖已有） ----------
+WEB_DEST="$APP_DIR/web"
+CFG="$ZC_HOME/config.toml"
+if [ ! -f "$CFG" ]; then
+  sed "s#__WEB_DIST_DIR__#$WEB_DEST#" "$APP_DIR/config.toml.example" > "$CFG"
+  sed -i "s/^port = 42617$/port = $ZC_PORT/" "$CFG"
+  chmod 600 "$CFG"
+  log "已生成配置 $CFG（模型 API 留空，装完去设置页填）"
+else
+  log "配置已存在，保留：$CFG"
+fi
+
+# ---------- 5. 启动脚本（供 start/restart/update 复用） ----------
+START="$DATA_ROOT/start.sh"
+cat > "$START" <<EOF
+#!/usr/bin/env bash
+set -u
+source "$DATA_ROOT/.env"
+LOG="$DATA_ROOT/logs"; mkdir -p "\$LOG"
+APP="$APP_DIR"
+cd "\$APP"
+
+HOME="\$HOME" setsid nohup ./bin/zeroclaw --config-dir "$ZC_HOME" daemon --port "\$ZEROCLAW_PORT" --host 127.0.0.1 > "\$LOG/daemon.out" 2>&1 < /dev/null &
+echo \$! > "$DATA_ROOT/daemon.pid"
+sleep 3
+HOME="\$HOME" MAGPIE_WEB_KEY="\$MAGPIE_WEB_KEY" nohup ./bin/magpie web --no-open --addr "127.0.0.1:\$MAGPIE_PORT" > "\$LOG/magpie.out" 2>&1 < /dev/null &
+echo \$! > "$DATA_ROOT/magpie.pid"
+sleep 2
+HOME="\$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="\$MAGPIE_PORT" MAGPIE_PASSTHROUGH=1 \\
+  AUTH_GATEWAY_PORT="\$AUTH_GATEWAY_PORT" ZEROCLAW_HOST=127.0.0.1 ZEROCLAW_PORT="\$ZEROCLAW_PORT" \\
+  AUTH_GATEWAY_DATA="$DATA_ROOT/auth-gateway" ZC_HOME="$ZC_HOME" \\
+  MAGPIE_CLI="\$APP/bin/magpie" MAGPIE_CONFIG_DIR="\$HOME/.config/magpie" \\
+  setsid nohup node gateway/auth-gateway.js > "\$LOG/gateway.out" 2>&1 < /dev/null &
+echo \$! > "$DATA_ROOT/gateway.pid"
+echo "[xiaoman] started: kernel=\$ZEROCLAW_PORT magpie=\$MAGPIE_PORT gateway=\$AUTH_GATEWAY_PORT"
+EOF
+chmod +x "$START"
+chmod +x "$APP_DIR/scripts/update.sh" "$APP_DIR/scripts/make-manifest.sh" 2>/dev/null || true
+# 全局热更新命令入口
+cat > /usr/local/bin/xiaoman-update <<EOF
+#!/usr/bin/env bash
+exec bash "$APP_DIR/scripts/update.sh" "\$@"
+EOF
+chmod +x /usr/local/bin/xiaoman-update
+
+# ---------- 6. 开机自启 ----------
+if [ "$AUTO_START" = "1" ]; then
+  if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    cat > /etc/systemd/system/xiaoman.service <<EOF
+[Unit]
+Description=XiaoMan Agent
+After=network-online.target
+[Service]
+Type=forking
+User=$SERVICE_USER
+ExecStart=$START
+RemainAfterExit=yes
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target
+EOF
+    systemctl daemon-reload >/dev/null 2>&1 || true
+    systemctl enable xiaoman.service >/dev/null 2>&1 || true
+    log "已注册 systemd 服务 xiaoman.service（开机自启）"
+  elif command -v crontab >/dev/null 2>&1; then
+    (crontab -l 2>/dev/null | grep -v "$START"; echo "@reboot sleep 10 && $START") | crontab - || true
+    log "已写 crontab @reboot 自启"
+  else
+    log "无 systemd/crontab，请手动设置开机运行 $START"
+  fi
+fi
+
+# ---------- 7. 立即启动 ----------
+if [ "${XIAOMAN_NO_START:-0}" != "1" ]; then
+  log "启动小满…"
+  bash "$START"
+  sleep 4
+fi
+echo
+source "$DATA_ROOT/.env" 2>/dev/null || true
+SERVER_IP="$(detect_server_ip || true)"
+[ -n "$SERVER_IP" ] || SERVER_IP="<服务器IP>"
+log "安装完成。控制台：http://$SERVER_IP:$GW_PORT"
+PAIR_CODE="$(cd "$APP_DIR" && HOME="$HOME" ./bin/zeroclaw gateway get-paircode --new 2>/dev/null | grep -oE 'X-Pairing-Code: *[A-Za-z0-9]+' | awk '{print $NF}')"
+if [ -n "$PAIR_CODE" ]; then
+  log "一次性配对码（首次设置填入，用完作废）：$PAIR_CODE"
+else
+  log "一次性配对码：在服务器执行 cd $APP_DIR && HOME=$HOME ./bin/zeroclaw gateway get-paircode --new 获取"
+fi
+log "模型 API 在「设置 → 模型」里自己填（DeepSeek 等 OpenAI 兼容）。"
+log "热更新：bash $APP_DIR/scripts/update.sh  或  xiaoman-update"
+log "数据与日志：$DATA_ROOT"

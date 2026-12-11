@@ -1,0 +1,2353 @@
+const SESSION_KEY = "custom_ui_session";
+const CONTEXT_USAGE_KEY = "custom_ui_context_usage";
+const PENDING_KEY = "custom_ui_pending";
+localStorage.removeItem("zeroclaw_token");
+const state = {
+  token: "",
+  page: "conversation",
+  setting: "config",
+  configTab: "overview",
+  agents: [],
+  agent: "complex_agent",
+  sessions: [],
+  sessionId: localStorage.getItem(SESSION_KEY) || "",
+  ws: null,
+  messages: [],
+  connected: false,
+  sessionDrawerOpen: false,
+  modelOptions: [],
+  modelProvider: "",
+  runtimeProfile: "default",
+  thinkingLevel: "medium",
+  riskProfile: "default",
+  autonomyLevel: "supervised",
+  contextOpen: false,
+  contextUsed: loadSessionContextUsage(localStorage.getItem(SESSION_KEY) || ""),
+  contextWindow: 0,
+  contextModelWindow: 0,
+  contextCompacting: false,
+  lastTokenSpeed: 0,
+  lastTurnWaitMs: 0,
+  lastInputTokens: 0,
+  lastOutputTokens: 0,
+  turnStartedAt: 0,
+  turnFirstTokenAt: 0,
+  turnOutputTokens: 0,
+  turnTimer: null,
+  syncTimer: null,
+  syncTicks: 0,
+  reconnectAttempt: 0,
+  reconnectTimer: null,
+  thinking: false,
+  typeTimer: null,
+  typing: null,
+  settingsLoaded: false,
+  settingsAgent: "",
+  // 内核在 supervised/readonly 下会停下来等审批：{request_id, tool, summary,
+  // timeout_secs, receivedAt, resolved}。不持久化——刷新后旧连接上的
+  // pending 审批已被内核丢弃，重建卡片只会让人误以为还能点。
+  pendingApproval: null,
+  approvalTimer: null,
+  updateInfo: null,
+  updateBusy: false,
+  updateMessage: "",
+};
+
+const app = document.getElementById("app");
+const pages = ["conversation", "dashboard", "plugins"];
+const settingPages = ["config", "backup", "magpie", "models", "about"];
+const CONFIG_TABS = ["overview", "memory", "logs", "raw"];
+
+function escapeHtml(value) {
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+  })[ch]);
+}
+
+function pairCodeFromUrl() {
+  return new URLSearchParams(location.search).get("code") || "";
+}
+
+function formatBytes(bytes) {
+  const b = Number(bytes || 0);
+  if (b < 1) return "0";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0, n = b;
+  while (n >= 1024 && i < units.length - 1) { n /= 1024; i += 1; }
+  return `${n >= 10 || i === 0 ? Math.round(n) : n.toFixed(1)}${units[i]}`;
+}
+
+function magpieSourcesText(data) {
+  if (!data) return "";
+  const memories = Array.isArray(data.memories) ? data.memories : [];
+  const models = Array.isArray(data.models) ? data.models : [];
+  const lines = [];
+  if (memories.length) {
+    lines.push(`检测到 ${memories.length} 个记忆文件（共 ${formatBytes(data.total_bytes)}）`);
+    memories.slice(0, 6).forEach((m) => lines.push(`  ${m.root}/${m.name}  ${formatBytes(m.size)}`));
+    if (memories.length > 6) lines.push("  …");
+  }
+  if (models.length) {
+    const sized = models.filter((m) => m.size > 0);
+    const total = sized.reduce((sum, m) => sum + m.size, 0);
+    lines.push(`检测到 ${models.length} 个模型目录（共 ${formatBytes(total)}）`);
+    sized.slice(0, 8).forEach((m) => lines.push(`  ${m.dir}  ${formatBytes(m.size)}`));
+    if (sized.length > 8) lines.push(`  … 共 ${sized.length} 个含权重`);
+    if (data.models_dir) lines.push(`  模型根目录 ${data.models_dir}${data.model_root_exists === false ? "（目录不存在）" : ""}`);
+  }
+  return lines.join("\n") || "未检测到需要打包的数据";
+}
+
+async function loadMagpieSources(setOutput, backup) {
+  try {
+    const data = await api(`/auth/backup/sources?backup=${backup ? "1" : "0"}`);
+    setOutput(`可打包内容（magpie 默认包含）\n${magpieSourcesText(data)}\n\n正在打包，请稍候…`);
+  } catch (e) {
+    setOutput(`预览失败：${e.message}`);
+  }
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  const isForm = options.body instanceof FormData;
+  if (options.body && !isForm && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin" });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  if (!response.ok) {
+    const reason = data && typeof data === "object" ? (data.error || data.message || data.reason) : text;
+    const error = new Error(`${response.status} ${reason || response.statusText}`);
+    error.status = response.status;
+    throw error;
+  }
+  return data;
+}
+
+function setError(message) {
+  const box = document.getElementById("error-box");
+  if (box) box.innerHTML = message ? `<div class="error">${escapeHtml(message)}</div>` : "";
+}
+
+async function loginView(message = "") {
+  let status = { configured: false, available: true };
+  try { status = await api("/auth/status"); } catch (error) {
+    if (!/401/.test(String(error.status || ""))) {
+      app.innerHTML = `<div class="login-wrap"><div class="login-card"><h1>ZeroClaw 控制台</h1><div class="error">${escapeHtml(error.message)}</div></div></div>`;
+      return;
+    }
+  }
+  const code = pairCodeFromUrl();
+  app.innerHTML = `
+    <div class="login-wrap">
+      <div class="login-card">
+        <h1>ZeroClaw 控制台</h1>
+        <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：设置密码并用配对码绑定。"}</p>
+        ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
+        <div class="field">
+          <label for="login-password">登录密码</label>
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 10 位，之后在任意设备用" }">
+        </div>
+        ${status.configured ? "" : `
+          <div class="field">
+            <label for="pair-code">一次性配对码</label>
+            <textarea id="pair-code" rows="2" placeholder="从服务器生成：zeroclaw gateway get-paircode --new">${escapeHtml(code)}</textarea>
+          </div>`}
+        <button class="btn primary" id="login-btn" style="width:100%">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
+        <p class="hint" style="margin-top:18px">
+          ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次需要配对码，以后换设备只用密码。密码只存在服务端加密文件里。"}
+        </p>
+      </div>
+    </div>`;
+  document.getElementById("login-btn").onclick = async () => {
+    const password = document.getElementById("login-password").value;
+    if (!password) { loginView("请填写密码。"); return; }
+    try {
+      if (status.configured) {
+        await api("/auth/login", { method: "POST", body: JSON.stringify({ password }) });
+      } else {
+        const pairingCode = document.getElementById("pair-code").value.trim();
+        if (!pairingCode) { loginView("请填写一次性配对码。"); return; }
+        await api("/auth/setup", { method: "POST", body: JSON.stringify({ password, pairing_code: pairingCode }) });
+      }
+      await renderApp();
+    } catch (error) {
+      loginView(error.message);
+    }
+  };
+}
+
+function normalizeHistoryMessages(messages) {
+  if (Array.isArray(messages)) return messages;
+  if (Array.isArray(messages?.messages)) return messages.messages;
+  return [];
+}
+
+async function loadSessionMessages(sessionId) {
+  if (!sessionId) return [];
+  let list = [];
+  try {
+    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
+    list = normalizeHistoryMessages(data).map((message) => ({
+      role: String(message.role || "assistant"),
+      content: String(message.content ?? ""),
+      created_at: message.created_at || "",
+    }));
+    const withTime = list.length > 1 && list.every((m) => m.created_at) &&
+      new Set(list.map((m) => m.created_at)).size > 1;
+    if (withTime) list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    if (list.length > 1 && list[0].role === "assistant" && list[list.length - 1].role === "user") list.reverse();
+  } catch {}
+  const dbList = list.slice();
+  const pending = (loadPending()[sessionId] || {}).messages || [];
+  for (const m of pending) {
+    if (!m.content) continue;
+    if (!list.some((x) => x.role === m.role && String(x.content || "").includes(String(m.content)))) {
+      list.push({ role: m.role, content: m.content, created_at: "" });
+    }
+  }
+  const allPending = loadPending();
+  const pend = allPending[sessionId];
+  if (pend && Array.isArray(pend.messages) && pend.messages.length) {
+    // 只有「pending 里已含 assistant 回复且这些消息都已落库」才算回合完成，可以清。
+    // 若 pending 末尾还是 user（回复没来），必须保留，否则刷新后丢掉回合状态。
+    const hasAssistant = pend.messages.some((m) => m.role === "assistant");
+    const allInDb = pend.messages.every((m) =>
+      dbList.some((x) => x.role === m.role && String(x.content || "").includes(String(m.content))));
+    if (hasAssistant && allInDb) savePending(sessionId, null);
+  }
+  return list;
+}
+
+async function ensureReady() {
+  const [, agentsResult, sessionsResult] = await Promise.all([
+    api("/api/status").catch(() => ({})),
+    api("/api/agents/available").catch(() => ({ agents: [] })),
+    api("/api/sessions").catch(() => ({ sessions: [] })),
+  ]);
+  state.agents = agentsResult.agents || [];
+  if (!state.agents.some((agent) => agent.alias === state.agent)) {
+    state.agent = state.agents.find((agent) => agent.enabled)?.alias || state.agents[0]?.alias || "default";
+  }
+  state.sessions = (sessionsResult.sessions || []).map((session) => ({
+    ...session,
+    id: session.id || session.session_id,
+  }));
+  if (!state.sessions.some((session) => session.id === state.sessionId)) {
+    state.sessionId = state.sessions[0]?.id || "";
+  }
+  state.messages = await loadSessionMessages(state.sessionId);
+}
+
+function updateBannerHtml() {
+  // 顶部不再自动提醒有更新（用户定档：不要一直提醒）；待生效状态保留提示
+  const info = state.updateInfo;
+  if (!info || !info.available || info.state !== "pending") return "";
+  return `<div class="update-banner pending"><span>新版 ${escapeHtml(info.pending || info.remote || "")} 已下载，尚未重启生效。</span><button class="btn primary" id="update-apply-top">重启生效</button></div>`;
+}
+
+async function applyUpdateWithConfirm() {
+  if (!confirm("重启并应用新版？服务会短暂中断，请先保存正在编辑的内容。")) return;
+  state.updateBusy = true;
+  const buttons = document.querySelectorAll("#update-apply-top, #about-apply");
+  buttons.forEach((button) => { button.disabled = true; button.textContent = "正在重启…"; });
+  state.updateMessage = "正在重启并应用新版，页面会短暂断开，请稍后刷新。";
+  try {
+    await api("/auth/update/apply", { method: "POST" });
+  } catch (error) {
+    // apply 会停掉网关自身，前端捕获到网络错误属于预期。
+  }
+  setTimeout(() => { location.reload(); }, 4500);
+}
+
+function shell(content) {
+  app.innerHTML = `
+    <div class="shell">
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="brand-mark">Z</div>
+          <div><div class="brand-name">ZeroClaw</div><div class="brand-sub">自建控制台</div></div>
+        </div>
+        <nav class="nav">
+          ${pages.map((page) => `<button data-page="${page}" class="${page === state.page ? "active" : ""}">${pageLabel(page)}</button>`).join("")}
+        </nav>
+        <div class="sidebar-foot">
+          <button id="settings-btn" class="${state.page === "settings" ? "active" : ""}">⚙ 设置</button>
+          <div class="hint">已连接 · ${escapeHtml(state.agent)}</div>
+          <button id="logout-btn">退出登录</button>
+        </div>
+      </aside>
+      <main class="main ${state.page === "conversation" ? "main-chat" : ""}">
+        <div id="error-box"></div>
+        <div id="update-banner-slot">${updateBannerHtml()}</div>
+        ${content}
+      </main>
+    </div>`;
+  const topOpen = document.getElementById("update-open-top");
+  if (topOpen) topOpen.onclick = async () => {
+    state.page = "settings";
+    state.setting = "about";
+    await renderApp();
+  };
+  const topApply = document.getElementById("update-apply-top");
+  if (topApply) topApply.onclick = applyUpdateWithConfirm;
+  app.querySelectorAll(".nav button").forEach((button) => {
+    button.onclick = async () => {
+      state.page = button.dataset.page;
+      await renderApp();
+    };
+  });
+  document.getElementById("settings-btn").onclick = async () => {
+    state.page = "settings";
+    await renderApp();
+  };
+  document.getElementById("logout-btn").onclick = async () => {
+    try { await api("/auth/logout", { method: "POST" }); } catch {}
+    localStorage.removeItem(SESSION_KEY);
+    state.sessionId = "";
+    disconnect();
+    loginView();
+  };
+}
+
+function pageLabel(page) {
+  return {
+    conversation: "对话", dashboard: "概览", plugins: "插件", settings: "设置",
+  }[page] || page;
+}
+
+function settingLabel(page) {
+  return {
+    config: "配置", backup: "备份", magpie: "magpie", models: "模型", about: "关于",
+  }[page] || page;
+}
+
+async function refreshUpdateBanner() {
+  const slot = document.getElementById("update-banner-slot");
+  if (!slot) return;
+  slot.innerHTML = updateBannerHtml();
+  const open = document.getElementById("update-open-top");
+  if (open) open.onclick = async () => {
+    state.page = "settings";
+    state.setting = "about";
+    await renderApp();
+  };
+  const apply = document.getElementById("update-apply-top");
+  if (apply) apply.onclick = applyUpdateWithConfirm;
+}
+
+async function renderApp() {
+  let auth = null;
+  try { auth = await api("/auth/status"); } catch {}
+  if (auth && !auth.authenticated) { loginView(); return; }
+  state.token = state.token || "session";
+  try {
+    await ensureReady();
+  } catch (error) {
+    if (/401|403|Unauthorized/i.test(error.message)) {
+      try { await api("/auth/logout", { method: "POST" }); } catch {}
+      loginView("登录已失效，请重新输入密码。");
+    } else {
+      loginView(error.message);
+    }
+    return;
+  }
+  if (state.page === "conversation" && (!state.settingsLoaded || state.settingsAgent !== state.agent)) {
+    // 不阻塞首屏：先出页面，设置回来再局部刷新下拉与按钮
+    const agentAtLoad = state.agent;
+    loadChatSettings().then(() => {
+      state.settingsLoaded = true;
+      state.settingsAgent = agentAtLoad;
+      if (state.page === "conversation" && state.settingsAgent === state.agent) refreshComposerControls();
+    }).catch(() => {});
+  }
+  const views = {
+    conversation: renderConversation,
+    dashboard: renderDashboard,
+    plugins: renderPlugins,
+    settings: renderSettings,
+  };
+  await views[state.page]();
+}
+
+function pageHead(title, subtitle, action = "") {
+  return `<div class="page-head"><div><h2>${title}</h2><p>${subtitle}</p></div>${action}</div>`;
+}
+
+async function renderDashboard() {
+  let status = {};
+  let cost = {};
+  let sessions = [];
+  let memory = [];
+  try { status = await api("/api/status"); } catch (error) { setError(error.message); }
+  try { cost = (await api("/api/cost")).cost || {}; } catch {}
+  try { sessions = (await api("/api/sessions")).sessions || []; } catch {}
+  try { memory = (await api("/api/memory")).entries || []; } catch {}
+  let dashModel = null;
+  try { dashModel = await api(`/auth/dashboard/model?agent=${encodeURIComponent(state.agent)}`); } catch {}
+  const modelCell = !dashModel || !dashModel.value
+    ? `<span class="hint">未接入模型</span>`
+    : `${reachBadge(dashModel.status)} ${escapeHtml(dashModel.label)}<span class="tag ${dashModel.status === "online" ? "on" : "off"}" style="margin-left:6px">${dashModel.status === "online" ? "在线" : dashModel.status === "offline" ? "离线" : "未连"}</span>`;
+  const channels = status.channels || {};
+  const channelCount = Object.values(channels).filter(Boolean).length;
+  const components = status.health?.components || {};
+  const errors = Object.values(components).filter((item) => item.status === "error").length;
+  shell(`
+    ${pageHead("概览", "当前实例的运行状态与用量", `<button class="btn" id="dash-refresh">刷新数据</button>`)}
+    <div class="grid cards">
+      <div class="card"><div class="card-title">版本</div><div class="card-value">${escapeHtml(status.version || "-")}</div></div>
+      <div class="card"><div class="card-title">模型</div><div class="card-value small">${modelCell}</div></div>
+      <div class="card"><div class="card-title">运行时间</div><div class="card-value">${formatDuration(status.uptime_seconds)}</div></div>
+      <div class="card"><div class="card-title">会话数</div><div class="card-value">${sessions.length}</div></div>
+      <div class="card"><div class="card-title">记忆条数</div><div class="card-value">${memory.length}</div></div>
+      <div class="card"><div class="card-title">今日费用</div><div class="card-value">$${Number(cost.daily_cost_usd || 0).toFixed(4)}</div></div>
+      <div class="card"><div class="card-title">请求数</div><div class="card-value">${cost.request_count || 0}</div></div>
+      <div class="card"><div class="card-title">异常组件</div><div class="card-value" style="color:${errors ? "var(--danger)" : "var(--accent)"}">${errors}</div></div>
+    </div>
+    <div class="grid two" style="margin-top:14px">
+      <div class="card">
+        <div class="card-title">通道</div>
+        <div class="list">${Object.entries(channels).slice(0, 30).map(([name, enabled]) => `
+          <div class="row"><span class="status-dot ${enabled ? "ok" : ""}"></span><span class="grow">${escapeHtml(name)}</span><span class="tag ${enabled ? "on" : "off"}">${enabled ? "启用" : "关闭"}</span></div>
+        `).join("") || `<div class="empty">没有通道</div>`}</div>
+        <div class="hint" style="margin-top:10px">启用 ${channelCount} / ${Object.keys(channels).length}</div>
+      </div>
+      <div class="card">
+        <div class="card-title">最近日志</div>
+        <div class="list" id="dash-logs">加载中…</div>
+      </div>
+    </div>`);
+  document.getElementById("dash-refresh").onclick = () => renderApp();
+  try {
+    const logs = (await api("/api/logs?limit=8")).events || [];
+    document.getElementById("dash-logs").innerHTML = logs.map((log) => `
+      <div class="row"><span class="status-dot ${log.severity_text === "ERROR" ? "err" : "ok"}"></span><span class="grow">${escapeHtml(log.message || "")}</span><span class="muted">${escapeHtml(formatTime(log["@timestamp"]))}</span></div>
+    `).join("") || `<div class="empty">暂无日志</div>`;
+  } catch (error) {
+    document.getElementById("dash-logs").innerHTML = `<div class="empty">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+function formatDuration(seconds) {
+  const n = Number(seconds || 0);
+  if (n < 60) return `${Math.round(n)} 秒`;
+  if (n < 3600) return `${Math.floor(n / 60)} 分`;
+  if (n < 86400) return `${Math.floor(n / 3600)} 小时`;
+  return `${Math.floor(n / 86400)} 天`;
+}
+
+function formatTime(value) {
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value || "");
+  return d.toLocaleString("zh-CN", { hour12: false });
+}
+
+function formatTokensCompact(value) {
+  const n = Math.max(0, Number(value || 0));
+  if (n < 1000) return String(Math.round(n));
+  if (n < 1_000_000) {
+    const k = n / 1000;
+    return `${k >= 100 || Number.isInteger(k) ? Math.round(k) : k.toFixed(1)}K`;
+  }
+  const m = n / 1_000_000;
+  return `${m >= 10 || Number.isInteger(m) ? Math.round(m) : m.toFixed(1)}M`;
+}
+
+function newSessionId() {
+  return globalThis.crypto?.randomUUID?.() || `s-${Date.now()}-${Math.floor(Math.random() * 1e6)}`;
+}
+
+function sessionLabel(session, index) {
+  const raw = String(session?.name || "").trim();
+  const looksLikeId = !raw || raw === session?.id || /^s-\d/.test(raw) || /^[0-9a-f-]{16,}$/i.test(raw);
+  return looksLikeId ? `会话 ${index + 1}` : raw;
+}
+
+const THINKING_LEVELS = [
+  ["off", "关闭"], ["minimal", "极少"], ["low", "低"],
+  ["medium", "中"], ["high", "高"], ["max", "最高"],
+];
+const AUTONOMY_LEVELS = [
+  ["readonly", "只读"], ["supervised", "监督"], ["full", "全权限"],
+];
+
+function configTabLabel(tab) {
+  return { overview: "配置总览", memory: "记忆", logs: "日志", raw: "原始数据" }[tab] || tab;
+}
+
+function modelGroup(value) {
+  const v = String(value || "");
+  // 只认 magpie 自己的端点（magpie:// 协议、/magpie 路径、3425 网关端口），
+  // 不要把任意 :端口/v1 的 OpenAI 兼容端点（如本地 llama.cpp）误判成路由组
+  return /^magpie:\/\//i.test(v) || /\/magpie\//i.test(v) || /:3425\//.test(v) ? "magpie" : "custom";
+}
+
+function modelOptionLabel(value) {
+  const parts = String(value || "").split(".");
+  if (parts.length >= 3) return `${parts[1]}/${parts.slice(2).join(".")}`;
+  return parts[parts.length - 1] || String(value || "");
+}
+
+function modelDisplayName(entry) {
+  const [value, , display] = entry;
+  if (display) return display;
+  return modelOptionLabel(value);
+}
+
+function renderModelOptions() {
+  const current = state.modelProvider;
+  const currentKnown = state.modelOptions.find(([value]) => value === current);
+  const currentOption = current && !currentKnown
+    ? `<option value="${escapeHtml(current)}" selected>${escapeHtml(modelOptionLabel(current))}（未勾选）</option>`
+    : "";
+  if (!state.modelOptions.length) return currentOption || `<option value="">暂无模型</option>`;
+  const seen = new Set();
+  const rows = [];
+  for (const entry of state.modelOptions) {
+    const [value, uri] = entry;
+    if (seen.has(value)) continue;
+    seen.add(value);
+    const name = modelDisplayName(entry);
+    const isMagpie = modelGroup(`${value} ${uri}`) === "magpie";
+    const label = isMagpie ? `${name || value}（路由组）` : name;
+    const title = [name, value, uri].filter(Boolean).join(" · ");
+    rows.push(`<option value="${escapeHtml(value)}" title="${escapeHtml(title)}" ${value === state.modelProvider ? "selected" : ""}>${escapeHtml(label)}</option>`);
+  }
+  return currentOption + (rows.join("") || `<option value="">暂无模型</option>`);
+}
+
+async function loadChatSettings() {
+  const status = await api(`/auth/models/status?agent=${encodeURIComponent(state.agent)}`).catch(() => null);
+  if (!status) return;
+  const chat = status.chat || {};
+  const currentProvider = String(chat.provider || status.current || "");
+  const checked = Array.isArray(status.checked) ? status.checked : [];
+  const checkedSet = new Set(checked);
+  const withChecked = (value) => checkedSet.size === 0 || checkedSet.has(value) || value === currentProvider;
+  const options = new Map();
+  for (const item of status.custom || []) {
+    if (!item || !item.value) continue;
+    options.set(item.value, { uri: String(item.uri || ""), model: String(item.model || "") });
+  }
+  for (const group of status.groups || []) {
+    if (!group || !group.provider) continue;
+    options.set(group.provider, { uri: "magpie://" + (group.id || ""), model: String(group.name || group.id || "") });
+  }
+  state.modelOptions = [...options.entries()]
+    .map(([value, info]) => [value, info.uri, info.model])
+    .filter(([value]) => withChecked(value))
+    .sort((a, b) => a[0].localeCompare(b[0]));
+  if (currentProvider && !state.modelOptions.some(([value]) => value === currentProvider)) {
+    state.modelOptions.unshift([currentProvider, "", ""]);
+  }
+  const thinkingLevel = String(chat.thinking_level || "");
+  const autonomyLevel = String(chat.autonomy_level || chat.autonomy_agent || "");
+  state.modelProvider = String(currentProvider || state.modelOptions[0]?.[0] || "");
+  state.runtimeProfile = String(chat.runtime_profile || "default");
+  state.thinkingLevel = THINKING_LEVELS.some(([value]) => value === thinkingLevel) ? thinkingLevel : "medium";
+  state.riskProfile = String(chat.risk_profile || "default");
+  state.autonomyLevel = AUTONOMY_LEVELS.some(([value]) => value === autonomyLevel) ? autonomyLevel : "supervised";
+}
+
+async function writeChatSetting(path, value) {
+  await api("/auth/chat/setting", {
+    method: "POST",
+    body: JSON.stringify({ path, value }),
+  });
+}
+
+function estimateTextTokens(text) {
+  const s = String(text || "");
+  let cjk = 0;
+  for (const ch of s) {
+    const code = ch.codePointAt(0);
+    if ((code >= 0x4e00 && code <= 0x9fff) || (code >= 0x3000 && code <= 0x303f) || (code >= 0xac00 && code <= 0xd7af)) cjk += 1;
+  }
+  return Math.ceil(cjk * 1.6 + (s.length - cjk) * 0.35);
+}
+
+function estimateSessionTokens() {
+  // 人格、工具定义等常驻提示词约占 3800 token，随会话消息增长累加。
+  const resident = 3800;
+  const messages = state.messages.reduce((sum, m) => sum + estimateTextTokens(m.content) + 4, 0);
+  return resident + messages;
+}
+
+function contextNumbers() {
+  const windowTokens = state.contextWindow || state.contextModelWindow || 32000;
+  const used = Math.min(Number(state.contextUsed || estimateSessionTokens()), windowTokens);
+  const percent = Math.max(1, Math.min(100, Math.round((used / windowTokens) * 100)));
+  return { windowTokens, used, percent };
+}
+
+function loadSessionContextUsage(sessionId) {
+  try {
+    const all = JSON.parse(localStorage.getItem(CONTEXT_USAGE_KEY) || "{}");
+    return Number(all[sessionId]) || 0;
+  } catch {
+    return 0;
+  }
+}
+
+function saveSessionContextUsage(sessionId, used) {
+  try {
+    const all = JSON.parse(localStorage.getItem(CONTEXT_USAGE_KEY) || "{}");
+    all[sessionId] = used;
+    localStorage.setItem(CONTEXT_USAGE_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+function loadPending() {
+  try { return JSON.parse(localStorage.getItem(PENDING_KEY) || "{}"); } catch { return {}; }
+}
+
+function savePending(sessionId, pending) {
+  try {
+    const all = loadPending();
+    if (pending && pending.messages && pending.messages.length) all[sessionId] = pending;
+    else delete all[sessionId];
+    localStorage.setItem(PENDING_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+function contextSheet() {
+  const { windowTokens, used, percent } = contextNumbers();
+  return `
+    <div class="context-backdrop show" id="context-backdrop"></div>
+    <div class="context-sheet" id="context-sheet">
+      <div class="context-head">
+        <span>上下文</span>
+        <button class="context-close" id="context-close" aria-label="关闭">×</button>
+      </div>
+      <div class="context-body">
+        <div class="context-model">${escapeHtml(state.modelProvider || "当前模型")}</div>
+        <div class="context-percent">${percent}%</div>
+        <div class="context-summary">
+          <div><span>已使用</span><strong>${formatTokensCompact(used)}</strong></div>
+          <div><span>剩余</span><strong>${formatTokensCompact(windowTokens - used)}</strong></div>
+          <div><span>窗口</span><strong>${formatTokensCompact(windowTokens)}</strong></div>
+        </div>
+        <div class="context-bar"><i style="width:${percent}%"></i></div>
+        <div class="context-speed-row"><span>本轮总耗时</span><strong id="context-wait">${(state.lastTurnWaitMs > 0 ? (state.lastTurnWaitMs / 1000).toFixed(1) + " 秒" : "--")}</strong></div>
+        <div class="context-speed-row"><span>输入 / 输出 token</span><strong id="context-tokens">${state.lastOutputTokens > 0 ? (formatTokensCompact(state.lastInputTokens) + " / " + formatTokensCompact(state.lastOutputTokens)) : "--"}</strong></div>
+        <div class="context-speed-row"><span>平均速度（端到端）</span><strong id="context-speed">${currentSpeedText()}</strong></div>
+        <div class="context-updated">端到端 = 输出 token ÷ 总耗时，含 CPU 预填充等待（本机输入约 4500 token、预填充每秒约 55 token，占掉大部分时间）。内核不逐字返回，纯生成阶段实测约 12 tok/s</div>
+      </div>
+    </div>`;
+}
+
+function applyDrawerState() {
+  const layout = document.querySelector(".chat-layout");
+  if (layout) layout.classList.toggle("drawer-open", state.sessionDrawerOpen);
+  const toggle = document.getElementById("session-toggle");
+  if (toggle) toggle.textContent = state.sessionDrawerOpen ? "»" : "«";
+  const title = document.querySelector(".chat-toolbar .title");
+  if (title && state.sessions.length) {
+    const index = state.sessions.findIndex((s) => s.id === state.sessionId);
+    title.textContent = index >= 0 ? sessionLabel(state.sessions[index], index) : "新会话";
+  }
+}
+
+function toggleContextSheet(open) {
+  state.contextOpen = open;
+  const panel = document.querySelector(".chat-panel");
+  if (!panel) return;
+  panel.querySelector("#context-backdrop")?.remove();
+  panel.querySelector("#context-sheet")?.remove();
+  if (!open) return;
+  panel.insertAdjacentHTML("beforeend", contextSheet());
+  const close = document.getElementById("context-close");
+  if (close) close.onclick = () => toggleContextSheet(false);
+  const backdrop = document.getElementById("context-backdrop");
+  if (backdrop) backdrop.onclick = () => toggleContextSheet(false);
+  updateSpeedChip();
+}
+
+function refreshComposerControls() {
+  const select = document.getElementById("model-select");
+  if (select) { select.innerHTML = renderModelOptions(); select.value = state.modelProvider; }
+  const thinking = document.getElementById("thinking-select");
+  if (thinking) thinking.value = state.thinkingLevel;
+  const autonomy = document.getElementById("autonomy-select");
+  if (autonomy) autonomy.value = state.autonomyLevel;
+}
+
+function renderConversation() {
+  const sessions = state.sessions;
+  const activeId = state.sessionId || sessions[0]?.id || newSessionId();
+  state.sessionId = activeId;
+  localStorage.setItem(SESSION_KEY, activeId);
+  const activeIndex = sessions.findIndex((session) => session.id === activeId);
+  const activeLabel = activeIndex >= 0 ? sessionLabel(sessions[activeIndex], activeIndex) : "新会话";
+  shell(`
+    ${pageHead("对话", "默认打开上次会话，也可以新建会话")}
+    <div class="chat-layout ${state.sessionDrawerOpen ? "drawer-open" : ""}">
+      <div class="session-backdrop" id="session-backdrop"></div>
+      <div class="card session-drawer" id="session-drawer">
+        <div class="drawer-head">
+          <span>会话</span>
+          <button class="btn primary mini" id="new-session-btn">新建</button>
+        </div>
+        ${sessions.map((session, index) => `
+          <div class="session-item ${session.id === activeId ? "active" : ""}" data-session="${escapeHtml(session.id)}">
+            <div class="name">${escapeHtml(sessionLabel(session, index))}</div>
+            <div class="meta">${escapeHtml(formatTime(session.updated_at || session.created_at))}</div>
+            <button class="btn danger mini" data-delete-session="${escapeHtml(session.id)}">删除</button>
+          </div>
+        `).join("") || `<div class="empty">还没有历史会话</div>`}
+      </div>
+      <div class="card chat-panel">
+        <div class="chat-toolbar">
+          <button class="session-toggle inline" id="session-toggle" aria-label="切换会话列表">${state.sessionDrawerOpen ? "»" : "«"}</button>
+          <div class="title">${escapeHtml(activeLabel)}</div>
+          <div class="conn"><span class="status-dot" id="conn-dot"></span><span id="conn-text">未连接</span></div>
+        </div>
+        <div class="messages" id="messages"></div>
+        <div class="composer">
+          <textarea id="message-input" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
+          <div class="composer-bar">
+            <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+            <input type="file" id="file-input" accept=".txt,.md,.csv,.json,.log,.pdf,.doc,.docx,.xls,.xlsx,.ppt,.pptx,.zip,.py,.js,.ts,.html,.css,.xml,.yaml,.yml,.sh" hidden>
+            <button class="composer-icon" id="upload-file-btn" title="添加附件">+</button>
+            <div class="upload-menu" id="upload-menu" hidden>
+              <button class="upload-menu-item" data-upload-menu="image"><span class="um-icon">🖼</span><span>上传图片</span></button>
+              <button class="upload-menu-item" data-upload-menu="file"><span class="um-icon">📄</span><span>上传文件</span></button>
+            </div>
+            <button class="composer-chip" id="context-btn" title="上下文">${contextNumbers().percent}%</button>
+            <select id="model-select" class="composer-select model-select" title="模型">${renderModelOptions()}</select>
+            <select id="thinking-select" class="composer-select" title="思考程度">${THINKING_LEVELS.map(([value, label]) => `<option value="${value}" ${value === state.thinkingLevel ? "selected" : ""}>${label}</option>`).join("")}</select>
+            <select id="autonomy-select" class="composer-select" title="权限">${AUTONOMY_LEVELS.map(([value, label]) => `<option value="${value}" ${value === state.autonomyLevel ? "selected" : ""}>${label}</option>`).join("")}</select>
+            <span class="upload-hint" id="upload-status"></span>
+            <button class="send-round" id="send-stop-btn" title="发送 / 叫停">↑</button>
+          </div>
+        </div>
+        ${state.contextOpen ? contextSheet() : ""}
+      </div>
+    </div>`);
+  document.getElementById("session-toggle").onclick = () => {
+    state.sessionDrawerOpen = !state.sessionDrawerOpen;
+    applyDrawerState();
+  };
+  document.getElementById("session-backdrop").onclick = () => {
+    state.sessionDrawerOpen = false;
+    applyDrawerState();
+  };
+  document.querySelectorAll(".session-item").forEach((item) => {
+    item.onclick = async (event) => {
+      if (event.target.closest("[data-delete-session]")) return;
+      state.sessionId = item.dataset.session;
+      state.sessionDrawerOpen = false;
+      localStorage.setItem(SESSION_KEY, state.sessionId);
+      document.querySelectorAll(".session-item").forEach((el) => el.classList.toggle("active", el.dataset.session === state.sessionId));
+      applyDrawerState();
+      state.messages = await loadSessionMessages(state.sessionId);
+      renderMessages();
+      disconnect();
+      connectChat();
+    };
+  });
+  document.querySelectorAll("[data-delete-session]").forEach((button) => {
+    button.onclick = async (event) => {
+      event.stopPropagation();
+      if (!confirm("删除这个会话？")) return;
+      const id = button.dataset.deleteSession;
+      try {
+        await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+        const index = state.sessions.findIndex((session) => session.id === id);
+        if (index >= 0) state.sessions.splice(index, 1);
+        if (state.sessionId === id) {
+          state.sessionId = state.sessions[0]?.id || "";
+          if (state.sessionId) localStorage.setItem(SESSION_KEY, state.sessionId);
+          else localStorage.removeItem(SESSION_KEY);
+        }
+        button.closest(".session-item")?.remove();
+        applyDrawerState();
+        state.messages = await loadSessionMessages(state.sessionId);
+        renderMessages();
+        disconnect();
+        connectChat();
+      } catch (error) { alert(error.message); }
+    };
+  });
+  document.getElementById("new-session-btn").onclick = async () => {
+    state.sessionId = newSessionId();
+    state.sessionDrawerOpen = false;
+    localStorage.setItem(SESSION_KEY, state.sessionId);
+    document.querySelectorAll(".session-item").forEach((el) => el.classList.remove("active"));
+    applyDrawerState();
+    state.messages = await loadSessionMessages(state.sessionId);
+    renderMessages();
+    disconnect();
+    connectChat();
+  };
+  document.getElementById("model-select").onchange = async (event) => {
+    const value = event.target.value;
+    if (!value) return;
+    try {
+      await writeChatSetting(`agents.${state.agent}.model_provider`, value);
+      // 两个内置 agent 都会经对话页发消息，只改当前 agent 会出现「选了 Q3-8B
+      // 但另一个 agent 还在用云端 / 假 key」的矛盾状态，这里保持同步。
+      const others = (state.agents || []).map((agent) => agent.alias).filter((alias) => alias && alias !== state.agent);
+      for (const alias of others) await writeChatSetting(`agents.${alias}.model_provider`, value).catch(() => {});
+      state.modelProvider = value;
+      disconnect();
+      connectChat();
+    } catch (error) {
+      appendMessage("system", `模型切换失败：${error.message}`);
+      event.target.value = state.modelProvider;
+    }
+  };
+  document.getElementById("thinking-select").onchange = async (event) => {
+    const value = event.target.value;
+    try {
+      await writeChatSetting(`runtime_profiles.${state.runtimeProfile}.thinking.default_level`, value);
+      state.thinkingLevel = value;
+    } catch (error) {
+      appendMessage("system", `思考程度切换失败：${error.message}`);
+      event.target.value = state.thinkingLevel;
+    }
+  };
+  document.getElementById("autonomy-select").onchange = async (event) => {
+    const value = event.target.value;
+    try {
+      await writeChatSetting(`risk_profiles.${state.riskProfile}.level`, value);
+      state.autonomyLevel = value;
+    } catch (error) {
+      appendMessage("system", `权限切换失败：${error.message}`);
+      event.target.value = state.autonomyLevel;
+    }
+  };
+  const bindContextClose = () => {
+    const close = document.getElementById("context-close");
+    if (close) close.onclick = () => toggleContextSheet(false);
+    const backdrop = document.getElementById("context-backdrop");
+    if (backdrop) backdrop.onclick = () => toggleContextSheet(false);
+  };
+  document.getElementById("context-btn").onclick = () => toggleContextSheet(true);
+  bindContextClose();
+  const uploadMenu = document.getElementById("upload-menu");
+  const uploadBtn = document.getElementById("upload-file-btn");
+  const closeUploadMenu = () => { uploadMenu.hidden = true; };
+  uploadBtn.onclick = (event) => {
+    event.stopPropagation();
+    uploadMenu.hidden = !uploadMenu.hidden;
+  };
+  uploadMenu.querySelectorAll(".upload-menu-item").forEach((item) => {
+    item.onclick = (event) => {
+      event.stopPropagation();
+      closeUploadMenu();
+      const action = item.dataset.uploadMenu;
+      if (action === "image") document.getElementById("image-input").click();
+      else if (action === "file") document.getElementById("file-input").click();
+    };
+  });
+  document.getElementById("image-input").onchange = uploadAttachment;
+  document.getElementById("file-input").onchange = uploadAttachment;
+  const sendStop = document.getElementById("send-stop-btn");
+  if (sendStop) {
+    sendStop.onclick = () => {
+      if (state.busy) abortSession(); else sendMessage();
+    };
+  }
+  const input = document.getElementById("message-input");
+  input.onkeydown = (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      sendMessage();
+    }
+  };
+  renderMessages();
+  connectChat();
+  resumeInFlightTurn();
+}
+
+// 刷新/切回浏览器时，如果上一次提问还没拿到回复，把「回合进行中」状态接回来：
+// 重新开轮询，等内核把回复写库后补进界面。否则刷新一次就永远看不到这条回复。
+async function resumeInFlightTurn() {
+  if (!state.sessionId || state.syncTimer) return;
+  const last = state.messages.at(-1);
+  if (!last || last.role !== "user") return;
+  const pending = (loadPending()[state.sessionId] || {});
+  // 老版本 pending 没存 startedAt，用当前时间兜底（轮询拿到回复就结束，拿不到 10 分钟超时）。
+  const startedAt = Number(pending.startedAt || 0) || Date.now();
+  if (Date.now() - startedAt > 30 * 60 * 1000) return;
+  let running = true;
+  try {
+    const st = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/state`);
+    running = String(st?.state || "").toLowerCase() === "running";
+  } catch { running = true; }
+  if (state.syncTimer) return;
+  state.turnStartedAt = startedAt;
+  state.turnFirstTokenAt = 0;
+  state.turnOutputTokens = 0;
+  state.syncTicks = 0;
+  setBusy(true);
+  setThinking(true);
+  if (state.turnTimer) clearInterval(state.turnTimer);
+  state.turnTimer = setInterval(() => { updateSpeedChip(); tickThinking(); }, 500);
+  state.syncTimer = setInterval(() => syncMissedReply().catch(() => {}), 3000);
+  await syncMissedReply().catch(() => {});
+  if (running) return;
+  // 内核已空闲，但回复可能刚写完库，给一次补抓的机会再判失败。
+  setTimeout(async () => {
+    if (!state.busy || !state.syncTimer) return;
+    await syncMissedReply().catch(() => {});
+    if (!state.busy || !state.syncTimer) return;
+    clearInterval(state.syncTimer);
+    state.syncTimer = null;
+    if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+    setThinking(false);
+    setBusy(false);
+    appendMessage("system", "上一条提问没有收到回复（服务已空闲），可以重新发送。");
+  }, 3000);
+}
+
+function parseMessageContent(content) {
+  const blocks = [];
+  const re = /```([^\n`]*)\r?\n([\s\S]*?)```/g;
+  let match;
+  while ((match = re.exec(content)) !== null) {
+    blocks.push({ start: match.index, end: re.lastIndex, lang: match[1].trim(), code: match[2].replace(/\r?\n$/, "") });
+  }
+  return blocks;
+}
+
+function renderMessageContent(content, msgIndex) {
+  const blocks = parseMessageContent(content);
+  let html = "";
+  let last = 0;
+  blocks.forEach((block, blockIndex) => {
+    if (block.start > last) html += escapeHtml(content.slice(last, block.start));
+    html += `<div class="code-block"><div class="code-head"><span>${escapeHtml(block.lang || "代码")}</span><button class="code-copy" data-code-copy="${msgIndex}:${blockIndex}">复制</button></div><pre><code>${escapeHtml(block.code)}</code></pre></div>`;
+    last = block.end;
+  });
+  if (last < content.length) html += escapeHtml(content.slice(last));
+  return html;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard?.writeText) { await navigator.clipboard.writeText(text); return true; }
+  } catch {}
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.style.cssText = "position:fixed;top:0;left:0;opacity:0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    area.remove();
+    return ok;
+  } catch { return false; }
+}
+
+async function copyIntoButton(text, button) {
+  const ok = await copyText(text);
+  const previous = button.textContent;
+  button.textContent = ok ? "已复制" : "复制失败";
+  setTimeout(() => { if (button.isConnected) button.textContent = previous; }, 1400);
+}
+
+function bindMessageActions(root) {
+  root.querySelectorAll("[data-msg-copy]").forEach((button) => {
+    button.onclick = () => copyIntoButton(state.messages[Number(button.dataset.msgCopy)]?.content || "", button);
+  });
+  root.querySelectorAll("[data-msg-full]").forEach((button) => {
+    button.onclick = () => openFullView(Number(button.dataset.msgFull));
+  });
+  root.querySelectorAll("[data-code-copy]").forEach((button) => {
+    button.onclick = () => {
+      const [messageIndex, blockIndex] = button.dataset.codeCopy.split(":").map(Number);
+      const code = parseMessageContent(state.messages[messageIndex]?.content || "")[blockIndex]?.code || "";
+      copyIntoButton(code, button);
+    };
+  });
+  root.querySelectorAll("[data-approval]").forEach((button) => {
+    button.onclick = () => {
+      const [messageIndex, decision] = button.dataset.approval.split(":");
+      resolveApproval(Number(messageIndex), decision);
+    };
+  });
+}
+
+// 内核在 supervised/只读档下遇到需要审批的工具调用会发 approval_request，
+// 然后原地等 120 秒（WS_APPROVAL_TIMEOUT_SECS）；没人回 approval_response
+// 就自动拒绝。之前这里只当系统消息显示，所以工具调用会一直挂着。
+function showApprovalRequest(data) {
+  const requestId = String(data.request_id || "");
+  if (!requestId) {
+    appendMessage("system", data.arguments_summary || "收到审批请求但缺少 request_id");
+    return;
+  }
+  // 同一 request_id 只渲染一次（重连或内核重发时）。
+  const existing = state.messages.findIndex((m) => m.role === "approval" && m.requestId === requestId);
+  if (existing >= 0) return;
+  state.thinking = false;
+  finishTyping();
+  const index = state.messages.length;
+  state.messages.push({
+    role: "approval",
+    requestId,
+    tool: String(data.tool || data.tool_name || ""),
+    arguments_summary: String(data.arguments_summary || ""),
+    timeoutSecs: Number(data.timeout_secs || 0),
+    receivedAt: Date.now(),
+    resolved: "",
+  });
+  state.pendingApproval = index;
+  renderMessages();
+  startApprovalTicker();
+  if (state.busy) setThinking(false);
+}
+
+function startApprovalTicker() {
+  if (state.approvalTimer) clearInterval(state.approvalTimer);
+  state.approvalTimer = setInterval(() => {
+    const index = state.pendingApproval;
+    if (index === null || index === undefined) { clearInterval(state.approvalTimer); state.approvalTimer = null; return; }
+    const message = state.messages[index];
+    if (!message || message.resolved) { clearInterval(state.approvalTimer); state.approvalTimer = null; return; }
+    const elapsed = (Date.now() - message.receivedAt) / 1000;
+    // 内核到点自动拒绝，界面同步收卡片，避免留下点了没反应的死按钮。
+    if (message.timeoutSecs > 0 && elapsed >= message.timeoutSecs + 1) {
+      message.resolved = "timeout";
+      state.pendingApproval = null;
+      clearInterval(state.approvalTimer);
+      state.approvalTimer = null;
+      // 内核超时后会自己往下走（拒绝后继续生成），把「思考中」接回来。
+      if (state.busy) setThinking(true);
+      renderMessages();
+      return;
+    }
+    // 只改倒计时文字，不整块重渲染：否则每秒都会把列表拽回底部。
+    const label = document.querySelector(`[data-approval-timer="${index}"]`);
+    if (label && message.timeoutSecs > 0) {
+      label.textContent = `${Math.max(0, Math.round(message.timeoutSecs - elapsed))} 秒后自动拒绝`;
+    }
+  }, 1000);
+}
+
+function settlePendingApproval(reason) {
+  if (state.approvalTimer) { clearInterval(state.approvalTimer); state.approvalTimer = null; }
+  const index = state.pendingApproval;
+  state.pendingApproval = null;
+  if (index === null || index === undefined) return;
+  const message = state.messages[index];
+  if (!message || message.role !== "approval" || message.resolved) return;
+  message.resolved = reason;
+  renderMessages();
+}
+
+function resolveApproval(index, decision) {
+  const message = state.messages[index];
+  if (!message || message.role !== "approval" || message.resolved) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    appendMessage("system", "连接已断开，无法回答这次审批，请重新发送指令。");
+    return;
+  }
+  state.ws.send(JSON.stringify({
+    type: "approval_response",
+    request_id: message.requestId,
+    decision,
+  }));
+  message.resolved = decision;
+  if (state.pendingApproval === index) state.pendingApproval = null;
+  if (state.approvalTimer) { clearInterval(state.approvalTimer); state.approvalTimer = null; }
+  // 无论允许还是拒绝，内核都要接着生成一段回复；把「思考中」接回来，
+  // 别让人以为点完按钮就没下文了。
+  if (state.busy) setThinking(true);
+  renderMessages();
+}
+
+function openFullView(index) {
+  const message = state.messages[index];
+  if (!message) return;
+  document.getElementById("msg-full-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.className = "msg-full-overlay";
+  overlay.id = "msg-full-overlay";
+  overlay.innerHTML = `
+    <div class="msg-full">
+      <div class="msg-full-head">
+        <span>消息全文</span>
+        <div class="msg-full-head-actions">
+          <button class="btn" id="msg-full-copy">复制全文</button>
+          <button class="btn" id="msg-full-close">关闭</button>
+        </div>
+      </div>
+      <div class="msg-full-body">${renderMessageContent(message.content, index)}</div>
+    </div>`;
+  document.body.appendChild(overlay);
+  document.getElementById("msg-full-close").onclick = () => overlay.remove();
+  overlay.onclick = (event) => { if (event.target === overlay) overlay.remove(); };
+  document.getElementById("msg-full-copy").onclick = (event) => copyIntoButton(message.content, event.currentTarget);
+  bindMessageActions(overlay);
+}
+
+const APPROVAL_LABELS = { approve: "已允许一次", always: "已设为始终允许", deny: "已拒绝", timeout: "已超时（内核自动拒绝）", stale: "连接已断开，请求失效" };
+
+function renderApprovalCard(message, index) {
+  const tool = message.tool || "tool";
+  const summary = message.arguments_summary || "";
+  const resolved = message.resolved || "";
+  const live = !resolved && state.pendingApproval === index;
+  let countdown = "";
+  if (live && message.timeoutSecs > 0 && message.receivedAt) {
+    const left = Math.max(0, Math.round(message.timeoutSecs - (Date.now() - message.receivedAt) / 1000));
+    countdown = `<span class="approval-countdown" data-approval-timer="${index}">${left} 秒后自动拒绝</span>`;
+  }
+  const buttons = live
+    ? `<div class="approval-actions">
+        <button class="approval-btn primary" data-approval="${index}:approve">允许一次</button>
+        <button class="approval-btn" data-approval="${index}:always">始终允许</button>
+        <button class="approval-btn danger" data-approval="${index}:deny">拒绝</button>
+        ${countdown}
+      </div>`
+    : `<div class="approval-result ${resolved === "deny" || resolved === "timeout" ? "deny" : "ok"}">${escapeHtml(APPROVAL_LABELS[resolved] || "")}</div>`;
+  return `
+    <div class="msg approval${live ? " live" : " settled"}">
+      <div class="role">需要你确认</div>
+      <div class="approval-head">小满想调用工具 <b>${escapeHtml(tool)}</b></div>
+      ${summary ? `<pre class="approval-summary">${escapeHtml(summary)}</pre>` : ""}
+      ${buttons}
+    </div>`;
+}
+
+function renderMessages() {
+  const box = document.getElementById("messages");
+  if (!box) return;
+  const items = state.messages.map((message, index) => {
+    if (message.role === "approval") return renderApprovalCard(message, index);
+    const typing = state.typing && state.typing.index === index;
+    const content = typing ? message.content.slice(0, state.typing.shown) : message.content;
+    return `
+    <div class="msg ${escapeHtml(message.role)}${typing ? " streaming" : ""}">
+      ${message.role === "system" ? "" : `<div class="role">${escapeHtml(message.role)}</div>`}
+      <div class="msg-body">${message.role === "system" ? escapeHtml(content) : renderMessageContent(content, index)}</div>
+      ${typing ? "" : `<div class="msg-actions"><button class="msg-act" data-msg-copy="${index}" title="复制整条">复制</button><button class="msg-act" data-msg-full="${index}" title="全屏查看">全屏</button></div>`}
+    </div>`;
+  });
+  if (state.thinking) {
+    items.push(`<div class="msg assistant thinking"><div class="role">assistant</div><span class="thinking-dots" id="thinking-text">${thinkingText()}</span></div>`);
+  }
+  box.innerHTML = items.join("") || `<div class="empty">开始对话吧</div>`;
+  bindMessageActions(box);
+  box.scrollTop = box.scrollHeight;
+  updateContextChip();
+  updateSpeedChip();
+}
+
+// 内核整段返回回答，这里用打字机效果逐字显示，短文本逐字、长文本自动加速。
+function appendTypedMessage(content) {
+  state.thinking = false;
+  const index = state.messages.length;
+  state.messages.push({ role: "assistant", content });
+  savePendingMessages();
+  state.typing = { index, shown: 0 };
+  if (state.typeTimer) clearInterval(state.typeTimer);
+  state.typeTimer = setInterval(() => {
+    const typing = state.typing;
+    if (!typing) { clearInterval(state.typeTimer); state.typeTimer = null; return; }
+    const full = state.messages[typing.index]?.content || "";
+    const step = Math.max(1, Math.ceil(full.length / 120));
+    typing.shown = Math.min(full.length, typing.shown + step);
+    renderMessages();
+    if (typing.shown >= full.length) {
+      clearInterval(state.typeTimer);
+      state.typeTimer = null;
+      state.typing = null;
+      renderMessages();
+    }
+  }, 35);
+  renderMessages();
+}
+
+function finishTyping() {
+  if (state.typeTimer) { clearInterval(state.typeTimer); state.typeTimer = null; }
+  state.typing = null;
+}
+
+function thinkingText() {
+  if (!state.turnStartedAt) return "思考中…";
+  const seconds = Math.max(0, Math.floor((Date.now() - state.turnStartedAt) / 1000));
+  return seconds >= 60 ? `思考中 · ${Math.floor(seconds / 60)}分${seconds % 60}秒` : `思考中 · ${seconds}秒`;
+}
+
+function setThinking(on) {
+  if (state.thinking === Boolean(on)) return;
+  state.thinking = Boolean(on);
+  renderMessages();
+}
+
+function tickThinking() {
+  const label = document.getElementById("thinking-text");
+  if (label) label.textContent = thinkingText();
+}
+
+function savePendingMessages() {
+  if (!state.sessionId) return;
+  const messages = state.messages
+    .filter((m) => m.role === "user" || m.role === "assistant")
+    .map((m) => ({ role: m.role, content: m.content }));
+  savePending(state.sessionId, { messages, startedAt: state.turnStartedAt || 0 });
+}
+
+function appendMessage(role, content) {
+  state.thinking = false;
+  finishTyping();
+  state.messages.push({ role, content });
+  if (role === "user" || role === "assistant") savePendingMessages();
+  renderMessages();
+}
+
+async function syncMissedReply() {
+  if (!state.sessionId || !state.busy) return;
+  // 停在内核审批上时没有回复可补，也不该被当成生成超时。
+  if (state.pendingApproval !== null && state.pendingApproval !== undefined) return;
+  // 本地 8B 走 CPU，prefill 可能要两分钟以上，60 秒兜底会把还在生成的回合误判成超时。
+  if (++state.syncTicks > 200) {
+    clearInterval(state.syncTimer);
+    state.syncTimer = null;
+    appendMessage("system", "等待超过 10 分钟仍未收到回复，可点右侧 ■ 叫停或重试。");
+    setThinking(false);
+    setBusy(false);
+    return;
+  }
+  const list = await loadSessionMessages(state.sessionId);
+  const lastUserIndex = state.messages.map((m) => m.role).lastIndexOf("user");
+  if (lastUserIndex < 0) return;
+  if (state.messages.slice(lastUserIndex + 1).some((m) => m.role === "assistant")) return;
+  // 内核把整段对话共用同一个 created_at，不能靠时间戳判断先后。
+  // 用「界面最后一条 user 的内容」去库里定位这一问，再看它后面有没有回复：
+  // 刷新时这条 user 可能还没落库，靠数 user 数量会永远对不上，用内容匹配才稳。
+  const askedText = String(state.messages[lastUserIndex].content || "").trim();
+  const probe = askedText.slice(-40);
+  let askedIndexInDb = -1;
+  for (let i = list.length - 1; i >= 0; i--) {
+    if (list[i].role !== "user") continue;
+    if (!probe || String(list[i].content || "").includes(probe)) { askedIndexInDb = i; break; }
+  }
+  if (askedIndexInDb < 0) return;
+  const reply = list.slice(askedIndexInDb + 1).find((m) => m.role === "assistant");
+  if (!reply || !reply.content) return;
+  appendTypedMessage(reply.content);
+  setThinking(false);
+  clearInterval(state.syncTimer);
+  state.syncTimer = null;
+  state.syncTicks = 0;
+  if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+  setBusy(false);
+}
+
+function setConnection(connected, text) {
+  state.connected = connected;
+  const dot = document.getElementById("conn-dot");
+  const label = document.getElementById("conn-text");
+  if (dot) dot.className = `status-dot ${connected ? "ok" : "err"}`;
+  if (label) label.textContent = text;
+}
+
+function scheduleReconnect(reason, immediate = false) {
+  if (!state.sessionId || state.token === undefined || state.reconnectTimer) return;
+  const delay = immediate ? 200 : Math.min(15000, 1000 * (2 ** Math.min(state.reconnectAttempt, 4)));
+  state.reconnectAttempt += 1;
+  setConnection(false, `${reason} · 重连中`);
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    if (state.page === "conversation" && state.sessionId) connectChat({ keepTimers: true });
+  }, delay);
+}
+
+function connectChat(options = {}) {
+  const { keepTimers = false } = options || {};
+  if (state.reconnectTimer) { clearTimeout(state.reconnectTimer); state.reconnectTimer = null; }
+  if (state.ws) {
+    const previous = state.ws;
+    state.ws = null;
+    try { previous.onclose = null; previous.close(); } catch {}
+  }
+  if (!keepTimers) {
+    if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+    if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
+    state.syncTicks = 0;
+    setThinking(false);
+    finishTyping();
+  }
+  if (!state.sessionId) return;
+  const params = new URLSearchParams({
+    session_id: state.sessionId,
+    agent: state.agent,
+  });
+  const scheme = location.protocol === "https:" ? "wss" : "ws";
+  state.ws = new WebSocket(`${scheme}://${location.host}/ws/chat?${params.toString()}`, ["zeroclaw.v1"]);
+  state.ws.onopen = () => {
+    state.reconnectAttempt = 0;
+    setConnection(true, "已连接");
+  };
+  state.ws.onclose = (event) => {
+    state.ws = null;
+    settlePendingApproval("stale");
+    if ([4401, 4403].includes(event.code)) {
+      loginView("会话已失效，请重新输入密码。");
+      return;
+    }
+    scheduleReconnect(`已断开 ${event.code}`);
+  };
+  state.ws.onerror = () => {
+    if (state.ws?.readyState === WebSocket.OPEN) return;
+    setConnection(false, "连接错误 · 重连中");
+  };
+  state.ws.onmessage = (event) => {
+    let data;
+    try { data = JSON.parse(event.data); } catch { return; }
+    const type = data.type || "";
+    if (["compacting", "compact", "context_compact", "history_trimmed", "history_compacted", "compression"].includes(type)) {
+      state.contextCompacting = true;
+      updateSpeedChip();
+    }
+    if (type === "done" || type === "aborted") {
+      const inTok = typeof data.last_input_tokens === "number" ? data.last_input_tokens
+        : (typeof data.input_tokens === "number" ? data.input_tokens : 0);
+      const outTok = typeof data.output_tokens === "number" ? data.output_tokens : 0;
+      if (state.sessionId && inTok) saveSessionContextUsage(state.sessionId, inTok);
+      if (outTok) state.turnOutputTokens = outTok;
+      // 回复已经落库，刷新时能从库里读回，撤掉本地未落库缓存。
+      if (type === "done") savePending(state.sessionId, null);
+      if (type === "done") {
+        // 内核 done 帧只有 token 数、无耗时；chunk 是生成结束后一次性返回，
+        // 所以唯一可测的是「从点发送到收到回复」的端到端时间，起点用 turnStartedAt。
+        const startedAt = state.turnStartedAt || state.turnFirstTokenAt;
+        if (startedAt) {
+          const waitMs = Math.max(100, Date.now() - startedAt);
+          const reply = state.messages.filter((m) => m.role === "assistant").at(-1)?.content || "";
+          const outputTokens = outTok || state.turnOutputTokens || estimateTextTokens(reply);
+          state.lastTurnWaitMs = waitMs;
+          state.lastInputTokens = inTok;
+          state.lastOutputTokens = outputTokens;
+          state.lastTokenSpeed = outputTokens > 0 ? outputTokens / (waitMs / 1000) : 0;
+        }
+      }
+      if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+      if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
+      state.syncTicks = 0;
+      setThinking(false);
+      setBusy(false);
+      // 回合结束说明内核不再等任何审批；遗留卡片收起，避免留下无效按钮。
+      settlePendingApproval("stale");
+      if (type === "aborted") appendMessage("system", "已叫停。");
+      if (typeof data.max_context_tokens === "number") state.contextWindow = data.max_context_tokens;
+      if (typeof data.model_context_window === "number") state.contextModelWindow = data.model_context_window;
+      if (typeof data.last_input_tokens === "number") state.contextUsed = data.last_input_tokens;
+      else if (typeof data.input_tokens === "number") state.contextUsed = data.input_tokens;
+      state.contextCompacting = false;
+      updateContextChip();
+      updateSpeedChip();
+    }
+    if (type === "context_usage" || type === "context") {
+      const usedValue = typeof data.tokens === "number" ? data.tokens : data.used;
+      if (typeof usedValue === "number") {
+        state.contextUsed = usedValue;
+        if (state.sessionId) saveSessionContextUsage(state.sessionId, usedValue);
+      }
+      if (typeof data.max_context_tokens === "number") state.contextWindow = data.max_context_tokens;
+      else if (typeof data.window === "number") state.contextWindow = data.window;
+      updateContextChip();
+    }
+    if (["message", "assistant", "chunk", "delta", "text"].includes(type)) {
+      const content = typeof data.content === "string" ? data.content : (data.message || data.text || "");
+      if (content) {
+        if (!state.turnFirstTokenAt) {
+          state.turnFirstTokenAt = Date.now();
+          if (state.turnStartedAt && state.turnTimer) updateSpeedChip();
+        }
+        appendTypedMessage(content);
+      }
+    } else if (type === "approval_request") {
+      showApprovalRequest(data);
+    } else if (type === "error") {
+      appendMessage("system", data.message || data.reason || JSON.stringify(data));
+    } else if (data.content) {
+      appendMessage("assistant", String(data.content));
+    }
+  };
+}
+
+function disconnect() {
+  if (state.ws) {
+    try { state.ws.close(); } catch {}
+    state.ws = null;
+  }
+  settlePendingApproval("stale");
+  if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+  if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
+  state.syncTicks = 0;
+  state.busy = false;
+  setThinking(false);
+  finishTyping();
+  updateSpeedChip();
+  setConnection(false, "未连接");
+}
+
+function sendMessage() {
+  const input = document.getElementById("message-input");
+  const text = input?.value.trim();
+  if (!text) return;
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
+    appendMessage("system", "连接尚未建立。");
+    return;
+  }
+  // 运行中发送即插话：同一条 message 帧送进当前回合，不另起一轮
+  if (!state.busy) {
+    state.turnStartedAt = Date.now();
+    state.turnFirstTokenAt = 0;
+    state.turnOutputTokens = 0;
+    state.lastTokenSpeed = 0;
+    if (state.turnTimer) clearInterval(state.turnTimer);
+    state.turnTimer = setInterval(() => { updateSpeedChip(); tickThinking(); }, 500);
+  }
+  appendMessage("user", text);
+  state.ws.send(JSON.stringify({ type: "message", content: text }));
+  input.value = "";
+  if (!state.busy) {
+    setBusy(true);
+    state.syncTicks = 0;
+    if (state.syncTimer) clearInterval(state.syncTimer);
+    state.syncTimer = setInterval(() => syncMissedReply().catch(() => {}), 3000);
+    setThinking(true);
+  }
+}
+
+function currentSpeedText() {
+  // 生成中内核不会给 token 数、chunk 也是结束后整段才到；此时拿估算 token
+  // 去除以不断增长的等待时间，只会越算越低（假速度）。生成中显示等待中，
+  // 回复完成后用真实 token 数算端到端平均。
+  if (state.busy) return "回复后显示";
+  return state.lastTokenSpeed > 0 ? `${state.lastTokenSpeed.toFixed(1)} tok/s` : "-- tok/s";
+}
+
+function updateSpeedChip() {
+  const box = document.getElementById("context-speed");
+  if (box) box.textContent = state.contextCompacting ? `压缩中 · ${currentSpeedText()}` : currentSpeedText();
+  const wait = document.getElementById("context-wait");
+  if (wait) {
+    if (state.busy && state.turnStartedAt) {
+      wait.textContent = `${((Date.now() - state.turnStartedAt) / 1000).toFixed(0)} 秒…`;
+    } else {
+      wait.textContent = state.lastTurnWaitMs > 0 ? `${(state.lastTurnWaitMs / 1000).toFixed(1)} 秒` : "--";
+    }
+  }
+  const tokens = document.getElementById("context-tokens");
+  if (tokens) tokens.textContent = state.lastOutputTokens > 0
+    ? `${formatTokensCompact(state.lastInputTokens)} / ${formatTokensCompact(state.lastOutputTokens)}` : "--";
+}
+
+function updateContextChip() {
+  const chip = document.getElementById("context-btn");
+  if (!chip) return;
+  chip.textContent = `${contextNumbers().percent}%`;
+}
+
+function setBusy(busy) {
+  state.busy = busy;
+  updateSpeedChip();
+  const sendStop = document.getElementById("send-stop-btn");
+  if (sendStop) {
+    sendStop.textContent = busy ? "■" : "↑";
+    sendStop.title = busy ? "叫停" : "发送";
+  }
+  const input = document.getElementById("message-input");
+  if (input) {
+    input.placeholder = busy
+      ? "运行中，直接发送就是插话；要停就点右侧 ■"
+      : "输入消息，Enter 发送，Shift+Enter 换行";
+  }
+}
+
+async function abortSession() {
+  setBusy(false);
+  if (!state.sessionId) return;
+  try {
+    const result = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/abort`, { method: "POST" });
+    if (result?.status === "no_active_response") appendMessage("system", "当前没有正在运行的回合。");
+  } catch (error) {
+    appendMessage("system", error.message);
+  }
+}
+
+const UPLOAD_IMAGE_TYPES = ["image/png", "image/jpeg", "image/webp", "image/gif"];
+const UPLOAD_FILE_LIMIT = 20 * 1024 * 1024;
+
+function guessMime(name, type) {
+  if (type) return type;
+  const ext = String(name || "").split(".").pop().toLowerCase();
+  return {
+    txt: "text/plain", md: "text/markdown", csv: "text/csv", json: "application/json",
+    log: "text/plain", pdf: "application/pdf", zip: "application/zip",
+    py: "text/x-python", js: "text/javascript", ts: "text/plain", html: "text/html",
+    css: "text/css", xml: "application/xml", yml: "text/yaml", yaml: "text/yaml", sh: "text/x-shellscript",
+    doc: "application/msword",
+    docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    xls: "application/vnd.ms-excel",
+    xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ppt: "application/vnd.ms-powerpoint",
+    pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  }[ext] || "application/octet-stream";
+}
+
+async function uploadAttachment(event) {
+  const input = event.target;
+  const file = input.files?.[0];
+  const status = document.getElementById("upload-status");
+  if (!file) return;
+  const type = guessMime(file.name, String(file.type || "").toLowerCase());
+  const isImage = UPLOAD_IMAGE_TYPES.includes(type);
+  if (!isImage && file.size > UPLOAD_FILE_LIMIT) {
+    if (status) status.textContent = `文件过大（上限 20MB）：${file.name}`;
+    input.value = "";
+    return;
+  }
+  if (status) status.textContent = `上传中：${file.name}`;
+  input.disabled = true;
+  try {
+    const data = await api(`/api/upload?agent=${encodeURIComponent(state.agent)}&name=${encodeURIComponent(file.name)}`, {
+      method: "POST",
+      headers: { "Content-Type": type },
+      body: file,
+    });
+    const marker = data && typeof data === "object" ? data.marker || "" : "";
+    if (!marker) throw new Error("服务端没有返回附件标记");
+    const box = document.getElementById("message-input");
+    if (box) {
+      const prefix = box.value && !box.value.endsWith(" ") ? `${box.value} ` : box.value;
+      box.value = `${prefix}${marker} `;
+      box.focus();
+    }
+    if (status) status.textContent = `已上传：${file.name}，发送后模型可读到${isImage ? "这张图" : "这个文件"}`;
+  } catch (error) {
+    if (status) status.textContent = `上传失败：${error.message}`;
+  } finally {
+    input.disabled = false;
+    input.value = "";
+  }
+}
+
+async function loadQQChannel() {
+  const data = await api("/api/channels");
+  const list = Array.isArray(data?.channels) ? data.channels : [];
+  return list.find((channel) => channel.type === "qq" && channel.alias === "default") || null;
+}
+
+function qqStatus(channel) {
+  if (!channel) return { text: "未找到 qq.default", tone: "err" };
+  if (!channel.compiled) return { text: "本机二进制未编译 QQ 适配器", tone: "err" };
+  if (!channel.enabled) return { text: "已编译，未启用", tone: "warn" };
+  return { text: `已启用（健康度 ${channel.health || "unknown"}）`, tone: "ok" };
+}
+
+async function saveQQChannel(form) {
+  const appId = form.qqAppId.value.trim();
+  const secret = form.qqAppSecret.value.trim();
+  const enabled = form.qqEnabled.checked;
+  const ops = [];
+  if (appId) ops.push(["channels.qq.default.app_id", appId]);
+  if (secret) ops.push(["channels.qq.default.app_secret", secret]);
+  ops.push(["channels.qq.default.enabled", enabled]);
+  for (const [path, value] of ops) {
+    await api("/api/config/prop", { method: "PUT", body: JSON.stringify({ path, value }) });
+  }
+  await api("/admin/reload", { method: "POST" });
+}
+
+async function renderPlugins() {
+  let data = {};
+  try { data = await api("/api/plugins"); } catch (error) { setError(error.message); }
+  const enabled = Boolean(data.plugins_enabled);
+  const wasm = Boolean(data.wasm_plugins_available);
+  const plugins = data.plugins || [];
+  const issues = data.issues || [];
+  state.pluginTab = state.pluginTab || "installed";
+  const tabs = [["installed", "已安装"], ["market", "发现"]];
+  shell(`
+    ${pageHead("插件", "管理已装插件与发现新插件", `<button class="btn" id="plugins-refresh">刷新</button>`)}
+    <div class="settings-tabs">
+      ${tabs.map(([key, label]) => `<button class="btn ${state.pluginTab === key ? "primary" : ""}" data-plugin-tab="${key}">${label}</button>`).join("")}
+    </div>
+    <div id="plugin-content" class="settings-content">加载中…</div>`);
+  document.querySelectorAll("[data-plugin-tab]").forEach((button) => {
+    button.onclick = async () => { state.pluginTab = button.dataset.pluginTab; await renderPlugins(); };
+  });
+  document.getElementById("plugins-refresh").onclick = () => renderApp();
+  const box = document.getElementById("plugin-content");
+  if (!box) return;
+  if (state.pluginTab === "market") return renderPluginMarket(box, data);
+  return renderPluginInstalled(box, data);
+}
+
+async function renderPluginInstalled(box, data) {
+  const qq = await loadQQChannel().catch(() => null);
+  const qqError = qq ? "" : "读取渠道失败";
+  const enabled = Boolean(data.plugins_enabled);
+  const wasm = Boolean(data.wasm_plugins_available);
+  const plugins = data.plugins || [];
+  const issues = data.issues || [];
+  const qqState = qqStatus(qq);
+  box.innerHTML = `
+    <div class="grid cards">
+      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
+      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
+      <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
+      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">QQ 机器人</div>
+      <div class="list">
+        <div class="row">
+          <span class="status-dot ${qqState.tone}"></span>
+          <div class="grow"><div>qq.default</div><div class="muted">${escapeHtml(qqState.text)}</div></div>
+          <span class="tag ${qq?.enabled ? "on" : "off"}">${qq?.enabled ? "已启用" : "未启用"}</span>
+        </div>
+      </div>
+      ${qq && !qq.compiled ? `<div class="error" style="margin-top:10px">这个预编译二进制没有包含 QQ 适配器（上游 <code>channel-qq</code> 是独立 feature，不在默认渠道包里）。下面填写的配置会正常保存，但必须换一个带 <code>--features channel-qq</code> 编译的二进制才会真正连上 QQ。</div>` : ""}
+      ${qqError ? `<div class="error" style="margin-top:10px">${escapeHtml(qqError)}</div>` : ""}
+      <form id="qq-form" style="margin-top:14px">
+        <div class="field">
+          <label for="qq-app-id">App ID（QQ 机器人开发者后台获取）</label>
+          <input id="qq-app-id" name="qqAppId" placeholder="${escapeHtml(qq && qq.enabled ? "已配置，留空不修改" : "例如 102000000")}" autocomplete="off">
+        </div>
+        <div class="field">
+          <label for="qq-app-secret">App Secret（保存后不再回显）</label>
+          <input id="qq-app-secret" name="qqAppSecret" type="password" placeholder="已配置过就留空" autocomplete="new-password">
+        </div>
+        <label class="row" style="cursor:pointer">
+          <input type="checkbox" name="qqEnabled" id="qq-enabled" ${qq?.enabled ? "checked" : ""}>
+          <div class="grow"><div>启用 QQ 渠道</div><div class="muted">保存后会触发 daemon 重载</div></div>
+        </label>
+        <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
+          <button class="btn primary" type="submit" id="qq-save">保存</button>
+          <span class="muted" id="qq-status"></span>
+        </div>
+      </form>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">插件目录</div>
+      <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
+    </div>
+    <div class="grid two" style="margin-top:14px">
+      <div class="card">
+        <div class="card-title">插件列表</div>
+        <div class="list">
+          ${plugins.map((plugin) => `
+            <div class="row">
+              <span class="status-dot ok"></span>
+              <div class="grow"><div>${escapeHtml(plugin.name || plugin.alias || "未命名插件")}</div><div class="muted">${escapeHtml(plugin.description || plugin.path || "")}</div></div>
+              <button class="btn" data-plugin-uninstall="${escapeHtml(plugin.file || plugin.name || plugin.alias || "")}">卸载</button>
+              <span class="tag">${escapeHtml(plugin.version || plugin.kind || "已加载")}</span>
+            </div>
+          `).join("") || `<div class="empty">还没有加载插件</div>`}
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">加载问题</div>
+        <div class="list">
+          ${issues.map((issue) => `<div class="row"><span class="status-dot err"></span><div class="grow">${escapeHtml(typeof issue === "string" ? issue : JSON.stringify(issue))}</div></div>`).join("") || `<div class="empty">没有加载问题</div>`}
+        </div>
+      </div>
+    </div>`;
+  const qqForm = document.getElementById("qq-form");
+  if (qqForm) {
+    qqForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const status = document.getElementById("qq-status");
+      const saveBtn = document.getElementById("qq-save");
+      saveBtn.disabled = true;
+      if (status) status.textContent = "保存中…";
+      try {
+        await saveQQChannel(qqForm);
+        if (status) status.textContent = "已保存并重载";
+        setTimeout(() => renderApp(), 600);
+      } catch (error) {
+        if (status) status.textContent = `保存失败：${error.message}`;
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+  }
+  document.querySelectorAll("[data-plugin-uninstall]").forEach((button) => {
+    button.onclick = async () => {
+      const name = button.dataset.pluginUninstall;
+      if (!name || !confirm(`卸载插件 ${name}？`)) return;
+      button.disabled = true;
+      try {
+        await api("/auth/market/uninstall", { method: "POST", body: JSON.stringify({ name }) });
+        await renderApp();
+      } catch (error) {
+        alert(`卸载失败：${error.message}`);
+        button.disabled = false;
+      }
+    };
+  });
+}
+
+async function renderPluginMarket(box, localData) {
+  const marketState = state.pluginMarket = state.pluginMarket || { source: "", url: "", msg: "", busy: false };
+  let data = {};
+  try {
+    data = await api("/auth/market/catalog");
+  } catch (error) {
+    box.innerHTML = `<div class="error">读取市场失败：${escapeHtml(error.message)}</div>`;
+    return;
+  }
+  const catalog = data.catalog;
+  const catalogError = data.catalogError || "";
+  const source = data.source || "";
+  const installed = data.installed || [];
+  const installedNames = new Set(installed.map((p) => String(p.name || p.alias || "")));
+  const items = (catalog && Array.isArray(catalog.plugins) ? catalog.plugins : []).filter((p) => p && p.url);
+  box.innerHTML = `
+    ${catalogError ? `<div class="error">读取市场清单失败：${escapeHtml(catalogError)}${source ? "" : "（还没配置市场源，先在下面填地址）"}</div>` : ""}
+    ${catalog && !items.length ? `<div class="empty">市场清单里还没有插件</div>` : ""}
+    <div class="card">
+      <div class="card-title">导入插件</div>
+      <div class="muted">填插件包的 HTTP(S) 地址或服务器本机路径（.wasm 文件），可选填 SHA256 校验值。装完自动重载。</div>
+      <form id="plugin-import-form" style="margin-top:10px">
+        <div class="field"><label for="plugin-import-url">插件地址</label><input id="plugin-import-url" type="text" placeholder="https://…/my-plugin.wasm 或 /root/my-plugin.wasm" autocomplete="off"></div>
+        <div class="field"><label for="plugin-import-sha">SHA256（可选，用于校验完整性）</label><input id="plugin-import-sha" type="text" placeholder="64 位十六进制，留空跳过校验" autocomplete="off"></div>
+        <div style="display:flex;gap:10px;align-items:center">
+          <button class="btn primary" type="submit" id="plugin-import-btn">导入安装</button>
+          <span class="muted" id="plugin-import-msg">${escapeHtml(marketState.msg)}</span>
+        </div>
+      </form>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">市场源</div>
+      <div class="muted">指向清单 manifest.json 的 HTTP(S) 地址。仓库建好后把地址填在这里并保存。</div>
+      <div class="field" style="margin-top:10px"><label for="market-source-input">市场源地址</label><input id="market-source-input" type="text" value="${escapeHtml(source)}" placeholder="https://raw.githubusercontent.com/你/仓库/main/manifest.json" autocomplete="off"></div>
+      <div style="display:flex;gap:10px;align-items:center">
+        <button class="btn" id="market-source-save">保存市场源</button>
+        <span class="muted">${source ? escapeHtml(source) : "未配置"}</span>
+      </div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">发现列表${catalog ? ` · ${escapeHtml(catalog.name || "")} ${escapeHtml(catalog.version || "")}` : ""}</div>
+      <div class="list">
+        ${items.map((plugin, index) => `
+          <div class="row">
+            <span class="status-dot ok"></span>
+            <div class="grow">
+              <div>${escapeHtml(plugin.name || "未命名插件")}</div>
+              <div class="muted">${escapeHtml(plugin.description || "")} ${plugin.version ? "· v" + escapeHtml(plugin.version) : ""}</div>
+            </div>
+            ${plugin.sha256 ? `<span class="tag" title="${escapeHtml(plugin.sha256)}">已签名</span>` : ""}
+            <button class="btn ${installedNames.has(plugin.name) ? "" : "primary"}" data-market-install="${index}">${installedNames.has(plugin.name) ? "重装" : "安装"}</button>
+          </div>
+        `).join("") || `<div class="empty">${catalog ? "市场清单为空" : "配置市场源后这里会列出可安装的插件"}</div>`}
+      </div>
+    </div>`;
+  const importForm = document.getElementById("plugin-import-form");
+  importForm.onsubmit = async (event) => {
+    event.preventDefault();
+    const url = document.getElementById("plugin-import-url").value.trim();
+    const sha = document.getElementById("plugin-import-sha").value.trim();
+    const msg = document.getElementById("plugin-import-msg");
+    const btn = document.getElementById("plugin-import-btn");
+    if (!url) { msg.textContent = "先填插件地址"; return; }
+    if (sha && !/^[0-9a-fA-F]{64}$/.test(sha)) { msg.textContent = "SHA256 要 64 位十六进制"; return; }
+    btn.disabled = true;
+    msg.textContent = "正在下载安装…";
+    try {
+      const r = await api("/auth/market/import", { method: "POST", body: JSON.stringify({ url, sha256: sha }) });
+      msg.textContent = `已安装 ${r.file || ""}，正在重载…`;
+      setTimeout(() => renderApp(), 1200);
+    } catch (error) {
+      msg.textContent = `导入失败：${error.message}`;
+      btn.disabled = false;
+    }
+  };
+  document.getElementById("market-source-save").onclick = async () => {
+    const input = document.getElementById("market-source-input");
+    const u = input.value.trim();
+    try {
+      await api("/auth/market/source", { method: "POST", body: JSON.stringify({ url: u }) });
+      marketState.msg = "市场源已保存";
+      await renderPluginMarket(box, localData);
+    } catch (error) {
+      alert(`保存失败：${error.message}`);
+    }
+  };
+  document.querySelectorAll("[data-market-install]").forEach((button) => {
+    button.onclick = async () => {
+      const plugin = items[Number(button.dataset.marketInstall)];
+      if (!plugin) return;
+      if (plugin.sha256 && !/^[0-9a-fA-F]{64}$/.test(String(plugin.sha256))) {
+        return alert("清单里的 SHA256 格式不对，拒绝安装");
+      }
+      button.disabled = true;
+      button.textContent = "安装中…";
+      try {
+        await api("/auth/market/install", { method: "POST", body: JSON.stringify({ url: plugin.url, sha256: plugin.sha256 || "", name: plugin.file || "" }) });
+        button.textContent = "已安装";
+        setTimeout(() => renderApp(), 1200);
+      } catch (error) {
+        alert(`安装失败：${error.message}`);
+        button.disabled = false;
+        button.textContent = "安装";
+      }
+    };
+  });
+}
+
+async function renderSettings() {
+  shell(`
+    ${pageHead("设置", "配置、备份、magpie、模型与关于")}
+    <div class="settings-tabs">
+      ${settingPages.map((page) => `<button class="btn ${page === state.setting ? "primary" : ""}" data-setting="${page}">${settingLabel(page)}</button>`).join("")}
+    </div>
+    <div id="setting-content" class="settings-content">加载中…</div>`);
+  document.querySelectorAll("[data-setting]").forEach((button) => {
+    button.onclick = async () => {
+      state.setting = button.dataset.setting;
+      await renderSettings();
+    };
+  });
+  await renderSettingContent();
+}
+
+async function renderSettingContent() {
+  const box = document.getElementById("setting-content");
+  if (!box) return;
+  try {
+    if (state.setting === "config") {
+      box.innerHTML = `
+        <div class="settings-tabs">
+          ${CONFIG_TABS.map((tab) => `<button class="btn ${tab === state.configTab ? "primary" : ""}" data-config-tab="${tab}">${configTabLabel(tab)}</button>`).join("")}
+        </div>
+        <div id="config-tab-content">加载中…</div>`;
+      document.querySelectorAll("[data-config-tab]").forEach((button) => {
+        button.onclick = async () => {
+          state.configTab = button.dataset.configTab;
+          await renderSettingContent();
+        };
+      });
+      await renderConfigTab();
+    } else if (state.setting === "models") {
+      await renderModelsTab();
+    } else if (state.setting === "backup") {
+      const data = await api("/auth/backup/status");
+      const s = data.settings || {};
+      const items = [
+        ["config", "配置文件 config.toml"], ["memory", "记忆数据库"],
+        ["sessions", "会话数据库"], ["logs", "运行日志"], ["knowledge", "知识/技能"],
+      ];
+      const selected = s.include || ["config", "memory", "sessions"];
+      const autoPushOn = s.autoPush === true && s.hasToken && Boolean(s.repo);
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-title">自动备份</div>
+          <div class="muted">每天 04:00 UTC 自动打包到本机 state/backups，保留最近若干份。gitee 是异地副本，本地副本始终保留。</div>
+          <div class="field" style="margin-top:12px"><label>备份内容</label>
+            <div>${items.map(([key, label]) => `<label style="display:inline-flex;gap:6px;align-items:center;margin-right:14px"><input type="checkbox" data-inc="${key}" ${selected.includes(key) ? "checked" : ""}>${label}</label>`).join("")}</div>
+          </div>
+          <div class="field"><label for="bk-retain">保留份数</label><input id="bk-retain" type="number" min="1" max="60" value="${Number(s.retain) || 7}"></div>
+          <div class="field"><label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="bk-auto" ${s.autoPush ? "checked" : ""}>每日自动推送 gitee</label></div>
+          <div class="field"><label for="bk-hour">推送时间（UTC 小时，0-23）</label><input id="bk-hour" type="number" min="0" max="23" value="${Number.isInteger(s.pushHour) ? s.pushHour : 4}"></div>
+          <div class="muted">${s.lastPush ? `上次推送 ${escapeHtml(formatTime(s.lastPush))} · ${escapeHtml(s.lastPushStatus || "")}` : "尚无自动推送记录"}</div>
+          <button class="btn primary" id="bk-save">保存设置</button>
+        </div>
+        <div class="card">
+          <div class="card-title">gitee 私有仓库同步</div>
+          <div class="muted">仓库必须是私有。令牌只用于推送备份文件，加密存储，页面只显示首尾字符。</div>
+          <div class="field"><label for="bk-repo">仓库地址（https）</label><input id="bk-repo" type="text" placeholder="https://gitee.com/owner/repo.git" value="${escapeHtml(s.repo || "")}"></div>
+          <div class="field"><label for="bk-token">私人令牌 ${s.hasToken ? "（已保存，留空不改）" : ""}</label><input id="bk-token" type="password" placeholder="${s.hasToken ? "留空保持不变" : "粘贴 gitee 私人令牌"}"></div>
+          <div class="field"><label for="bk-password">打包密码 ${s.encrypted ? "（已设置，留空不改）" : "（可选，设置后备份文件用 AES-256 加密）"}</label><input id="bk-password" type="password" placeholder="${s.encrypted ? "留空保持不变" : "设置打包密码"}"></div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn" id="bk-save-gitee">保存凭证</button>
+            ${s.hasToken ? `<button class="btn" id="bk-clear-token">清除令牌</button>` : ""}
+            ${s.encrypted ? `<button class="btn" id="bk-clear-password">清除打包密码</button>` : ""}
+          </div>
+          <div class="muted" style="margin-top:8px">清除打包密码后，之前加密的备份仍需原密码才能恢复。</div>
+        </div>
+        <div class="card">
+          <div class="card-title">立即备份</div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn primary" id="bk-now">备份（本地）</button>
+            <button class="btn" id="bk-now-push" ${s.hasToken && s.repo ? "" : "disabled"}>备份并推送 gitee</button>
+          </div>
+          <pre class="json" id="bk-output" style="margin-top:12px">操作结果显示在这里</pre>
+        </div>
+        <div class="card">
+          <div class="card-title">已有备份（${(data.backups || []).length}）</div>
+          <div class="list">
+            ${(data.backups || []).map((b) => `
+              <div class="row">
+                <div class="grow"><div>${escapeHtml(b.name)}</div><div class="muted">${(b.size / 1024).toFixed(1)} KB · ${escapeHtml(formatTime(b.mtime))}</div></div>
+                <button class="btn" data-restore="${escapeHtml(b.name)}">恢复</button>
+              </div>`).join("") || `<div class="empty">暂无备份</div>`}
+          </div>
+          <div class="muted" style="margin-top:8px">恢复会覆盖当前 config / 记忆 / 会话，操作前会二次确认，并保留现场副本。</div>
+        </div>`;
+
+      const includeNow = () => Array.from(document.querySelectorAll("[data-inc]:checked")).map((el) => el.dataset.inc);
+      const setOutput = (text) => { const el = document.getElementById("bk-output"); if (el) el.textContent = text; };
+      document.getElementById("bk-save").onclick = async () => {
+        try {
+          await api("/auth/backup/settings", { method: "POST", body: {
+            include: includeNow(),
+            retain: Number(document.getElementById("bk-retain").value),
+            autoPush: document.getElementById("bk-auto").checked,
+            pushHour: Number(document.getElementById("bk-hour").value),
+          } });
+          setOutput("设置已保存");
+        } catch (e) { setOutput(e.message); }
+      };
+      const saveCreds = async (extra = {}) => {
+        try {
+          await api("/auth/backup/settings", { method: "POST", body: {
+            repo: document.getElementById("bk-repo").value.trim(),
+            token: document.getElementById("bk-token").value,
+            password: document.getElementById("bk-password").value,
+            ...extra,
+          } });
+          await renderSettingContent();
+        } catch (e) { setOutput(e.message); }
+      };
+      document.getElementById("bk-save-gitee").onclick = () => saveCreds();
+      const clearToken = document.getElementById("bk-clear-token");
+      if (clearToken) clearToken.onclick = () => saveCreds({ clearToken: true });
+      const clearPassword = document.getElementById("bk-clear-password");
+      if (clearPassword) clearPassword.onclick = () => saveCreds({ clearPassword: true });
+      const doBackup = async (push) => {
+        setOutput("正在备份（含记忆、模型文件、magpie 配置）…");
+        try {
+          const r = await api("/auth/backup/now", { method: "POST", body: { push, includeMagpie: true } });
+          setOutput([r.sources_text, r.output, r.error].filter(Boolean).join("\n") || "完成");
+          await renderSettingContent();
+        } catch (e) { setOutput(e.message); }
+      };
+      document.getElementById("bk-now").onclick = () => doBackup(false);
+      const pushBtn = document.getElementById("bk-now-push");
+      if (pushBtn) pushBtn.onclick = () => doBackup(true);
+      document.querySelectorAll("[data-restore]").forEach((btn) => {
+        btn.onclick = async () => {
+          const name = btn.dataset.restore;
+          if (!confirm(`恢复 ${name}？\n会覆盖当前 config / 记忆 / 会话，建议先做一次本地备份。`)) return;
+          setOutput(`正在恢复 ${name}…`);
+          try {
+            const r = await api("/auth/backup/restore", { method: "POST", body: { name } });
+            setOutput([r.output, r.error].filter(Boolean).join("\n") || "恢复完成，请刷新页面");
+          } catch (e) { setOutput(e.message); }
+        };
+      });
+    } else if (state.setting === "magpie") {
+      box.innerHTML = `
+        <div class="card">
+          <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+            <span>magpie 模型网关</span>
+            <a class="btn" id="magpie-open" href="/magpie-web/" target="_blank" rel="noopener noreferrer">配置 API</a>
+          </div>
+          <div class="muted">在配置 API 里登录各家模型账号、配置额度和路由组；路由组会自动出现在「模型」页签的勾选列表。</div>
+        </div>`;
+      const link = document.getElementById("magpie-open");
+      if (link) {
+        link.addEventListener("click", (event) => {
+          event.preventDefault();
+          const popup = window.open("/magpie-web/", "_blank");
+          if (!popup) window.location.href = "/magpie-web/";
+        });
+      }
+    } else if (state.setting === "about") {
+      await renderAboutTab(box);
+    }
+  } catch (error) {
+    box.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+async function renderAboutTab(box) {
+  let info;
+  try {
+    info = await api("/auth/update/status");
+  } catch (error) {
+    box.innerHTML = `<div class="error">读取更新状态失败：${escapeHtml(error.message)}</div>`;
+    return;
+  }
+  state.updateInfo = info;
+  await refreshUpdateBanner();
+  const statusText = info.state === "pending"
+    ? `新版 ${escapeHtml(info.pending || info.remote || "")} 已下载并校验，等待重启生效`
+    : info.hasUpdate
+      ? `可更新到 ${escapeHtml(info.remote || "")}`
+      : info.available ? "当前已是最新版本" : "本版本未安装热更新组件";
+  const actions = info.available && info.state !== "pending" && info.hasUpdate
+    ? `<button class="btn primary" id="about-download">下载更新</button>`
+    : "";
+  const applying = info.available && info.state === "pending"
+    ? `<button class="btn primary" id="about-apply">重启生效</button><button class="btn" id="about-cancel">取消更新</button>`
+    : "";
+  box.innerHTML = `
+    <div class="card">
+      <div class="card-title">小满版本与更新</div>
+      <div class="muted">${statusText}</div>
+      <div style="display:grid;gap:8px;margin-top:14px">
+        <div class="row"><span class="grow">当前版本</span><span class="tag">${escapeHtml(info.current || "-")}</span></div>
+        <div class="row"><span class="grow">可更新版本</span><span class="tag">${escapeHtml(info.remote || "-")}</span></div>
+        <div class="row"><span class="grow">更新状态</span><span class="tag">${escapeHtml(info.state || "idle")}</span></div>
+        <div class="row"><span class="grow">说明</span><span>${escapeHtml(info.message || "-")}</span></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-title">更新地址</div>
+      <div class="muted">留空使用安装时配置的默认更新源；也可填 HTTP(S) 地址或本机绝对路径。下载阶段只校验并暂存，不会中断服务。</div>
+      <div class="field" style="margin-top:10px"><label for="about-update-url">更新源地址</label><input id="about-update-url" type="text" placeholder="https://your-host/xiaoman-updates/"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
+      <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
+      <pre class="json" id="about-update-output" style="margin-top:10px">操作结果显示在这里</pre>
+    </div>`;
+  const setMsg = (text) => { const el = document.getElementById("about-update-msg"); if (el) el.textContent = text; };
+  const setOutput = (text) => { const el = document.getElementById("about-update-output"); if (el) el.textContent = text; };
+  const download = document.getElementById("about-download");
+  if (download) download.onclick = async () => {
+    download.disabled = true;
+    download.textContent = "下载中…";
+    setMsg("正在下载并校验新版，服务不会中断。");
+    try {
+      const r = await api("/auth/update/download", { method: "POST", body: {
+        url: document.getElementById("about-update-url").value.trim(),
+      } });
+      setMsg("新版已下载校验，点击「重启生效」才会中断服务。");
+      setOutput(r.output || "完成");
+      await renderAboutTab(box);
+    } catch (error) {
+      setMsg(`下载失败：${error.message}`);
+      setOutput(error.message);
+      download.disabled = false;
+      download.textContent = "下载更新";
+    }
+  };
+  const apply = document.getElementById("about-apply");
+  if (apply) apply.onclick = applyUpdateWithConfirm;
+  const cancel = document.getElementById("about-cancel");
+  if (cancel) cancel.onclick = async () => {
+    cancel.disabled = true;
+    try {
+      await api("/auth/update/cancel", { method: "POST" });
+      state.updateMessage = "已取消待应用更新。";
+      await renderAboutTab(box);
+    } catch (error) {
+      setMsg(`取消失败：${error.message}`);
+      cancel.disabled = false;
+    }
+  };
+}
+
+async function renderConfigTab() {
+  const box = document.getElementById("config-tab-content");
+  if (!box) return;
+  const tab = state.configTab;
+  if (tab === "overview") {
+    const data = await api("/api/config");
+    box.innerHTML = `<div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json">${escapeHtml(JSON.stringify(data, null, 2))}</pre></div>`;
+    return;
+  }
+  if (tab === "memory") {
+    const entries = (await api("/api/memory")).entries || [];
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">当前 agent 的记忆条目</div>
+        <div class="list">
+          ${entries.map((entry) => `
+            <div class="row">
+              <div class="grow">
+                <div class="muted">${escapeHtml(entry.category || "default")} · ${escapeHtml(entry.agent || "shared")}</div>
+                <div>${escapeHtml(entry.content || entry.value || "")}</div>
+              </div>
+              <span class="tag">${escapeHtml(entry.key || "")}</span>
+            </div>
+          `).join("") || `<div class="empty">暂无记忆</div>`}
+        </div>
+      </div>`;
+    return;
+  }
+  if (tab === "logs") {
+    const events = (await api("/api/logs?limit=100")).events || [];
+    box.innerHTML = `
+      <div class="card">
+        <div class="card-title">最近网关事件</div>
+        <div class="list">
+          ${events.map((log) => `
+            <div class="row">
+              <span class="status-dot ${log.severity_text === "ERROR" ? "err" : "ok"}"></span>
+              <div class="grow"><div>${escapeHtml(log.message || "")}</div><div class="muted">${escapeHtml(log.event?.category || "")} · ${escapeHtml(log.event?.action || "")}</div></div>
+              <span class="muted">${escapeHtml(formatTime(log["@timestamp"]))}</span>
+            </div>
+          `).join("") || `<div class="empty">暂无日志</div>`}
+        </div>
+      </div>`;
+    return;
+  }
+  const paths = ["/api/status", "/api/sessions", "/api/memory", "/api/cost", "/api/agents/available", "/api/logs?limit=20", "/api/config", "/health"];
+  box.innerHTML = `
+    <div class="card">
+      <div class="card-title">便于排查接口返回</div>
+      <div class="field">
+        <label for="raw-path">接口路径</label>
+        <select id="raw-path">${paths.map((path) => `<option value="${escapeHtml(path)}">${escapeHtml(path)}</option>`).join("")}</select>
+      </div>
+      <button class="btn primary" id="raw-load">请求</button>
+      <pre class="json" id="raw-output" style="margin-top:14px">选择接口后点击请求</pre>
+    </div>`;
+  document.getElementById("raw-load").onclick = async () => {
+    const output = document.getElementById("raw-output");
+    output.textContent = "加载中…";
+    try {
+      const data = await api(document.getElementById("raw-path").value);
+      output.textContent = JSON.stringify(data, null, 2);
+    } catch (error) {
+      output.textContent = error.message;
+    }
+  };
+}
+
+// 模型在线状态点位：online 绿点、offline 红点、unknown 灰点。
+function reachBadge(status) {
+  if (status === "online") return `<span class="reach on" title="接口可连接">●</span>`;
+  if (status === "offline") return `<span class="reach off" title="接口连不上">●</span>`;
+  return `<span class="reach unk" title="未检测">●</span>`;
+}
+
+async function renderModelsTab() {
+  const box = document.getElementById("setting-content");
+  if (!box) return;
+  const statusUrl = `/auth/models/status?agent=${encodeURIComponent(state.agent)}`;
+  let data = {};
+  try { data = await api(statusUrl); } catch (error) {
+    box.innerHTML = `<div class="error">${escapeHtml(error.message)}</div>`;
+    return;
+  }
+  const custom = data.custom || [];
+  const groups = data.groups || [];
+  const checkedSet = new Set(data.checked || []);
+  const current = state.modelProvider || data.current || "";
+  const isChecked = (value, fallback) => checkedSet.size === 0 ? fallback !== false : checkedSet.has(value);
+  const pickRows = [
+    ...custom.map((m) => ({
+      value: m.value,
+      title: m.label,
+      detail: [m.value, m.model || "未设模型", m.uri || "未设地址", m.hasKey ? "密钥已设置" : "无密钥"].join(" · "),
+      current: m.value === current,
+      checked: isChecked(m.value, m.checked),
+      kind: "custom",
+      modelRaw: m.model || "",
+      uriRaw: m.uri || "",
+      hasKey: m.hasKey,
+      reach: m.reach || "unknown",
+      reachName: m.reachName || "",
+      reachDetail: m.reachDetail || "",
+    })),
+    ...groups.map((g) => ({
+      value: g.provider,
+      title: `${g.name || g.id}`,
+      detail: [`路由组 ${g.id}`, g.models || "", g.routing || "order"].filter(Boolean).join(" · "),
+      current: g.provider === current,
+      checked: isChecked(g.provider, g.checked),
+      kind: "group",
+    })),
+  ];
+  const pickList = pickRows.map((row) => `
+    <label class="row pick-row">
+      <input type="checkbox" data-toggle-model="${escapeHtml(row.value)}" ${row.checked ? "checked" : ""}>
+      <div class="grow">
+        <div>${row.kind === "custom" ? `${reachBadge(row.reach)} ` : ""}${escapeHtml(row.title)} ${row.current ? `<span class="tag on">当前</span>` : ""}</div>
+        <div class="muted">${escapeHtml(row.detail)}</div>
+        <div class="muted reach-info" data-reach-info="${escapeHtml(row.value)}">${row.kind === "custom"
+          ? (row.reach === "online" ? "接口可连接" : row.reach === "offline" ? `连不上${row.reachDetail ? `：${escapeHtml(row.reachDetail)}` : "，检查地址或服务是否启动"}` : "")
+          : ""}</div>
+      </div>
+      ${row.kind === "custom" ? `<div class="row-actions">
+        <button class="btn" type="button" data-test-model="${escapeHtml(row.value)}">测试</button>
+        <button class="btn" type="button" data-edit-model="${escapeHtml(row.value)}" data-model="${escapeHtml(row.modelRaw || "")}" data-uri="${escapeHtml(row.uriRaw || "")}">编辑</button>
+        <button class="btn danger" type="button" data-remove-model="${escapeHtml(row.value)}">删除</button>
+      </div>` : ""}
+    </label>`).join("") || `<div class="empty">还没有可勾选的模型，先在 magpie 里配置，或添加自定义模型</div>`;
+  box.innerHTML = `
+    <div class="card">
+      <div class="card-title">添加自定义模型</div>
+      <div class="muted">本地模型或单独 API。添加后出现在下方勾选列表里。</div>
+      <form id="custom-model-form" style="margin-top:12px">
+        <div class="field"><label for="cm-family">类型</label><select id="cm-family">
+          <option value="openai">OpenAI 兼容（本地/第三方）</option>
+          <option value="anthropic">Anthropic 兼容</option>
+          <option value="ollama">Ollama</option>
+        </select></div>
+        <div class="field"><label for="cm-alias">别名（小写字母/数字/下划线）</label><input id="cm-alias" placeholder="例如 qwen_local" required></div>
+        <div class="field"><label for="cm-model">模型名</label><input id="cm-model" placeholder="例如 qwen2.5:14b 或 gpt-4o-mini" required></div>
+        <div class="field"><label for="cm-uri">接口地址（完整 chat/completions URL）</label><input id="cm-uri" placeholder="http://127.0.0.1:11434/v1/chat/completions" required></div>
+        <div class="field"><label for="cm-key">API Key（可选，保存后不回显）</label><input id="cm-key" type="password" placeholder="本地模型可留空"></div>
+        <button class="btn primary" type="submit">添加模型</button>
+        <span class="muted" id="cm-status"></span>
+      </form>
+    </div>
+    <div class="card" id="edit-model-card" style="margin-top:14px;display:none">
+      <div class="card-title">编辑自定义模型 <code id="em-ref"></code></div>
+      <div class="muted">类型和别名不允许修改。API Key 留空表示保持原值。</div>
+      <form id="edit-model-form" style="margin-top:12px">
+        <div class="field"><label>类型 / 别名</label><input id="em-family" disabled></div>
+        <div class="field"><label for="em-model">模型名</label><input id="em-model" required></div>
+        <div class="field"><label for="em-uri">接口地址（完整 chat/completions URL）</label><input id="em-uri" required></div>
+        <div class="field"><label for="em-key">API Key（留空保持原值）</label><input id="em-key" type="password" placeholder="留空则不修改"></div>
+        <button class="btn primary" type="submit">保存修改</button>
+        <button class="btn" type="button" id="em-cancel">取消</button>
+        <span class="muted" id="em-status"></span>
+      </form>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">勾选模型</div>
+      <div class="muted">勾选的自定义模型和 magpie 路由组才会出现在对话页的模型切换器里。路由组在 magpie 里管理。</div>
+      <div class="list pick-list" style="margin-top:14px">${pickList}</div>
+      <div class="muted" style="margin-top:10px">当前对话模型：<code>${escapeHtml(current || "-")}</code></div>
+    </div>`;
+  const setStatus = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
+  document.getElementById("custom-model-form").onsubmit = async (event) => {
+    event.preventDefault();
+    setStatus("cm-status", "保存中…");
+    try {
+      await api("/auth/models/custom", { method: "POST", body: JSON.stringify({
+        family: document.getElementById("cm-family").value.trim(),
+        alias: document.getElementById("cm-alias").value.trim(),
+        model: document.getElementById("cm-model").value.trim(),
+        uri: document.getElementById("cm-uri").value.trim(),
+        apiKey: document.getElementById("cm-key").value,
+      }) });
+      await loadChatSettings();
+      state.settingsLoaded = true;
+      state.settingsAgent = state.agent;
+      await renderModelsTab();
+    } catch (error) { setStatus("cm-status", `失败：${error.message}`); }
+  };
+  document.querySelectorAll("[data-toggle-model]").forEach((checkbox) => {
+    checkbox.onchange = async () => {
+      checkbox.disabled = true;
+      try {
+        await api("/auth/models/toggle", { method: "POST", body: JSON.stringify({
+          value: checkbox.dataset.toggleModel, checked: checkbox.checked, agent: state.agent,
+        }) });
+        await loadChatSettings();
+      } catch (error) {
+        checkbox.checked = !checkbox.checked;
+        alert(`保存勾选失败：${error.message}`);
+      } finally {
+        checkbox.disabled = false;
+      }
+    };
+  });
+  document.querySelectorAll("[data-test-model]").forEach((button) => {
+    button.onclick = async (event) => {
+      event.preventDefault();
+      const value = button.dataset.testModel;
+      const row = pickRows.find((item) => item.value === value);
+      if (!row) return;
+      const info = document.querySelector(`[data-reach-info="${CSS.escape(value)}"]`);
+      const badge = button.closest(".pick-row")?.querySelector(".reach");
+      const [family, alias] = value.split(".");
+      button.disabled = true;
+      if (badge) { badge.className = "reach unk"; badge.title = "检测中"; }
+      if (info) info.textContent = "检测中…";
+      try {
+        const result = await api("/auth/models/probe", { method: "POST", body: JSON.stringify({
+          family, alias, uri: row.uriRaw, model: row.modelRaw,
+        }) });
+        if (badge) {
+          badge.className = `reach ${result.status === "online" ? "on" : result.status === "offline" ? "off" : "unk"}`;
+          badge.title = result.status === "online" ? "接口可连接" : result.status === "offline" ? "接口连不上" : "未检测";
+        }
+        if (info) {
+          info.textContent = result.status === "online"
+            ? `可连接${result.reachable ? ` · 服务报告模型 ${result.reachable}` : ""}`
+            : result.status === "offline"
+              ? `连不上${result.detail ? `：${result.detail}` : "，检查地址或服务是否启动"}`
+              : "未检测";
+        }
+        row.reach = result.status;
+        row.reachName = result.reachable || "";
+        row.reachDetail = result.detail || "";
+      } catch (error) {
+        if (info) info.textContent = `检测失败：${error.message}`;
+        if (badge) { badge.className = "reach unk"; }
+      } finally {
+        button.disabled = false;
+      }
+    };
+  });
+  let editingRef = "";
+  document.querySelectorAll("[data-edit-model]").forEach((button) => {
+    button.onclick = (event) => {
+      event.preventDefault();
+      const value = button.dataset.editModel;
+      const [family, alias] = value.split(".");
+      editingRef = value;
+      const card = document.getElementById("edit-model-card");
+      card.style.display = "";
+      document.getElementById("em-ref").textContent = value;
+      document.getElementById("em-family").value = `${family} / ${alias}`;
+      document.getElementById("em-model").value = button.dataset.model || "";
+      document.getElementById("em-uri").value = button.dataset.uri || "";
+      document.getElementById("em-key").value = "";
+      setStatus("em-status", "");
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      document.getElementById("em-model").focus();
+    };
+  });
+  const editForm = document.getElementById("edit-model-form");
+  if (editForm) {
+    editForm.onsubmit = async (event) => {
+      event.preventDefault();
+      if (!editingRef) return;
+      const [family, alias] = editingRef.split(".");
+      setStatus("em-status", "保存中…");
+      try {
+        await api("/auth/models/custom", { method: "POST", body: JSON.stringify({
+          family, alias, existing: editingRef, update: true,
+          model: document.getElementById("em-model").value.trim(),
+          uri: document.getElementById("em-uri").value.trim(),
+          apiKey: document.getElementById("em-key").value,
+        }) });
+        await loadChatSettings();
+        await renderModelsTab();
+      } catch (error) { setStatus("em-status", `失败：${error.message}`); }
+    };
+  }
+  const editCancel = document.getElementById("em-cancel");
+  if (editCancel) editCancel.onclick = () => { document.getElementById("edit-model-card").style.display = "none"; editingRef = ""; };
+  document.querySelectorAll("[data-remove-model]").forEach((button) => {
+    button.onclick = async (event) => {
+      event.preventDefault();
+      const value = button.dataset.removeModel;
+      const isCurrent = value === state.modelProvider;
+      const message = isCurrent
+        ? `删除自定义模型 ${value}？它正在被当前对话使用，会先切回默认模型。`
+        : `删除自定义模型 ${value}？`;
+      if (!confirm(message)) return;
+      try {
+        await api("/auth/models/custom", { method: "DELETE", body: JSON.stringify({
+          value, agent: state.agent, ...(isCurrent ? { fallback: "openai.default" } : {}),
+        }) });
+        await loadChatSettings();
+        await renderModelsTab();
+      } catch (error) { alert(`删除失败：${error.message}`); }
+    };
+  });
+}
+
+window.addEventListener("beforeunload", disconnect);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  const ws = state.ws;
+  if (state.page === "conversation" && state.sessionId && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {
+    connectChat({ keepTimers: state.busy });
+  }
+  if (state.page === "conversation") resumeInFlightTurn();
+});
+document.addEventListener("click", (event) => {
+  const menu = document.getElementById("upload-menu");
+  if (menu && !menu.hidden && !event.target.closest("#upload-menu") && !event.target.closest("#upload-file-btn")) menu.hidden = true;
+});
+renderApp();

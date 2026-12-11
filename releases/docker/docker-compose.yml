@@ -1,0 +1,25 @@
+services:
+  xiaoman:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        UPDATES_URL: https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
+    image: xiaoman:latest
+    container_name: xiaoman
+    restart: unless-stopped
+    ports:
+      - "42717:42717"   # 控制台（改左边宿主机端口即可）
+    environment:
+      # 容器内端口；被占用时 entrypoint 自动顺延并打印实际端口
+      ZEROCLAW_PORT: "42617"
+      MAGPIE_PORT: "4430"
+      AUTH_GATEWAY_PORT: "42717"
+      XIAOMAN_BIND_HOST: "0.0.0.0"
+      # MAGPIE_WEB_KEY 留空则自动生成；需固定可填 16+ 位字母数字
+      MAGPIE_WEB_KEY: ""
+    volumes:
+      - xiaoman-data:/opt/xiaoman-data
+
+volumes:
+  xiaoman-data:

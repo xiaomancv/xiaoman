@@ -51,7 +51,7 @@ python3 - "$WORK/manifest.json" > "$WORK/files.txt" <<'PY'
 import json, sys
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 for f in d["files"]:
-    print(f["path"], f["sha256"], f["size"], f.get("url", ""), ",".join(f.get("mirrors", [])))
+    print("\t".join([f["path"], f["sha256"], str(f["size"]), f.get("url", ""), ",".join(f.get("mirrors", []))]))
 PY
 [ -s "$WORK/files.txt" ] || { echo "manifest 文件列表为空" >&2; exit 1; }
 N="$(wc -l < "$WORK/files.txt")"
@@ -66,11 +66,11 @@ while IFS=$'\t' read -r rel sha size furl mirrors; do
   while :; do
     attempt=$((attempt+1))
     if [ -n "$furl" ]; then get_url="$furl"; else get_url="$rel"; fi
-    saved_mirrors="${XIAOMAN_MIRRORS:-}"
-    [ -n "$mirrors" ] && XIAOMAN_MIRRORS="$mirrors $saved_mirrors"
+    saved_mirrors="$MIRRORS"
+    [ -n "$mirrors" ] && MIRRORS="${mirrors//,/ } $saved_mirrors"
     ok=0
     if fetch "$get_url" "$WORK/pkg/$rel"; then ok=1; fi
-    XIAOMAN_MIRRORS="$saved_mirrors"
+    MIRRORS="$saved_mirrors"
     if [ "$ok" -eq 1 ]; then
       act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi

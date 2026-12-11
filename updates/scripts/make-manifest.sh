@@ -3,6 +3,10 @@
 # 用法：bash make-manifest.sh <版本目录>
 # 版本目录里放：VERSION、bin/、gateway/、web/、config.toml.example
 # 生成的 manifest.json 写在版本目录里，和客户机 update.conf 指向的 URL 配套。
+# 可选环境变量：
+#   XIAOMAN_RELEASE_TAG   如 20261211.1，给 bin/ 下大文件生成 Releases 绝对 url
+#   XIAOMAN_RELEASE_BASE  默认 https://github.com/xiaomancv/xiaoman/releases/download
+#   XIAOMAN_MIRRORS       空格分隔的镜像前缀，写进 mirrors 字段供客户端回退
 set -euo pipefail
 VER_DIR="${1:?用法：bash make-manifest.sh <版本目录>}"
 [ -d "$VER_DIR" ] || { echo "目录不存在：$VER_DIR" >&2; exit 1; }
@@ -28,7 +32,17 @@ cd "$VER_DIR"
     sum="$(sha256sum "$rel" | cut -d' ' -f1)"
     size="$(wc -c < "$rel" | tr -d ' ')"
     [ "$first" -eq 1 ] || printf ',\n'
-    printf '    {"path":"%s","sha256":"%s","size":%s}' "$rel" "$sum" "$size"
+    extra=""
+    if [[ "$rel" == bin/* ]]; then
+      asset="$(basename "$rel")"
+      if [ -n "${XIAOMAN_RELEASE_TAG:-}" ]; then
+        extra=",\"url\":\"${XIAOMAN_RELEASE_BASE:-https://github.com/xiaomancv/xiaoman/releases/download}/${XIAOMAN_RELEASE_TAG}/${asset}\""
+      fi
+      mirrors_json=""
+      for m in ${XIAOMAN_MIRRORS:-}; do mirrors_json="${mirrors_json:+$mirrors_json,}\"${m%/}/\""; done
+      [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
+    fi
+    printf '    {"path":"%s","sha256":"%s","size":%s%s}' "$rel" "$sum" "$size" "$extra"
     first=0
   done < <(find . -type f | sort)
   printf '\n  ]\n}\n'

@@ -21,6 +21,9 @@ ARG_URL="${1:-}"
 log() { echo "[xiaoman-update] $*"; }
 die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 [ -f "$CONF" ] && source "$CONF" || true
+# 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）
+XM_MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
+read -r -a XM_MIRROR_PREFIXES <<< "$XM_MIRRORS"
 [ -d "$APP_DIR" ] || die "程序目录不存在：$APP_DIR"
 command -v sha256sum >/dev/null || die "缺少 sha256sum"
 command -v node >/dev/null || die "缺少 node（网关已依赖）"
@@ -35,23 +38,36 @@ write_state() {
   ' 2>/dev/null || true
 }
 
-fetch() {
-  local rel="$1" dst="$2" src="${XIAOMAN_UPDATE_URL:-}"
-  [ -n "$ARG_URL" ] && src="$ARG_URL"
-  # 绝对 URL（manifest 里的 url 字段，如 Releases 附件）直接下载
-  if [[ "$rel" =~ ^https?:// ]]; then
-    mkdir -p "$(dirname "$dst")"
-    curl -fsSL --retry 3 --max-time 1800 -o "$dst" "$rel" || return 1
-    return 0
-  fi
-  [ -n "$src" ] && [ "$src" != "https://UPDATE_HOST/xiaoman-updates/" ] || return 2
-  mkdir -p "$(dirname "$dst")"
-  if [[ "$src" =~ ^https?:// ]]; then
-    curl -fsSL --retry 3 --max-time 1800 -o "$dst" "${src%/}/$rel" || return 1
+fetch_url() {
+  local u="$1" dst="$2"
+  if [[ "$u" =~ ^https?:// ]]; then
+    curl -fsSL --retry 2 --connect-timeout 15 --max-time 1800 -o "$dst" "$u"
   else
-    [ -f "${src%/}/$rel" ] || return 1
-    cp -f "${src%/}/$rel" "$dst"
+    [ -f "$u" ] || return 1
+    cp -f "$u" "$dst"
   fi
+}
+
+# 依次尝试候选地址（官方优先，失败换镜像），任一成功即返回
+fetch() {
+  local rel="$1" dst="$2" src="${XIAOMAN_UPDATE_URL:-}" u
+  [ -n "$ARG_URL" ] && src="$ARG_URL"
+  mkdir -p "$(dirname "$dst")"
+  local -a cands=()
+  if [[ "$rel" =~ ^https?:// ]]; then
+    cands=("$rel")
+  else
+    [ -n "$src" ] && [ "$src" != "https://UPDATE_HOST/xiaoman-updates/" ] || return 2
+    if [[ "$src" =~ ^https?:// ]]; then cands=("${src%/}/$rel"); else cands=("${src%/}/$rel"); fi
+  fi
+  for u in "${XM_MIRROR_PREFIXES[@]}"; do
+    [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
+  done
+  for u in "${cands[@]}"; do
+    if fetch_url "$u" "$dst"; then return 0; fi
+    [ -s "$dst" ] && rm -f "$dst"
+  done
+  return 1
 }
 
 # 停服：systemd 服务优先，否则按 pid 文件
@@ -86,7 +102,7 @@ filelist() {
   XM_MANIFEST="$1" node -e '
     const fs=require("fs");
     const m=JSON.parse(fs.readFileSync(process.env.XM_MANIFEST,"utf8"));
-    for (const f of (m.files||[])) console.log(`${f.path}\t${f.sha256}\t${f.size}\t${f.url||""}`);
+    for (const f of (m.files||[])) console.log(`${f.path}\t${f.sha256}\t${f.size}\t${f.url||""}\t${(f.mirrors||[]).join(",")}`);
   '
 }
 BACKUP=""
@@ -121,10 +137,16 @@ case "$ACTION" in
     filelist "$TMP/manifest.json" > "$TMP/filelist"
     [ -s "$TMP/filelist" ] || die "manifest 里没有文件"
     log "下载版本 $OLD_VER -> $NEW_VER"
-    while IFS=$'\t' read -r rel sum size furl; do
+    while IFS=$'\t' read -r rel sum size furl mirrors; do
       [ -n "$rel" ] || continue
       case "$rel" in /*|*..*) die "非法路径：$rel";; esac
-      if [ -n "$furl" ]; then fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"; else fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"; fi
+      # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
+      if [ -n "$furl" ]; then SAVED_MIRRORS=("${XM_MIRROR_PREFIXES[@]}"); XM_MIRROR_PREFIXES=(${mirrors//,/ } "${SAVED_MIRRORS[@]}")
+        fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"
+        XM_MIRROR_PREFIXES=("${SAVED_MIRRORS[@]}")
+      else
+        fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"
+      fi
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
     done < "$TMP/filelist"

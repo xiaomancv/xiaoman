@@ -7,6 +7,7 @@
 set -euo pipefail
 
 REPO_RAW="${XM_REPO_RAW:-https://raw.githubusercontent.com/xiaomancv/xiaoman/main}"
+GITHUB_BASE="https://github.com/xiaomancv/xiaoman/releases/download"
 SRC="${XIAOMAN_UPDATE_URL:-${REPO_RAW}/updates/}"
 DATA_ROOT="${XIAOMAN_DATA_ROOT:-/opt/xiaoman}"
 
@@ -27,7 +28,30 @@ trap 'rm -rf "$WORK"' EXIT
 echo "==> 更新源：$SRC"
 echo "==> 数据目录：$DATA_ROOT"
 
-fetch() { curl -fsSL --retry 3 --max-time 300 -o "$2" "$1" || { echo "下载失败：$1" >&2; exit 1; }; }
+# 镜像前缀：官方地址下载失败时依次尝试（可用 XIAOMAN_MIRRORS 覆盖）
+MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
+fetch_one() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 1800 -o "$2" "$1"; }
+fetch() {
+  local u
+  for u in "$1" ${MIRRORS}; do
+    if fetch_one "$u" "$2"; then return 0; fi
+    rm -f "$2"
+  done
+  echo "下载失败：$1" >&2; exit 1
+}
+fetch_mirrorable() {
+  local path="$1" dst="$2" u
+  if fetch_one "$SRC/$path" "$dst"; then return 0; fi
+  rm -f "$dst"
+  case "$path" in
+    bin/*)
+      for u in ${MIRRORS}; do
+        fetch_one "$u$GITHUB_BASE/$(basename "$path")" "$dst" && return 0
+        rm -f "$dst"
+      done ;;
+  esac
+  echo "下载失败：$path" >&2; exit 1
+}
 echo "==> 拉取 VERSION 与 manifest.json"
 fetch "$SRC/VERSION" "$WORK/VERSION"
 fetch "$SRC/manifest.json" "$WORK/manifest.json"
@@ -50,7 +74,7 @@ while read -r rel sha size; do
   attempt=0
   while :; do
     attempt=$((attempt+1))
-    if curl -fsSL --retry 3 --max-time 1800 -o "$WORK/pkg/$rel" "$SRC/$rel"; then
+    if fetch_mirrorable "$rel" "$WORK/pkg/$rel"; then
       act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi
       echo "  校验不符 $rel（期望 ${sha:0:12} 实际 ${act:0:12}），重下" >&2

@@ -11,13 +11,21 @@
       "path": "bin/magpie",
       "sha256": "0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731",
       "size": 70243000,
-      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie"
+      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie",
+      "mirrors": [
+        "https://ghfast.top/",
+        "https://gh-proxy.com/"
+      ]
     },
     {
       "path": "bin/zeroclaw",
       "sha256": "1d24b201523d09ab43f2f4a2723e4ae7edcf0eb85a1790d285ede3322bf0e760",
       "size": 78004528,
-      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/zeroclaw"
+      "url": "https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/zeroclaw",
+      "mirrors": [
+        "https://ghfast.top/",
+        "https://gh-proxy.com/"
+      ]
     },
     {
       "path": "config.toml.example",

@@ -81,6 +81,10 @@ while IFS=$'\t' read -r rel sha size furl mirrors; do
   done
 done < "$WORK/files.txt"
 
+# 下载得到的二进制/脚本默认是 644，内部 install.sh 要求可执行
+chmod +x "$WORK/pkg/bin/zeroclaw" "$WORK/pkg/bin/magpie" 2>/dev/null || true
+chmod +x "$WORK/pkg/scripts/"*.sh 2>/dev/null || true
+
 echo "==> 执行安装"
 XIAOMAN_UPDATE_URL="$SRC/" XIAOMAN_DATA_ROOT="$DATA_ROOT" \
   bash "$WORK/pkg/scripts/install.sh"

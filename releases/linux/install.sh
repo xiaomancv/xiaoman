@@ -28,33 +28,24 @@ trap 'rm -rf "$WORK"' EXIT
 echo "==> 更新源：$SRC"
 echo "==> 数据目录：$DATA_ROOT"
 
-# 镜像前缀：官方地址下载失败时依次尝试（可用 XIAOMAN_MIRRORS 覆盖）
+# 镜像前缀：与 update.sh 一致，优先走镜像再直连（本机跨境直连 GitHub 握手常要十几秒）
 MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
-fetch_one() { curl -fsSL --retry 2 --connect-timeout 15 --max-time 1800 -o "$2" "$1"; }
+fetch_one() { curl -fsSL --retry 1 --connect-timeout 10 --max-time 1800 -o "$2" "$1"; }
+# 先把相对路径拼成完整目标 URL，再把镜像前缀套在完整 URL 前面（https://ghfast.top/<完整url>）
 fetch() {
-  local u
-  for u in "$1" ${MIRRORS}; do
-    if fetch_one "$u" "$2"; then return 0; fi
-    rm -f "$2"
+  local path="$1" dst="$2" u target
+  if [[ "$path" =~ ^https?:// ]]; then target="$path"; else target="${SRC%/}/$path"; fi
+  if [[ ! "$target" =~ github ]]; then fetch_one "$target" "$dst" && return 0; fi
+  for u in ${MIRRORS}; do
+    fetch_one "${u%/}/$target" "$dst" && return 0
+    rm -f "$dst"
   done
-  echo "下载失败：$1" >&2; exit 1
-}
-fetch_mirrorable() {
-  local path="$1" dst="$2" u
-  if fetch_one "$SRC/$path" "$dst"; then return 0; fi
-  rm -f "$dst"
-  case "$path" in
-    bin/*)
-      for u in ${MIRRORS}; do
-        fetch_one "$u$GITHUB_BASE/$(basename "$path")" "$dst" && return 0
-        rm -f "$dst"
-      done ;;
-  esac
+  fetch_one "$target" "$dst" && return 0
   echo "下载失败：$path" >&2; exit 1
 }
 echo "==> 拉取 VERSION 与 manifest.json"
-fetch "$SRC/VERSION" "$WORK/VERSION"
-fetch "$SRC/manifest.json" "$WORK/manifest.json"
+fetch VERSION "$WORK/VERSION"
+fetch manifest.json "$WORK/manifest.json"
 
 python3 - "$WORK/manifest.json" > "$WORK/files.txt" <<'PY'
 import json, sys
@@ -74,7 +65,7 @@ while read -r rel sha size; do
   attempt=0
   while :; do
     attempt=$((attempt+1))
-    if fetch_mirrorable "$rel" "$WORK/pkg/$rel"; then
+    if fetch "$rel" "$WORK/pkg/$rel"; then
       act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi
       echo "  校验不符 $rel（期望 ${sha:0:12} 实际 ${act:0:12}），重下" >&2

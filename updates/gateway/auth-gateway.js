@@ -730,18 +730,21 @@ async function handleUpdateApi(req, res, action) {
   }
   try {
     if (action === "status" && req.method === "GET") {
+      const st = readUpdateState();
       let remote = "";
+      let filesAvailable = false;
       try {
         const r = await runUpdater("check");
-        const line = String(r.stdout || "").trim().split("\n").pop() || "";
-        if (line.startsWith("UPDATE_AVAILABLE")) remote = line.split(/\s+/)[2] || "";
+        const out = String(r.stdout || "").trim().split("\n").map((x) => x.trim());
+        const line = out.find((x) => x.startsWith("UPDATE_AVAILABLE")) || "";
+        if (line) remote = line.split(/\s+/)[2] || "";
+        filesAvailable = out.includes("FILES_AVAILABLE");
       } catch {}
-      const st = readUpdateState();
       return sendJson(res, 200, {
         available: true,
         current: st.current || "",
         remote: remote,
-        hasUpdate: Boolean(remote) && remote !== st.current,
+        hasUpdate: (Boolean(remote) && remote !== st.current) || filesAvailable,
         state: st.status || "idle",
         pending: st.pending || "",
         message: st.message || "",

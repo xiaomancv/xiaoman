@@ -23,7 +23,6 @@ die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 [ -f "$CONF" ] && source "$CONF" || true
 # 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）
 XM_MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
-read -r -a XM_MIRROR_PREFIXES <<< "$XM_MIRRORS"
 [ -d "$APP_DIR" ] || die "程序目录不存在：$APP_DIR"
 command -v sha256sum >/dev/null || die "缺少 sha256sum"
 command -v node >/dev/null || die "缺少 node（网关已依赖）"
@@ -48,32 +47,42 @@ fetch_url() {
   fi
 }
 
-# 依次尝试候选地址（官方优先，失败换镜像），任一成功即返回
+# 依次尝试候选地址：镜像前缀 + 目标 URL，任一成功即返回。
+# filter_test=1 时用 --filter-test 探一个字节，命中即返回，不下载大文件。
+# 返回 0=下载成功 1=测试失败（全部 404） 2=没有更新源配置
 fetch() {
-  local rel="$1" dst="$2" src="${XIAOMAN_UPDATE_URL:-}" u
+  local rel="$1" dst="$2" src="${XIAOMAN_UPDATE_URL:-}" u code
+  local filter_test="${3:-0}"
   [ -n "$ARG_URL" ] && src="$ARG_URL"
   mkdir -p "$(dirname "$dst")"
-  local -a cands=()
+  # 先把 rel 归一成完整目标 URL（相对路径按 src 拼接）
+  local target
   if [[ "$rel" =~ ^https?:// ]]; then
-    # 绝对 URL（如 GitHub Releases 附件）先走镜像，直连兜底
-    for u in "${XM_MIRROR_PREFIXES[@]}"; do
-      [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
-    done
-    cands+=("$rel")
+    target="$rel"
   else
     [ -n "$src" ] && [ "$src" != "https://UPDATE_HOST/xiaoman-updates/" ] || return 2
-    for u in "${XM_MIRROR_PREFIXES[@]}"; do
-      [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$rel")
-    done
-    cands+=("${src%/}/$rel")
+    target="${src%/}/$rel"
   fi
-  # 非 GitHub 的目录源（自建静态站）直连即可，不必等镜像失败
-  if [[ "$rel" != http* ]] && [[ ! "$src" =~ github ]]; then cands=("${src%/}/$rel"); fi
+  local -a cands=()
+  if [[ ! "$target" =~ github ]]; then
+    # 自建静态站目录源：直连即可，不必等镜像超时
+    cands=("$target")
+  else
+    # GitHub 源：镜像前缀要套在完整 URL 前面（https://ghfast.top/<完整url>），不是套在相对路径前
+    for u in ${XM_MIRRORS:-}; do
+      [[ "$u" =~ ^https?:// ]] && cands+=("${u%/}/$target")
+    done
+    cands+=("$target")
+  fi
   for u in "${cands[@]}"; do
-    if fetch_url "$u" "$dst"; then return 0; fi
+    if [ "$filter_test" = 1 ]; then
+      code="$(curl -sS --range 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 60 "$u" 2>/dev/null || true)"
+      case "$code" in 200|206) return 0;; esac
+    elif fetch_url "$u" "$dst"; then
+      return 0
+    fi
     [ -s "$dst" ] && rm -f "$dst"
   done
-  [[ "$rel" != http* ]] && [[ "$src" =~ github ]] && fetch_url "${src%/}/$rel" "$dst"
   return 1
 }
 
@@ -134,6 +143,20 @@ case "$ACTION" in
     fetch VERSION "$TMP/VERSION" || die "拉取 VERSION 失败"
     NEW_VER="$(tr -d '\r\n' < "$TMP/VERSION")"
     if [ "$NEW_VER" = "$OLD_VER" ]; then echo "NO_UPDATE"; else echo "UPDATE_AVAILABLE $OLD_VER $NEW_VER"; fi
+    # 探测 manifest 里的大文件是否有新版可下（都不存在就不提示）
+    fetch manifest.json "$TMP/manifest.json" >/dev/null 2>&1 || true
+    if [ -s "$TMP/manifest.json" ] && filelist "$TMP/manifest.json" > "$TMP/filelist" 2>/dev/null; then
+      MISSING=0
+      while IFS=$'\t' read -r rel sum size furl mirrors; do
+        [ -n "$rel" ] || continue
+        SAVED_MIRRORS="$XM_MIRRORS"
+        [ -n "$mirrors" ] && XM_MIRRORS="$mirrors $SAVED_MIRRORS"
+        if [ -n "$furl" ]; then fetch "$furl" /dev/null 1 || MISSING=$((MISSING+1))
+        else fetch "$rel" /dev/null 1 || MISSING=$((MISSING+1)); fi
+        XM_MIRRORS="$SAVED_MIRRORS"
+      done < "$TMP/filelist"
+      [ "$MISSING" -eq 0 ] && echo "FILES_AVAILABLE"
+    fi
     ;;
   download)
     TMP="$(mktemp -d /tmp/xm-dl.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
@@ -149,11 +172,11 @@ case "$ACTION" in
       case "$rel" in /*|*..*) die "非法路径：$rel";; esac
       # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
       # 条目自带 mirrors（如 GitHub Releases 的镜像前缀）时优先插到候选最前
-      SAVED_MIRRORS=("${XM_MIRROR_PREFIXES[@]}")
-      [ -n "$mirrors" ] && XM_MIRROR_PREFIXES=(${mirrors//,/ } "${SAVED_MIRRORS[@]}")
+      SAVED_MIRRORS="$XM_MIRRORS"
+      [ -n "$mirrors" ] && XM_MIRRORS="$mirrors $SAVED_MIRRORS"
       if [ -n "$furl" ]; then fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"
       else fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"; fi
-      XM_MIRROR_PREFIXES=("${SAVED_MIRRORS[@]}")
+      XM_MIRRORS="$SAVED_MIRRORS"
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
     done < "$TMP/filelist"

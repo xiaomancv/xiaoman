@@ -193,6 +193,35 @@ case "$ACTION" in
     log "已暂存到 $STAGE，未重启。备份 $BACKUP"
     ;;
   apply)
+    # 两个坑必须一起处理：
+    # 1) 网关子进程调起 apply 时本进程在 xiaoman.service 的 cgroup 里，stop_service
+    #    会把自己一起杀掉，永远走不到 start_service（「热更新后网页打不开」根因）。
+    # 2) 覆盖程序目录时本脚本自身也在被覆盖，bash 边读边执行会错乱。
+    # 解法：先把脚本复制到 /tmp 再执行副本；systemd 托管时副本交给独立 transient unit。
+    if [ -z "${XIAOMAN_APPLY_REEXEC:-}" ]; then
+      [ -d "$STAGE" ] || die "没有待应用的新版，请先下载"
+      SELF_COPY="$(mktemp /tmp/xiaoman-apply.XXXXXX.sh)"
+      cp -f "$0" "$SELF_COPY"
+      export XIAOMAN_APPLY_REEXEC=1
+      if command -v systemd-run >/dev/null 2>&1 && systemctl is-active --quiet xiaoman.service 2>/dev/null; then
+        log "检测到 systemd 托管，apply 交给独立单元执行"
+        if systemd-run --unit="xiaoman-apply-$$" --collect --quiet --no-block \
+          --setenv=XIAOMAN_APPLY_REEXEC=1 \
+          --setenv=XIAOMAN_DATA_ROOT="$DATA_ROOT" \
+          --setenv=XIAOMAN_APP_DIR="$APP_DIR" \
+          --setenv=HOME="${HOME:-/root}" \
+          --setenv=PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+          bash "$SELF_COPY" apply; then
+          log "已交由 systemd 单元 xiaoman-apply-$$ 执行，可用 journalctl -u 查看进度"
+          exit 0
+        fi
+        log "systemd-run 启动失败，回退到进程内执行"
+      fi
+      # 非 systemd 托管（如推理机的 pid 文件方式）：脱离当前进程组执行副本。
+      setsid bash "$SELF_COPY" apply >/tmp/xiaoman-apply-$$.log 2>&1 < /dev/null &
+      log "apply 已在后台执行，日志 /tmp/xiaoman-apply-$$.log"
+      exit 0
+    fi
     [ -d "$STAGE" ] || die "没有待应用的新版，请先下载"
     NEW_VER="$(cat "$STAGE/VERSION" 2>/dev/null || echo unknown)"
     BACKUP="$(cat "$STAGE/.backup-path" 2>/dev/null || true)"

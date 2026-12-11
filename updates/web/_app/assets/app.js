@@ -397,7 +397,7 @@ async function renderDashboard() {
   try { dashModel = await api(`/auth/dashboard/model?agent=${encodeURIComponent(state.agent)}`); } catch {}
   const modelCell = !dashModel || !dashModel.value
     ? `<span class="hint">未接入模型</span>`
-    : `${reachBadge(dashModel.status)} ${escapeHtml(dashModel.label)}<span class="tag ${dashModel.status === "online" ? "on" : "off"}" style="margin-left:6px">${dashModel.status === "online" ? "在线" : dashModel.status === "offline" ? "离线" : "未连"}</span>`;
+    : `${reachBadge(dashModel.status)} ${escapeHtml(dashModel.label)}<span class="tag ${dashModel.status === "online" ? "on" : dashModel.status === "offline" ? "off" : ""}" style="margin-left:6px">${dashModel.status === "online" ? "在线" : dashModel.status === "offline" ? "离线" : dashModel.status === "needkey" ? "缺 Key" : "未连"}</span>`;
   const channels = status.channels || {};
   const channelCount = Object.values(channels).filter(Boolean).length;
   const components = status.health?.components || {};
@@ -2136,10 +2136,11 @@ async function renderConfigTab() {
   };
 }
 
-// 模型在线状态点位：online 绿点、offline 红点、unknown 灰点。
+// 模型在线状态点位：online 绿点、offline 红点、needkey 黄点（地址通但缺 Key）、unknown 灰点。
 function reachBadge(status) {
   if (status === "online") return `<span class="reach on" title="接口可连接">●</span>`;
-  if (status === "offline") return `<span class="reach off" title="接口连不上">●</span>`;
+  if (status === "offline") return `<span class="reach off" title="接口连不上或 Key 无效">●</span>`;
+  if (status === "needkey") return `<span class="reach warn" title="地址可连接，但未设置 API Key">●</span>`;
   return `<span class="reach unk" title="未检测">●</span>`;
 }
 
@@ -2161,7 +2162,9 @@ async function renderModelsTab() {
     ...custom.map((m) => ({
       value: m.value,
       title: m.label,
-      detail: [m.value, m.model || "未设模型", m.uri || "未设地址", m.hasKey ? "密钥已设置" : "无密钥"].join(" · "),
+      detail: [m.value, m.model || "未设模型", m.uri || "未设地址",
+        m.wireApi === "responses" ? "Responses 协议" : "Chat Completions 协议",
+        m.hasKey ? "密钥已设置" : "无密钥"].join(" · "),
       current: m.value === current,
       checked: isChecked(m.value, m.checked),
       kind: "custom",
@@ -2188,7 +2191,7 @@ async function renderModelsTab() {
         <div>${row.kind === "custom" ? `${reachBadge(row.reach)} ` : ""}${escapeHtml(row.title)} ${row.current ? `<span class="tag on">当前</span>` : ""}</div>
         <div class="muted">${escapeHtml(row.detail)}</div>
         <div class="muted reach-info" data-reach-info="${escapeHtml(row.value)}">${row.kind === "custom"
-          ? (row.reach === "online" ? "接口可连接" : row.reach === "offline" ? `连不上${row.reachDetail ? `：${escapeHtml(row.reachDetail)}` : "，检查地址或服务是否启动"}` : "")
+          ? (row.reach === "online" ? "接口可连接" : row.reach === "needkey" ? "地址可连接，但未设置 API Key" : row.reach === "offline" ? `连不上${row.reachDetail ? `：${escapeHtml(row.reachDetail)}` : "，检查地址或服务是否启动"}` : "")
           : ""}</div>
       </div>
       ${row.kind === "custom" ? `<div class="row-actions">
@@ -2209,7 +2212,8 @@ async function renderModelsTab() {
         </select></div>
         <div class="field"><label for="cm-alias">别名（小写字母/数字/下划线）</label><input id="cm-alias" placeholder="例如 qwen_local" required></div>
         <div class="field"><label for="cm-model">模型名</label><input id="cm-model" placeholder="例如 qwen2.5:14b 或 gpt-4o-mini" required></div>
-        <div class="field"><label for="cm-uri">接口地址（完整 chat/completions URL）</label><input id="cm-uri" placeholder="http://127.0.0.1:11434/v1/chat/completions" required></div>
+        <div class="field"><label for="cm-uri">接口地址（填服务商给的 Base URL 或完整地址都行）</label><input id="cm-uri" placeholder="https://api.example.com/v1" required></div>
+        <div class="muted" style="margin-top:-6px">填 <code>https://xxx/v1</code> 即可。Chat Completions 和 Responses 协议会自动识别，不用手写 127.0.0.1 代理地址。</div>
         <div class="field"><label for="cm-key">API Key（可选，保存后不回显）</label><input id="cm-key" type="password" placeholder="本地模型可留空"></div>
         <button class="btn primary" type="submit">添加模型</button>
         <span class="muted" id="cm-status"></span>
@@ -2221,7 +2225,7 @@ async function renderModelsTab() {
       <form id="edit-model-form" style="margin-top:12px">
         <div class="field"><label>类型 / 别名</label><input id="em-family" disabled></div>
         <div class="field"><label for="em-model">模型名</label><input id="em-model" required></div>
-        <div class="field"><label for="em-uri">接口地址（完整 chat/completions URL）</label><input id="em-uri" required></div>
+        <div class="field"><label for="em-uri">接口地址（Base URL 或完整地址）</label><input id="em-uri" placeholder="https://api.example.com/v1" required></div>
         <div class="field"><label for="em-key">API Key（留空保持原值）</label><input id="em-key" type="password" placeholder="留空则不修改"></div>
         <button class="btn primary" type="submit">保存修改</button>
         <button class="btn" type="button" id="em-cancel">取消</button>
@@ -2285,15 +2289,17 @@ async function renderModelsTab() {
           family, alias, uri: row.uriRaw, model: row.modelRaw,
         }) });
         if (badge) {
-          badge.className = `reach ${result.status === "online" ? "on" : result.status === "offline" ? "off" : "unk"}`;
-          badge.title = result.status === "online" ? "接口可连接" : result.status === "offline" ? "接口连不上" : "未检测";
+          badge.className = `reach ${result.status === "online" ? "on" : result.status === "offline" ? "off" : result.status === "needkey" ? "warn" : "unk"}`;
+          badge.title = result.status === "online" ? "接口可连接" : result.status === "offline" ? "接口连不上或 Key 无效" : result.status === "needkey" ? "地址可连接，但未设置 API Key" : "未检测";
         }
         if (info) {
           info.textContent = result.status === "online"
             ? `可连接${result.reachable ? ` · 服务报告模型 ${result.reachable}` : ""}`
-            : result.status === "offline"
-              ? `连不上${result.detail ? `：${result.detail}` : "，检查地址或服务是否启动"}`
-              : "未检测";
+            : result.status === "needkey"
+              ? "地址可连接，但未设置 API Key"
+              : result.status === "offline"
+                ? `连不上${result.detail ? `：${result.detail}` : "，检查地址或服务是否启动"}`
+                : "未检测";
         }
         row.reach = result.status;
         row.reachName = result.reachable || "";

@@ -315,6 +315,7 @@ button { cursor: pointer; }
 .reach { display: inline-block; font-size: 12px; line-height: 1; vertical-align: middle; }
 .reach.on { color: #16a34a; }
 .reach.off { color: var(--danger); }
+.reach.warn { color: #d97706; }
 .reach.unk { color: #9ca3af; }
 .reach-info { font-size: 12px; }
 

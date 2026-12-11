@@ -1,86 +1,22 @@
 {
-  "version": "20261211.3",
-  "generated": "2026-12-11T08:49:30Z",
+  "version": "20261211.4",
+  "generated": "2026-12-11T14:14:52Z",
   "files": [
-    {
-      "path": "VERSION",
-      "sha256": "2c115cc599246d064e7dd5c7513666e6412faf95675264edaa158d6c76d826ee",
-      "size": 11
-    },
-    {
-      "path": "config.toml.example",
-      "sha256": "0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805",
-      "size": 16755
-    },
-    {
-      "path": "gateway/auth-gateway.js",
-      "sha256": "f07109af17c241812fd88ac0b33d00c92f90674d42832c2e5f551c7397479bc6",
-      "size": 86268
-    },
-    {
-      "path": "scripts/docker-entrypoint.sh",
-      "sha256": "8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b",
-      "size": 2468
-    },
-    {
-      "path": "scripts/install.sh",
-      "sha256": "36f1a120c4de06f7891b87883017956c5c04e57e5530168231a5408846761068",
-      "size": 11045
-    },
-    {
-      "path": "scripts/make-manifest.sh",
-      "sha256": "3d44f3487cdd4622217dfc5821d4b7e4af8a3c00365a0ca56680e1558a5201ab",
-      "size": 2298
-    },
-    {
-      "path": "scripts/update.sh",
-      "sha256": "66411d5c4c1e455347ae26b8d7a17ef80c4db28dc32180aef01d0b9943a4bc6c",
-      "size": 10192
-    },
-    {
-      "path": "web/_app/assets/app.js",
-      "sha256": "b69829042c202d4efa111378830a94a4e6dca51419f3eba535cf19a9a8920368",
-      "size": 113861
-    },
-    {
-      "path": "web/_app/assets/styles.css",
-      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
-      "size": 23042
-    },
-    {
-      "path": "web/_app/index.html",
-      "sha256": "7bdeb70afec5a44b40e5e8c4326dd8d587d0d6be78436f7cc4ead0753b2936f0",
-      "size": 376
-    },
-    {
-      "path": "web/app.js",
-      "sha256": "b69829042c202d4efa111378830a94a4e6dca51419f3eba535cf19a9a8920368",
-      "size": 113861
-    },
-    {
-      "path": "web/assets/app.js",
-      "sha256": "b69829042c202d4efa111378830a94a4e6dca51419f3eba535cf19a9a8920368",
-      "size": 113861
-    },
-    {
-      "path": "web/assets/index.html",
-      "sha256": "7bdeb70afec5a44b40e5e8c4326dd8d587d0d6be78436f7cc4ead0753b2936f0",
-      "size": 376
-    },
-    {
-      "path": "web/assets/styles.css",
-      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
-      "size": 23042
-    },
-    {
-      "path": "web/index.html",
-      "sha256": "7bdeb70afec5a44b40e5e8c4326dd8d587d0d6be78436f7cc4ead0753b2936f0",
-      "size": 376
-    },
-    {
-      "path": "web/styles.css",
-      "sha256": "f3b6558f96d3d7e3062ae459f36d4f0b9cadc56005016c66933eccdf833fec9a",
-      "size": 23042
-    }
+    {"path":"VERSION","sha256":"a39aad599885add90ddfaaabed0763d8f02d8e4fbf8ddd2cbb4fe4a3bd13468e","size":10},
+    {"path":"config.toml.example","sha256":"0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805","size":16755},
+    {"path":"gateway/auth-gateway.js","sha256":"40fccab8aa8d0e9efc1274d4de854b99c1a41cdb3ab9d3520fd03cdcc8abf768","size":97039},
+    {"path":"scripts/docker-entrypoint.sh","sha256":"8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b","size":2468},
+    {"path":"scripts/install.sh","sha256":"36f1a120c4de06f7891b87883017956c5c04e57e5530168231a5408846761068","size":11045},
+    {"path":"scripts/make-manifest.sh","sha256":"3d44f3487cdd4622217dfc5821d4b7e4af8a3c00365a0ca56680e1558a5201ab","size":2298},
+    {"path":"scripts/update.sh","sha256":"511047dc70da6590f8e2540397721f82b7c9f4d233f525b73835add3431e3146","size":11958},
+    {"path":"web/_app/assets/app.js","sha256":"86068eaac01b4ad48fa02b869d6a90fa8a8e8610f23ac9b9707a7488d7ac2ebf","size":114749},
+    {"path":"web/_app/assets/styles.css","sha256":"c4aea72b2503ea4bb333234bdcb65077ed7e18bcda851ed85c1be028261dd00b","size":23074},
+    {"path":"web/_app/index.html","sha256":"fd33fec2a933b0de3fb75a5d40ed5d539976e3db350fd37b87b1fca2b21892d1","size":392},
+    {"path":"web/app.js","sha256":"86068eaac01b4ad48fa02b869d6a90fa8a8e8610f23ac9b9707a7488d7ac2ebf","size":114749},
+    {"path":"web/assets/app.js","sha256":"86068eaac01b4ad48fa02b869d6a90fa8a8e8610f23ac9b9707a7488d7ac2ebf","size":114749},
+    {"path":"web/assets/index.html","sha256":"fd33fec2a933b0de3fb75a5d40ed5d539976e3db350fd37b87b1fca2b21892d1","size":392},
+    {"path":"web/assets/styles.css","sha256":"c4aea72b2503ea4bb333234bdcb65077ed7e18bcda851ed85c1be028261dd00b","size":23074},
+    {"path":"web/index.html","sha256":"fd33fec2a933b0de3fb75a5d40ed5d539976e3db350fd37b87b1fca2b21892d1","size":392},
+    {"path":"web/styles.css","sha256":"c4aea72b2503ea4bb333234bdcb65077ed7e18bcda851ed85c1be028261dd00b","size":23074}
   ]
 }

@@ -590,6 +590,30 @@ function saveBackupSecrets(secrets) {
   try { fs.chmodSync(BACKUP_SECRETS_FILE, 0o600); } catch {}
 }
 
+// 自定义模型的 API Key 另存一份加密副本，仅供探活/协议探测使用。
+// 内核自己会把 config.toml 里的 api_key 加密成 enc2:… 密文，网关无法解密；
+// 而探活要拿到「真实 Key」才能区分「地址对但 Key 错」与「地址就错了」。
+const MODEL_KEYS_FILE = path.join(DATA_DIR, "model-keys.json");
+function loadModelKeys() {
+  try {
+    const wrapped = JSON.parse(fs.readFileSync(MODEL_KEYS_FILE, "utf8"));
+    return JSON.parse(decryptToken(wrapped, backupMasterKey())) || {};
+  } catch { return {}; }
+}
+function saveModelKeys(keys) {
+  const wrapped = encryptToken(JSON.stringify(keys), backupMasterKey());
+  fs.writeFileSync(MODEL_KEYS_FILE, JSON.stringify(wrapped), { mode: 0o600 });
+  try { fs.chmodSync(MODEL_KEYS_FILE, 0o600); } catch {}
+}
+function setModelKey(ref, key) {
+  const keys = loadModelKeys();
+  if (key) keys[ref] = key; else delete keys[ref];
+  saveModelKeys(keys);
+}
+function getModelKey(ref) {
+  return String(loadModelKeys()[ref] || "");
+}
+
 function mask(value) {
   if (!value) return "";
   const str = String(value);
@@ -1101,7 +1125,7 @@ function pickDashboardAgent(status) {
 }
 
 function providerEndpoint(entries, value) {
-  const out = { label: value, name: "", model: "", uri: "" };
+  const out = { label: value, name: "", model: "", uri: "", wireApi: "" };
   const m = String(value || "").match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
   if (!m) return out;
   const prefix = `providers.models.${m[1]}.${m[2]}.`;
@@ -1110,36 +1134,118 @@ function providerEndpoint(entries, value) {
     if (e.path === `${prefix}name`) out.name = String(e.value || "");
     if (e.path === `${prefix}model`) out.model = String(e.value || "");
     if (e.path === `${prefix}uri`) out.uri = String(e.value || "");
+    if (e.path === `${prefix}wire_api`) out.wireApi = String(e.value || "");
   }
   return out;
 }
 
-// 前缀端点是否在线：http(s) 取 /v1/models，判定严格；非 http（如 magpie:// 协议）不做探测。
-async function probeEndpoint(uri) {
+// 把用户填的地址归一成「基址」：只去掉叶子端点段（chat/completions、responses、
+// models），保留 /v1 这类版本段。用户常把「模型列表地址」当成「接口地址」填。
+function normalizeBase(uri) {
+  let s = String(uri || "").trim().replace(/\/+$/, "");
+  s = s.replace(/\/(chat\/completions|responses|models)$/i, "");
+  return s.replace(/\/+$/, "");
+}
+
+// 基址是否已带版本段（/v1、/v2beta 之类）。带就不再加 /v1，避免 /v1/v1/models。
+function hasVersionPath(base) {
+  try { return /\/v\d+[a-z0-9]*$/i.test(new URL(base).pathname); } catch { return false; }
+}
+
+function modelsUrl(base) {
+  return hasVersionPath(base) ? `${base}/models` : `${base}/v1/models`;
+}
+
+// 前缀端点是否可用。判定标准是「按当前配置真能调通」，不是「端口开着」：
+//   1) GET /models 只用来判地址是否可达、没配 Key 时给 needkey；
+//   2) 真正决定绿/红点的是按 wire_api 发的一次最小调用（带配置里的模型名）；
+//   3) 配了 Key 仍 401/403 → offline（Key 无效），没配 → needkey。
+// 之所以不以 /models 的 401 直接判 Key 无效：OpenMinds 这类站点 /models 永远 401，
+// 但 /responses 带对 Key 就能用。
+// 非 http（如 magpie:// 协议）不做网络探测。
+async function probeEndpoint(uri, opts = {}) {
   const url = String(uri || "");
   if (!url) return { status: "unknown", ok: false };
-  // magpie:// 这类内部协议不做网络探测，交给 magpie 自己判断。
   if (!/^https?:\/\//i.test(url)) return { status: "unknown", ok: false };
-  // 回环地址（本机推理服务）不走 fetch：本进程可能被 HTTPS_PROXY 之类的代理
-  // 环境变量带出去，探活结果会失真，而且容器/别处连不上 127.0.0.1。改直连。
-  if (/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(url)) return probeLocalEndpoint(url);
-  const base = url.replace(/\/v1\/chat\/completions\/?$/i, "").replace(/\/chat\/completions\/?$/i, "").replace(/\/+$/, "");
+  // 回环地址不走 fetch：进程可能被 HTTPS_PROXY 带出去，探活结果会失真。改直连。
+  if (/^http:\/\/(127\.0\.0\.1|localhost|\[::1\])/i.test(url)) return probeLocalEndpoint(url, opts);
+  const base = normalizeBase(url);
+  const prefix = hasVersionPath(base) ? base : `${base}/v1`;
+  const realKey = Boolean(opts.apiKey);
+  const authKey = opts.apiKey || process.env.ZEROCLAW_PROBE_KEY || "local";
+  const wireApi = String(opts.wireApi || "").toLowerCase();
+  const configuredModel = String(opts.model || "").trim();
+  const authFail = (code) => realKey
+    ? { status: "offline", ok: false, detail: `API Key 无效或无权限（HTTP ${code}），检查密钥是否正确` }
+    : { status: "needkey", ok: false, detail: "地址可连接，但未设置 API Key" };
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 2500);
+  const timer = setTimeout(() => controller.abort(), 6000);
   try {
-    const res = await fetch(`${base}/v1/models`, { signal: controller.signal, headers: { authorization: "Bearer " + (process.env.ZEROCLAW_PROBE_KEY || "local") } });
-    const body = await res.text();
-    const ok = res.ok || /"/.test(body.slice(0, 50));
-    let name = "", err = "";
-    try {
-      const json = JSON.parse(body);
-      // 形状兼容：OpenAI data[].id、llama.cpp/ollama models[].name|model、vLLM data[].id。
-      name = String((json.data && json.data[0] && (json.data[0].id || json.data[0].name))
-        || (json.models && json.models[0] && (json.models[0].name || json.models[0].model)) || "");
-      err = String(json.error?.message || json.error || "");
-    } catch {}
-    const online = res.ok || Boolean(name);
-    return { status: online ? "online" : "offline", ok: online, reachableName: name, detail: online ? "" : err || `HTTP ${res.status}` };
+    // 第一步：地址层探测。只认「网络不通」和「没配 Key 的 401/403」两个结论。
+    const modelsUrl = `${base.includes("/v") ? base : base}/models`;
+    const mr = await fetch(hasVersionPath(base) ? `${base}/models` : `${base}/v1/models`, {
+      signal: controller.signal, headers: { authorization: "Bearer " + authKey },
+    }).catch(() => null);
+    let listedName = "";
+    if (!mr) return { status: "offline", ok: false, detail: "域名或网络不可达（该主机可能访问不了此地址）" };
+    const modelsUnauthorized = mr.status === 401 || mr.status === 403;
+    if (modelsUnauthorized && !realKey) return authFail(mr.status);
+    if (mr.status >= 200 && mr.status < 300) {
+      try {
+        const j = JSON.parse(await mr.text());
+        listedName = String((j.data && j.data[0] && (j.data[0].id || j.data[0].name))
+          || (j.models && j.models[0] && (j.models[0].name || j.models[0].model)) || "");
+      } catch {}
+    }
+    // 第二步：按配置协议发真实调用。
+    const name = configuredModel || listedName || "probe";
+    const call = async (kind) => {
+      const isResp = kind === "responses";
+      const res = await fetch(`${prefix}${isResp ? "/responses" : "/chat/completions"}`, {
+        method: "POST", signal: controller.signal,
+        headers: { "content-type": "application/json", authorization: "Bearer " + authKey },
+        body: JSON.stringify(isResp
+          ? { model: name, input: "hi", max_output_tokens: 1, store: false }
+          : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }),
+      }).catch(() => null);
+      if (!res) return null;
+      return { code: res.status, text: (await res.text().catch(() => "")).slice(0, 2000) };
+    };
+    const verdict = (r, kind) => {
+      if (!r) return { status: "offline", ok: false, detail: "调用接口时网络中断" };
+      if (r.code >= 200 && r.code < 300) return { status: "online", ok: true, reachableName: name, detail: "" };
+      // 401/403 先判：没配 Key 一律 needkey；配了 Key 还要看 /models 是不是这种站点的
+      // 常态 401（如 OpenMinds /models 恒 401），此时若另一个端点能成功就不会走到这里。
+      if (r.code === 401 || r.code === 403) return authFail(r.code);
+      if (/unsupported_endpoint|only supports|responses api|use \/v1\/responses/i.test(r.text)) {
+        return { status: "wrongwire", ok: false };
+      }
+      if (/unknown[_ ]?model|model .{0,40}not found|invalid model|model does not exist/i.test(r.text)) {
+        return configuredModel
+          ? { status: "offline", ok: false, detail: `模型名 ${configuredModel} 不被接受，检查模型名是否填对` }
+          : { status: "online", ok: true, reachableName: listedName, detail: "" };
+      }
+      if (r.code === 400 || r.code === 422) return { status: "online", ok: true, reachableName: listedName, detail: "" };
+      if (r.code === 404) return { status: "notfound", ok: false };
+      return { status: "offline", ok: false, detail: `HTTP ${r.code}${r.text ? " " + r.text.slice(0, 160) : ""}` };
+    };
+    // 端点不存在（404）或协议不对（站点只有 Responses）都换另一协议再试一次：
+    // 能试通则说明配置协议错了，红点要给「协议不匹配」提示而不是单纯离线。
+    const firstKind = wireApi === "responses" ? "responses" : "chat";
+    const first = verdict(await call(firstKind), firstKind);
+    if (first.status === "notfound" || first.status === "wrongwire") {
+      const other = firstKind === "chat" ? "responses" : "chat";
+      const alt = verdict(await call(other), other);
+      if (alt.status === "online") return { ...alt, detail: "接口可连接（按 Responses 协议调用成功）" };
+      if (alt.status === "notfound" || alt.status === "wrongwire") {
+        if (first.status === "wrongwire" || alt.status === "wrongwire") {
+          return { status: "offline", ok: false, detail: "该站点只支持 Responses 协议，请在编辑里重新保存模型以自动切换" };
+        }
+        return { status: "offline", ok: false, detail: `地址返回 404，检查是否多填了 /models 之类的路径（当前探测 ${prefix}）` };
+      }
+      return alt;
+    }
+    return first;
   } catch (error) {
     const msg = String(error && error.message || "");
     const hint = /abort|timeout/i.test(msg) ? "连接超时"
@@ -1148,6 +1254,44 @@ async function probeEndpoint(uri) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+// 判断上游说 Chat Completions 还是 Responses 协议。返回 "chat_completions" |
+// "responses" | ""。只在保存自定义模型时调用，用于把内核的 wire_api 配对。
+async function detectWireApi(baseUri, apiKey) {
+  const base = normalizeBase(baseUri);
+  const prefix = hasVersionPath(base) ? base : `${base}/v1`;
+  const auth = apiKey ? { authorization: `Bearer ${apiKey}` } : {};
+  const post = async (path, payload) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await fetch(`${prefix}${path}`, {
+        method: "POST", signal: controller.signal,
+        headers: { "content-type": "application/json", ...auth },
+        body: JSON.stringify(payload),
+      });
+      return { status: res.status, text: (await res.text()).slice(0, 2000) };
+    } catch (error) {
+      return { status: 0, text: String(error && error.message || error) };
+    } finally { clearTimeout(timer); }
+  };
+  const chat = await post("/chat/completions", {
+    model: "wire-api-probe", messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false,
+  });
+  // 明确拒绝 chat completions 的站点（如只开 Responses 的第三方），按错误文案识别。
+  if (/unsupported_endpoint|only supports|responses api|use \/v1\/responses/i.test(chat.text)) return "responses";
+  if (chat.status >= 200 && chat.status < 300) return "chat_completions";
+  // 401/403：端点存在但 Key 不对，无法判断协议，保守按 chat 处理（多数站点兼容）。
+  if (chat.status === 401 || chat.status === 403) return "chat_completions";
+  // 404：路径不存在，看看 Responses 端点是否在。
+  if (chat.status === 404) {
+    const resp = await post("/responses", {
+      model: "wire-api-probe", input: [{ role: "user", content: "hi" }], max_output_tokens: 1, store: false,
+    });
+    if (resp.status !== 404) return "responses";
+  }
+  return "";
 }
 
 function describeNetError(error) {
@@ -1159,16 +1303,22 @@ function describeNetError(error) {
   return code || String((error && error.message) || "网络不可达");
 }
 
-// 本机回环端点直连探测：先取 /v1/models，失败再直接发一次最小 chat/completions。
-// 有的本地服务（llama.cpp 老版本、本机淘汰端口）没有 /v1/models，但仍然能用。
-async function probeLocalEndpoint(chatUrl) {
-  const base = chatUrl.replace(/\/v1\/chat\/completions\/?$/i, "").replace(/\/chat\/completions\/?$/i, "").replace(/\/v1\/?$/i, "").replace(/\/+$/, "");
-  const auth = "Bearer " + (process.env.ZEROCLAW_PROBE_KEY || "local");
+// 本机回环端点直连探测：走 node:http，避开代理环境变量。判定口径与 probeEndpoint 一致。
+async function probeLocalEndpoint(chatUrl, opts = {}) {
+  const base = String(chatUrl).replace(/\/v1\/chat\/completions\/?$/i, "").replace(/\/chat\/completions\/?$/i, "").replace(/\/v1\/?$/i, "").replace(/\/+$/, "");
+  const realKey = Boolean(opts.apiKey);
+  const auth = "Bearer " + (opts.apiKey || process.env.ZEROCLAW_PROBE_KEY || "local");
+  const wireApi = String(opts.wireApi || "").toLowerCase();
+  const configuredModel = String(opts.model || "").trim();
+  const authFail = (code) => realKey
+    ? { status: "offline", ok: false, detail: `API Key 无效或无权限（HTTP ${code}），检查密钥是否正确` }
+    : { status: "needkey", ok: false, detail: "地址可连接，但未设置 API Key" };
+  // 返回 { code, text, reachableName }。code=0 表示网络错误，detail 存错误说明。
   const request = (target, payload) => new Promise((resolve) => {
     let done = false;
     const finish = (value) => { if (!done) { done = true; resolve(value); } };
     let targetUrl;
-    try { targetUrl = new URL(target); } catch { return finish({ status: "offline", ok: false, detail: "地址格式无效" }); }
+    try { targetUrl = new URL(target); } catch { return finish({ code: 0, detail: "地址格式无效" }); }
     const lib = targetUrl.protocol === "https:" ? https : http;
     const req = lib.request({
       host: targetUrl.hostname, port: targetUrl.port || (targetUrl.protocol === "https:" ? 443 : 80),
@@ -1179,42 +1329,64 @@ async function probeLocalEndpoint(chatUrl) {
       let size = 0;
       upstream.on("data", (chunk) => { if (size < 1 << 20) { chunks.push(chunk); size += chunk.length; } });
       upstream.on("end", () => {
-        const body = Buffer.concat(chunks).toString("utf8").slice(0, 1048576);
-        let name = "", err = "";
+        const text = Buffer.concat(chunks).toString("utf8").slice(0, 1048576);
+        let name = "";
         try {
-          const json = JSON.parse(body);
-          // 各家 /v1/models 返回形状不一：OpenAI 用 data[].id，llama.cpp/ollama 用 models[].name|model。
+          const json = JSON.parse(text);
           name = String((json.data && json.data[0] && (json.data[0].id || json.data[0].name))
             || (json.models && json.models[0] && (json.models[0].name || json.models[0].model)) || "");
-          err = String(json.error?.message || json.error || "");
         } catch {}
-        const ok = (upstream.statusCode >= 200 && upstream.statusCode < 300) || Boolean(name);
-        finish({ status: ok ? "online" : "offline", ok, reachableName: name, detail: ok ? "" : err || `HTTP ${upstream.statusCode}` });
+        finish({ code: upstream.statusCode, text, reachableName: name });
       });
-      upstream.on("error", (e) => finish({ status: "offline", ok: false, detail: describeNetError(e) }));
+      upstream.on("error", (e) => finish({ code: 0, detail: describeNetError(e) }));
     });
-    req.on("timeout", () => { req.destroy(); finish({ status: "offline", ok: false, detail: "连接超时" }); });
-    req.on("error", (e) => finish({ status: "offline", ok: false, detail: describeNetError(e) }));
+    req.on("timeout", () => { req.destroy(); finish({ code: 0, detail: "连接超时" }); });
+    req.on("error", (e) => finish({ code: 0, detail: describeNetError(e) }));
     if (payload) req.write(payload);
     req.end();
   });
-  // 用户可能填 base（.../v1）也可能填完整 chat URL，内核两种都接受。探活时统一拼成
-  // 完整 chat 端点再发 ping，避免拿 base 直接 POST 得到 404 File Not Found。
-  const chat = /\/chat\/completions\/?$/i.test(chatUrl) ? chatUrl.replace(/\?.*$/, "") : `${base}/v1/chat/completions`;
-  const ping = (model) => request(chat, JSON.stringify({
-    model, messages: [{ role: "user", content: "ping" }], max_tokens: 1, stream: false,
-  }));
-  const first = await request(`${base}/v1/models`);
-  if (first.ok) return first;
-  // 拿真实模型名先 ping 一次（有的服务不认任意 model 名，llama-server 对未知模型回 404）。
-  const second = await ping(first.reachableName || "probe");
-  if (second.ok) return { status: "online", ok: true, reachableName: second.reachableName || first.reachableName || "", detail: "" };
-  // /v1/models 已列出模型名、说明服务确实活着；此时 404 model not found 也算在线。
-  const listed = Boolean(first.reachableName || second.reachableName);
-  const notFound = /not.?found|404/i.test(String(second.detail || ""));
-  if (listed && notFound) return { status: "online", ok: true, reachableName: first.reachableName || second.reachableName, detail: "" };
-  // 地址填错（只填了域名没带服务路径）会走到这里：/v1/models 404、chat 也 404，两边都没模型名。
-  return { status: "offline", ok: false, detail: second.detail || first.detail || "" };
+  // /models 只判地址可达与「没配 Key」；Key 有效性以真实调用为准（站点可能 /models 恒 401）。
+  const listed = await request(`${base}/v1/models`);
+  if (!listed.code) return { status: "offline", ok: false, detail: listed.detail || "网络不可达" };
+  if ((listed.code === 401 || listed.code === 403) && !realKey) return authFail(listed.code);
+  const listedName = listed.reachableName || "";
+  const name = configuredModel || listedName || "probe";
+  const call = async (kind) => {
+    const isResp = kind === "responses";
+    return request(`${base}/v1${isResp ? "/responses" : "/chat/completions"}`, JSON.stringify(isResp
+      ? { model: name, input: "hi", max_output_tokens: 1, store: false }
+      : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }));
+  };
+  const verdict = (r) => {
+    if (!r.code) return { status: "offline", ok: false, detail: r.detail || "网络不可达" };
+    if (r.code >= 200 && r.code < 300) return { status: "online", ok: true, reachableName: name, detail: "" };
+    if (r.code === 401 || r.code === 403) return authFail(r.code);
+    if (/unsupported_endpoint|only supports|responses api|use \/v1\/responses/i.test(r.text || "")) {
+      return { status: "wrongwire", ok: false };
+    }
+    if (/unknown[_ ]?model|model .{0,40}not found|invalid model|model does not exist/i.test(r.text || "")) {
+      return configuredModel
+        ? { status: "offline", ok: false, detail: `模型名 ${configuredModel} 不被接受，检查模型名是否填对` }
+        : { status: "online", ok: true, reachableName: listedName, detail: "" };
+    }
+    if (r.code === 400 || r.code === 422) return { status: "online", ok: true, reachableName: listedName, detail: "" };
+    if (r.code === 404) return { status: "notfound", ok: false };
+    return { status: "offline", ok: false, detail: `HTTP ${r.code}${r.text ? " " + r.text.slice(0, 160) : ""}` };
+  };
+  const firstKind = wireApi === "responses" ? "responses" : "chat";
+  const first = verdict(await call(firstKind));
+  if (first.status === "notfound" || first.status === "wrongwire") {
+    const alt = verdict(await call(firstKind === "chat" ? "responses" : "chat"));
+    if (alt.status === "online") return { ...alt, detail: "接口可连接（按 Responses 协议调用成功）" };
+    if (alt.status === "notfound" || alt.status === "wrongwire") {
+      if (first.status === "wrongwire" || alt.status === "wrongwire") {
+        return { status: "offline", ok: false, detail: "该站点只支持 Responses 协议，请在编辑里重新保存模型以自动切换" };
+      }
+      return { status: "offline", ok: false, detail: "地址返回 404，检查是否多填了 /models 之类的路径" };
+    }
+    return alt;
+  }
+  return first;
 }
 
 async function handleDashboardModel(req, res, agentParam) {
@@ -1235,7 +1407,7 @@ async function handleDashboardModel(req, res, agentParam) {
     const providerValue = String((prop.data && (prop.data.value ?? prop.data.data)) || "").trim();
     if (!providerValue) return sendJson(res, 200, { agent, value: "", label: "", uri: "", status: "unconfigured", show: false });
     const info = providerEndpoint(entries, providerValue);
-    const probe = await probeEndpoint(info.uri);
+    const probe = await probeEndpoint(info.uri, { apiKey: getModelKey(providerValue), model: info.model, wireApi: info.wireApi });
     // 展示名：(模型名) 或 (服务商/别名)
     const label = info.model || info.name || providerValue;
     const show = info.uri ? probe.status !== "offline" : true;
@@ -1316,24 +1488,26 @@ async function handleModelsApi(req, res, action) {
       }
       const customMap = new Map();
       for (const entry of fields.values()) {
-        const match = entry.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.(model|uri|api_key)$/);
+        const match = entry.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.(model|uri|api_key|wire_api)$/);
         if (!match) continue;
         const [, family, alias, field] = match;
         if (alias === "default" || alias.startsWith("agent_")) continue;
         const value = `${family}.${alias}`;
-        if (!customMap.has(value)) customMap.set(value, { value, label: `${family}/${alias}`, model: "", uri: "", hasKey: false });
+        if (!customMap.has(value)) customMap.set(value, { value, label: `${family}/${alias}`, model: "", uri: "", hasKey: false, wireApi: "" });
         const item = customMap.get(value);
         if (field === "model" && entry.populated) item.model = String(entry.value || "");
         if (field === "uri" && entry.populated) item.uri = String(entry.value || "");
+        if (field === "wire_api" && entry.populated) item.wireApi = String(entry.value || "");
         if (field === "api_key") item.hasKey = Boolean(entry.populated);
       }
       const custom = [...customMap.values()];
       // 自定义模型逐个探活，给设置页一个绿点/红点，避免配错地址还以为是模型慢。
-      const probes = await Promise.all(custom.map((item) => probeEndpoint(item.uri)));
+      const probes = await Promise.all(custom.map((item) => probeEndpoint(item.uri, { apiKey: getModelKey(item.value), model: item.model, wireApi: item.wireApi })));
       custom.forEach((item, index) => {
         item.reach = probes[index].status;
         item.reachName = probes[index].reachableName || "";
         item.reachDetail = probes[index].detail || "";
+        item.wireApi = String(item.wireApi || "");
       });
       let groups = [];
       try {
@@ -1383,15 +1557,30 @@ async function handleModelsApi(req, res, action) {
       if (!model) return sendJson(res, 400, { error: "请填写模型名" });
       if (!/^https?:\/\//i.test(uri)) return sendJson(res, 400, { error: "接口地址必须是 http:// 或 https://" });
       const prefix = `providers.models.${family}.${alias}`;
-      const writes = [[`${prefix}.model`, model], [`${prefix}.uri`, uri]];
+      const ref = `${family}.${alias}`;
+      // 用户可能把 /v1/models 或 /v1/chat/completions 整段贴进来，落盘前归一成基址，
+      // 内核自己按 wire_api 拼端点。
+      const baseUri = normalizeBase(uri) || uri;
+      // 更新时 API Key 留空 = 保持原值，探活仍要能拿到旧 Key。
+      const effectiveKey = apiKey || getModelKey(ref);
+      // OpenAI 兼容端点先探测协议：只支持 Responses 的站点（如 OpenMinds）必须写
+      // wire_api=responses，否则内核按 chat/completions 发会 404。用户只填原始地址，
+      // 适配由网关完成，不需要手写 127.0.0.1 代理。
+      let wireApi = "";
+      if (family === "openai" && effectiveKey) {
+        wireApi = await detectWireApi(baseUri, effectiveKey).catch(() => "");
+      }
+      const writes = [[`${prefix}.model`, model], [`${prefix}.uri`, baseUri]];
       if (apiKey) writes.push([`${prefix}.api_key`, apiKey]);
+      if (wireApi) writes.push([`${prefix}.wire_api`, wireApi]);
       for (const [path, value] of writes) {
         const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
         if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
       }
+      if (apiKey) setModelKey(ref, apiKey);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, value: `${family}.${alias}` });
+      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions" });
     }
     if (action === "custom" && req.method === "DELETE") {
       const body = await readJson(req);
@@ -1409,6 +1598,7 @@ async function handleModelsApi(req, res, action) {
         const reason = result.data?.message ? `（${result.data.message}）` : "";
         return sendJson(res, result.status, { error: `删除失败${reason}` });
       }
+      setModelKey(value, "");
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true });
@@ -1455,20 +1645,20 @@ async function handleModelsApi(req, res, action) {
       if (alias === "default" || alias.startsWith("agent_")) return sendJson(res, 400, { error: "内置模型不参与检测" });
       let uri = String(body.uri || "").trim();
       let model = String(body.model || "").trim();
-      // 前端只传 family/alias 时，从配置里补出真实 uri/model，避免探错地址。
-      if (!uri) {
-        try {
-          const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
-          const prefix = `providers.models.${family}.${alias}.`;
-          for (const entry of (list.data && list.data.entries) || []) {
-            if (!entry || !entry.populated) continue;
-            if (entry.path === `${prefix}uri`) uri = String(entry.value || "");
-            if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");
-          }
-        } catch {}
-      }
+      let wireApi = "";
+      // 从配置里补出真实 uri/model/wire_api，避免探错地址或按错协议打。
+      try {
+        const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+        const prefix = `providers.models.${family}.${alias}.`;
+        for (const entry of (list.data && list.data.entries) || []) {
+          if (!entry || !entry.populated) continue;
+          if (entry.path === `${prefix}uri` && !uri) uri = String(entry.value || "");
+          if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");
+          if (entry.path === `${prefix}wire_api`) wireApi = String(entry.value || "");
+        }
+      } catch {}
       if (!/^https?:\/\//i.test(uri)) return sendJson(res, 200, { status: "unknown", ok: false, detail: "没有可探测的 http 地址" });
-      const result = await probeEndpoint(uri);
+      const result = await probeEndpoint(uri, { apiKey: getModelKey(`${family}.${alias}`), model, wireApi });
       const detail = String(result.detail || "").slice(0, 300);
       return sendJson(res, 200, {
         status: result.status, ok: Boolean(result.ok), reachable: result.reachableName || "",

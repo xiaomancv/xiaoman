@@ -47,11 +47,19 @@ if [ ! -f "$CFG" ]; then
 fi
 
 cd "$BASE"
-HOME="$HOME" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" daemon --port "$ZC_PORT" --host 127.0.0.1 > "$DATA/logs/daemon.out" 2>&1 &
+KERNEL_RESTART_FLAG="$DATA/kernel-restart.flag"
+start_daemon() {
+  HOME="$HOME" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" daemon --port "$ZC_PORT" --host 127.0.0.1 > "$DATA/logs/daemon.out" 2>&1 &
+  DAEMON_PID=$!
+  echo "$DAEMON_PID" > "$DATA/daemon.pid"
+}
+start_daemon
 HOME="$HOME" MAGPIE_WEB_KEY="$MAGPIE_WEB_KEY" ./bin/magpie web --no-open --addr "127.0.0.1:$MAGPIE_PORT" > "$DATA/logs/magpie.out" 2>&1 < /dev/null &
 HOME="$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="$MAGPIE_PORT" MAGPIE_PASSTHROUGH=1 \
   AUTH_GATEWAY_PORT="$GW_PORT" ZEROCLAW_HOST=127.0.0.1 ZEROCLAW_PORT="$ZC_PORT" \
   AUTH_GATEWAY_DATA="$DATA/auth-gateway" ZC_HOME="$ZC_HOME_DIR" \
+  XIAOMAN_APP_DIR="$BASE" XIAOMAN_DATA_ROOT="$DATA" XIAOMAN_CONTAINER=1 \
+  XIAOMAN_KERNEL_RESTART_FLAG="$KERNEL_RESTART_FLAG" \
   MAGPIE_CLI="$BASE/bin/magpie" MAGPIE_CONFIG_DIR="$HOME/.config/magpie" \
   node gateway/auth-gateway.js > "$DATA/logs/gateway.out" 2>&1 < /dev/null &
 
@@ -85,4 +93,18 @@ if [ ! -f "$PAIRCODE_FLAG" ]; then
   fi
 fi
 
-wait -n || true
+# 内核被 setup 触发重启（restart-kernel.sh 容器模式写 flag 并停 daemon）时由这里监督拉起。
+# 其余情况保持原语义：任一子进程退出即结束容器。
+while true; do
+  rc=0
+  wait -n || rc=$?
+  if [ -f "$KERNEL_RESTART_FLAG" ]; then
+    rm -f "$KERNEL_RESTART_FLAG"
+    if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+      echo "[xiaoman] 检测到内核重启标志，重新拉起 daemon"
+      start_daemon
+      continue
+    fi
+  fi
+  exit "$rc"
+done

@@ -7,11 +7,11 @@
 预构建镜像发布在 GitHub Releases（`xiaoman-docker-<版本>.tar.gz`，由 Actions 维护或手动上传）：
 
 ```bash
-docker load -i xiaoman-docker-20261211.14.tar.gz
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:20261211.14
+docker load -i xiaoman-docker-<版本>.tar.gz
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
 ```
 
-打开 `http://<宿主机>:42717` 即可开始配置。
+打开 `http://<宿主机>:42717` 即可开始配置。镜像内置的内核已带原生 QQ 通道；插件市场安装「QQ 渠道设置」只装扫码界面，扫码后写原生 `[channels.qq.default]` 并自动重启内核。
 
 ## 本地构建与运行
 
@@ -49,6 +49,9 @@ docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data xi
 ```bash
 docker build --build-arg UPDATES_URL=https://github.com/xiaomancv/xiaoman/raw/main/updates -t xiaoman:latest .
 ```
+
+内核默认从 `native-qq-kernel-20261212` Release 下载并校验 SHA256；换内核用
+`--build-arg KERNEL_URL=... --build-arg KERNEL_SHA256=...`。
 
 ## 首次使用
 

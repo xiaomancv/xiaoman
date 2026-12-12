@@ -16,15 +16,6 @@ const QQ_QR_TTL_MS = 10 * 60 * 1000;
 const QQ_BIND_POLL_MS = 2000;
 const STATE_FILE = path.join(__dirname, "sessions.json");
 
-function entryKey() {
-  const payload = JSON.stringify([PACKAGE, "channel", CHANNEL_ALIAS]);
-  return "zpi1_" + Buffer.from(payload, "utf8").toString("base64url");
-}
-
-function configPath(name) {
-  return `plugins.entries.${entryKey()}.config.${name}`;
-}
-
 function readState() {
   try {
     const raw = JSON.parse(fs.readFileSync(STATE_FILE, "utf8"));
@@ -40,13 +31,22 @@ function writeState(state) {
   } catch {}
 }
 
+// success 会话只保留一段重试窗口，够网关重发 configOps 即可；过窗后清掉，
+// 避免 state 文件长期挂着绑定 key。
+const QQ_SUCCESS_RETENTION_MS = 30 * 60 * 1000;
+
 function purgeExpired(state) {
   const now = Date.now();
   let changed = false;
   for (const key of Object.keys(state)) {
     const s = state[key];
-    // TTL 只管「等扫码」的会话；success 会话要留着，网关写配置失败后可凭它重试 configOps。
-    if (!s || (s.status !== "success" && now - (s.startedAt || 0) > QQ_QR_TTL_MS)) {
+    if (!s) {
+      delete state[key];
+      changed = true;
+      continue;
+    }
+    const ttl = s.status === "success" ? QQ_SUCCESS_RETENTION_MS : QQ_QR_TTL_MS;
+    if (now - (s.startedAt || 0) > ttl) {
       delete state[key];
       changed = true;
     }
@@ -112,20 +112,27 @@ function qqBuildVerifyUrl(taskId, source) {
   return `https://${QQ_BIND_HOST}/qqbot/openclaw/connect.html?task_id=${encodeURIComponent(taskId)}&source=${encodeURIComponent(source || QQ_BIND_SOURCE)}&_wv=2`;
 }
 
+// QQ 走内核原生 channel（[channels.qq.default]），不是 wasm 插件通道。
+// 凭据写原生配置段，由内核在落盘时加密成 enc2；不再写 plugins.entries.*。
+// 旧机器若曾装过 wasm 通道，顺带把 plugin.qq 从 agent 渠道列表里摘掉、关掉插件系统。
 function credentialsOps(appId, appSecret, allowedOpenid) {
   const openid = String(allowedOpenid || "").trim();
-  return [
-    // 插件系统未启用时 channel 不会 activate；安装后首次保存一并打开。
-    ["plugins.enabled", true],
-    [configPath("app_id"), String(appId).trim()],
-    [configPath("app_secret"), String(appSecret)],
-    [configPath("allowed_openid"), openid],
-    // 渠道实例必须出现在启用 agent 的 channels 列表里，守护进程才会启动它；
-    // 缺了这条扫码成功后 QQ 仍不在线（plugin info 提示「不会激活」）。
-    // 内核 schema 不支持 agents.<agent>.channels 的子路径写，网关把
-    // 「<列表路径>.append」翻译成读改写整表并去重。
-    ["agents.complex_agent.channels.append", `plugin.${CHANNEL_ALIAS}`],
+  const ops = [
+    ["channels.qq.default.app_id", String(appId).trim()],
+    ["channels.qq.default.app_secret", String(appSecret)],
+    ["channels.qq.default.enabled", true],
+    // 内核 schema 不支持 agents.<agent>.channels 子路径写，网关把
+    // 「<列表路径>.remove/.append」翻译成读改写整表。先摘旧 wasm 通道，再加原生通道。
+    ["agents.complex_agent.channels.remove", `plugin.${CHANNEL_ALIAS}`],
+    ["agents.complex_agent.channels.append", `qq.default`],
+    // 关掉 wasm 插件系统，避免旧 plugin.qq 与原生 qq.default 双开抢同一机器人。
+    ["plugins.enabled", false],
   ];
+  if (openid) {
+    // 用 append 而不是整表覆盖：保留机器上已有的其他 openid 白名单条目。
+    ops.push(["peer_groups.qq_default.external_peers.append", openid]);
+  }
+  return ops;
 }
 
 async function handle(action, params) {
@@ -165,12 +172,25 @@ async function handle(action, params) {
         message: "当前没有进行中的扫码绑定，请重新生成二维码。",
       };
     }
-    // 成功后不删会话：网关写 config 可能失败或响应丢失，凭据留在 state 里可重试。
+    // 成功后不删会话：网关写 config 可能失败或响应丢失，可凭它重发 configOps。
+    // state 里只存 QQ 给的加密凭据与绑定 key，明文 secret 不落盘。
     if (bind.status === "success") {
+      let appSecret;
+      try {
+        appSecret = qqDecryptSecret(bind.encryptedSecret || "", bind.bindKey);
+      } catch {
+        delete state[sessionKey];
+        writeState(state);
+        return {
+          status: "failed",
+          message: "凭据解密失败，请重新扫码。",
+        };
+      }
       return {
         status: "success",
         message: "扫码成功，已保存配置",
-        configOps: credentialsOps(bind.appId, bind.appSecret, bind.userOpenid),
+        configOps: credentialsOps(bind.appId, appSecret, bind.userOpenid),
+        activateKernel: true,
       };
     }
     if (bind.status === "expired" || bind.status === "failed") {
@@ -191,9 +211,10 @@ async function handle(action, params) {
     const data = result.data || {};
     // status: 0 NONE / 1 PENDING / 2 COMPLETED / 3 EXPIRED
     if (data.status === 2) {
+      const encryptedSecret = String(data.bot_encrypt_secret || "");
       let appSecret;
       try {
-        appSecret = qqDecryptSecret(data.bot_encrypt_secret || "", bind.bindKey);
+        appSecret = qqDecryptSecret(encryptedSecret, bind.bindKey);
       } catch {
         bind.status = "failed";
         bind.failure = "凭据解密失败，请重新扫码。";
@@ -212,13 +233,15 @@ async function handle(action, params) {
       const userOpenid = String(data.user_openid || "").trim();
       bind.status = "success";
       bind.appId = appId;
-      bind.appSecret = appSecret;
+      // 只留 QQ 下发的密文和本地 bind key，明文 secret 用完即弃，不写 sessions.json。
+      bind.encryptedSecret = encryptedSecret;
       bind.userOpenid = userOpenid;
       writeState(state);
       return {
         status: "success",
         message: "扫码成功，已保存配置",
         configOps: credentialsOps(appId, appSecret, userOpenid),
+        activateKernel: true,
       };
     }
     if (data.status === 3) {
@@ -248,6 +271,7 @@ async function handle(action, params) {
     return {
       message: "已保存配置",
       configOps: credentialsOps(appId, appSecret, allowedOpenid),
+      activateKernel: true,
     };
   }
 

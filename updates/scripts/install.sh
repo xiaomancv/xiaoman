@@ -201,7 +201,7 @@ echo \$! > "$DATA_ROOT/gateway.pid"
 echo "[xiaoman] started: kernel=\$ZEROCLAW_PORT magpie=\$MAGPIE_PORT gateway=\$AUTH_GATEWAY_PORT"
 EOF
 chmod +x "$START"
-chmod +x "$APP_DIR/scripts/update.sh" "$APP_DIR/scripts/make-manifest.sh" 2>/dev/null || true
+chmod +x "$APP_DIR/scripts/update.sh" "$APP_DIR/scripts/make-manifest.sh" "$APP_DIR/scripts/restart-kernel.sh" 2>/dev/null || true
 # 全局热更新命令入口
 cat > /usr/local/bin/xiaoman-update <<EOF
 #!/usr/bin/env bash

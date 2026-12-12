@@ -4,23 +4,13 @@
   "plugins": [
     {
       "name": "xiaoman-qq-channel-plugin",
-      "description": "QQ 机器人渠道：市场安装后扫码绑定即可收发消息（选装 WASM 插件）",
-      "version": "0.1.0",
+      "description": "QQ 机器人渠道：市场安装后扫码绑定即可收发消息（内核原生 QQ 通道，无需 wasm）",
+      "version": "0.2.0",
       "files": [
-        {
-          "path": "manifest.toml",
-          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/manifest.toml",
-          "sha256": "e8376969ef0ba516320b2b88fb99c9f515cdefd0574ad8976847e8dccff4f233"
-        },
-        {
-          "path": "xiaoman_qq_channel_plugin.wasm",
-          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/xiaoman_qq_channel_plugin.wasm",
-          "sha256": "c966e29540b1a612496eb6f89d16205ee7875a21bdb6c46b2427480a4d0ee3bd"
-        },
         {
           "path": "setup.js",
           "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.js",
-          "sha256": "9b4feb524bb3698a409d8b7f6b45114e60d4cb78a7f4f850eedf9611482250d8"
+          "sha256": "830ee003c2ef309558b6357361dac44435430016e42221de1e2c58b6ccb2c818"
         },
         {
           "path": "setup.json",
@@ -29,8 +19,9 @@
         }
       ],
       "install": {
-        "channelAlias": "qq",
-        "egress": "declared"
+        "mode": "setup-only",
+        "cleanupPlugin": "xiaoman-qq-channel-plugin",
+        "cleanupChannelAlias": "qq"
       }
     }
   ]

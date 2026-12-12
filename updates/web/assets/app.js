@@ -3039,6 +3039,16 @@ async function openPluginQrSetup(pluginName, action) {
           stage.innerHTML = `<div class="setup-qr-success">✓ 扫码成功</div>`;
           if (r.saved) {
             if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
+            if (r.restarted) {
+              statusEl.textContent = "已保存并重启内核，正在上线…";
+              setTimeout(() => { overlay.remove(); renderApp(); }, 3500);
+              return;
+            }
+            if (r.restartError) {
+              statusEl.textContent = `配置已保存，但内核重启失败：${r.restartError}`;
+              setTimeout(() => { overlay.remove(); renderApp(); }, 1500);
+              return;
+            }
             statusEl.textContent = "扫码成功，已保存并启用，正在重载…";
             setTimeout(() => { overlay.remove(); renderApp(); }, 1200);
             return;
@@ -3165,8 +3175,12 @@ function bindSetupCards(setups) {
           `/auth/plugin-setup/${encodeURIComponent(pluginName)}/${encodeURIComponent((decl && decl.submitAction) || "save")}`,
           { method: "POST", body: JSON.stringify(params) },
         );
-        if (status) status.textContent = r && r.saved ? "已保存并重载" : "已保存";
-        setTimeout(() => renderApp(), 600);
+        if (status) {
+          if (r && r.restarted) status.textContent = "已保存并重启内核，正在上线…";
+          else if (r && r.restartError) status.textContent = `配置已保存，但内核重启失败：${r.restartError}`;
+          else status.textContent = r && r.saved ? "已保存并重载" : "已保存";
+        }
+        setTimeout(() => renderApp(), r && r.restarted ? 3500 : 600);
       } catch (error) {
         if (status) status.textContent = `保存失败：${error.message}`;
       } finally {
@@ -3350,8 +3364,8 @@ async function renderPluginMarket(box, localData) {
         const payload = Array.isArray(plugin.files) && plugin.files.length
           ? { name: plugin.name || "", files: plugin.files, install: plugin.install || null }
           : { url: plugin.url, sha256: plugin.sha256 || "", name: plugin.file || "" };
-        await api("/auth/market/install", { method: "POST", body: JSON.stringify(payload) });
-        button.textContent = "已安装";
+        const r = await api("/auth/market/install", { method: "POST", body: JSON.stringify(payload) });
+        button.textContent = (r && r.installedVia === "setup-only") ? "扫码组件已安装" : "已安装";
         setTimeout(() => renderApp(), 1200);
       } catch (error) {
         alert(`安装失败：${error.message}`);

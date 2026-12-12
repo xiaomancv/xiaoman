@@ -170,6 +170,14 @@ case "$ACTION" in
     while IFS=$'\t' read -r rel sum size furl mirrors; do
       [ -n "$rel" ] || continue
       case "$rel" in /*|*..*) die "非法路径：$rel";; esac
+      # 本地已有同内容文件时直接复用，避免每次热更新重下 52MB 内核。
+      # 判定只认 sha256：与清单一致才跳过，不一致照常下载覆盖。
+      if [ -s "$APP_DIR/$rel" ] && [ "$(sha256sum "$APP_DIR/$rel" | cut -d' ' -f1)" = "$sum" ]; then
+        log "跳过未变文件：$rel"
+        mkdir -p "$TMP/new/$(dirname "$rel")"
+        cp -f "$APP_DIR/$rel" "$TMP/new/$rel"
+        continue
+      fi
       # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
       # 条目自带 mirrors（如 GitHub Releases 的镜像前缀）时优先插到候选最前
       SAVED_MIRRORS="$XM_MIRRORS"

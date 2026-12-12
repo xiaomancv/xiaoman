@@ -2,6 +2,8 @@
 
 小满是一套自托管的个人 AI agent 发行版，基于 ZeroClaw 内核做了定制：中文控制台、密码登录网关、magpie 额度/路由后台、插件市场、热更新。一台 x86-64 Linux 服务器装完就能用，模型 API 由客户自己填。
 
+发行包内置的原生内核已包含 QQ 通道（`[channels.qq.default]`）。插件市场里的「QQ 渠道设置」只提供扫码/手填界面，扫码成功后凭据直接写进原生配置并重启内核，不依赖 WASM 插件。
+
 仓库同时承担三件事：**热更新源**、**插件市场源**、**各系统安装说明与源文件**。
 
 ## 目录
@@ -17,11 +19,11 @@
 
 ## Docker 一条命令跑
 
-从 [Releases](https://github.com/xiaomancv/xiaoman/releases) 下载最新的 `xiaoman-docker-*.tar.gz`：
+从 [Releases](https://github.com/xiaomancv/xiaoman/releases) 下载最新的 `xiaoman-docker-<版本>.tar.gz`（以 Releases 页实际 tag 为准）：
 
 ```bash
-docker load -i xiaoman-docker-20261211.14.tar.gz
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:20261211.14
+docker load -i xiaoman-docker-<版本>.tar.gz
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
 ```
 
 也可自行从源码构建，详见 [releases/docker/README.md](releases/docker/README.md)。

@@ -862,6 +862,75 @@ function downloadToFile(url, dest, redirects = 0) {
 // 整包安装：清单条目带 files 数组（manifest.toml + wasm + setup 资产）。
 // 渠道包走 `zeroclaw plugin install --channel-alias` 一条完成装+绑+建配置条目；
 // setup.js/setup.json 不进内核目录，落到 PLUGIN_SETUP_DIR 供 setup 执行器使用。
+
+// 读/写内核配置里的字符串数组（agents.<agent>.channels、peer_groups.*.external_peers）。
+// 内核 schema 只认整表写，setup.js 无法自己读改写这类数组，由网关代为读改写。
+async function readConfigList(listPath, headers) {
+  const cur = await postUpstream(
+    `/api/config/prop?path=${encodeURIComponent(listPath)}`,
+    headers,
+    "",
+    "GET",
+  );
+  if (cur.status >= 400) throw new Error(`读取 ${listPath} 失败（HTTP ${cur.status}）`);
+  const body = cur.data && typeof cur.data === "object" ? cur.data : {};
+  const raw = body.value ?? body.data ?? [];
+  return Array.isArray(raw) ? raw.map(String) : [];
+}
+
+async function writeConfigList(listPath, list, headers) {
+  const w = await postUpstream(
+    "/api/config/prop",
+    headers,
+    JSON.stringify({ path: listPath, value: list }),
+    "PUT",
+  );
+  if (w.status >= 400) throw new Error(`写入 ${listPath} 失败（HTTP ${w.status}）`);
+}
+
+async function appendConfigListItem(listPath, item, headers) {
+  const list = await readConfigList(listPath, headers);
+  if (list.includes(item)) return;
+  list.push(item);
+  await writeConfigList(listPath, list, headers);
+}
+
+async function removeConfigListItem(listPath, item, headers) {
+  const list = await readConfigList(listPath, headers);
+  const next = list.filter((v) => v !== item);
+  if (next.length === list.length) return;
+  await writeConfigList(listPath, next, headers);
+}
+
+// 把旧版 wasm 通道插件停用并从 agent 渠道列表摘掉（不再创建 zpi1 配置条目）。
+// 内核插件目录里的旧包也删掉，避免 reload 后又被识别成通道插件。
+// channelAlias 是旧插件注册进 agents.<agent>.channels 的别名（如 qq → plugin.qq），
+// 与包名不同；不传则退回用包名。
+async function disableLegacyChannelPlugin(pluginName, channelAlias, headers, resolvePluginsDir) {
+  const name = String(pluginName || "").trim();
+  if (!name) return;
+  const alias = String(channelAlias || name).trim();
+  try {
+    await removeConfigListItem("agents.complex_agent.channels", `plugin.${alias}`, headers);
+  } catch {}
+  try {
+    await postUpstream(
+      "/api/config/prop",
+      headers,
+      JSON.stringify({ path: "plugins.enabled", value: false }),
+      "PUT",
+    ).catch(() => {});
+  } catch {}
+  const zcBin = resolveZcBin();
+  if (zcBin) {
+    try { await runFile(zcBin, ["plugin", "remove", name], { timeout: 60000, maxBuffer: 1024 * 1024 }); } catch {}
+  }
+  try {
+    const pluginsDir = await resolvePluginsDir();
+    fs.rmSync(path.join(pluginsDir, name), { recursive: true, force: true });
+  } catch {}
+}
+
 async function installPackage(body, headers, resolvePluginsDir) {
   const name = String(body.name || "").trim().replace(/[^\w.-]/g, "_");
   if (!name || name === "." || name === ".." || path.basename(name) !== name) {
@@ -906,7 +975,15 @@ async function installPackage(body, headers, resolvePluginsDir) {
     }
     const installCfg = body.install && typeof body.install === "object" ? body.install : null;
     let installedVia = "copy";
-    if (installCfg && installCfg.channelAlias) {
+    if (installCfg && installCfg.mode === "setup-only") {
+      // setup-only 包只装扫码/表单资产，不装任何通道插件——通道是内核原生实现。
+      // 顺带清掉旧版 wasm 通道插件，避免与原生通道双开。
+      installedVia = "setup-only";
+      const legacy = String(installCfg.cleanupPlugin || "").trim();
+      // 旧 wasm 通道别名（qq → plugin.qq），与包名不同，清单里用 cleanupChannelAlias 指定。
+      const legacyAlias = String(installCfg.cleanupChannelAlias || "").trim();
+      if (legacy) await disableLegacyChannelPlugin(legacy, legacyAlias, headers, resolvePluginsDir);
+    } else if (installCfg && installCfg.channelAlias) {
       const zcBin = resolveZcBin();
       if (!zcBin) throw new Error("找不到 zeroclaw 可执行文件，无法安装渠道插件");
       const args = ["plugin", "install", tmpRoot, "--channel-alias", String(installCfg.channelAlias)];
@@ -1088,6 +1165,34 @@ async function handleMarketApi(req, res, action) {
 // 统一写入内核配置并 reload——写哪条路径同样由插件决定，核心零平台知识。
 const SETUP_TIMEOUT_MS = 30 * 1000;
 
+// 原生通道注册表变化靠 /admin/reload 不一定重建，需要 daemon 完整重启。
+// 裸机：读 daemon.pid 精确停止，复用 start.sh 里的启动命令重新拉起。
+// 容器：写 restart flag 后精确停止，由 entrypoint 监督拉起。
+async function activateKernelConfig() {
+  const dataRoot = process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman";
+  const appDir = XIAOMAN_APP_DIR;
+  const container = String(process.env.XIAOMAN_CONTAINER || "") === "1";
+  const flag = process.env.XIAOMAN_KERNEL_RESTART_FLAG || path.join(dataRoot, "kernel-restart.flag");
+  const script = path.join(appDir, "scripts", "restart-kernel.sh");
+  if (!fs.existsSync(script)) {
+    throw new Error(`找不到重启脚本 ${script}`);
+  }
+  const result = await runFile("bash", [script], {
+    timeout: 90000,
+    maxBuffer: 1024 * 1024,
+    env: {
+      ...process.env,
+      XIAOMAN_APP_DIR: appDir,
+      XIAOMAN_DATA_ROOT: dataRoot,
+      XIAOMAN_CONTAINER: container ? "1" : "0",
+      XIAOMAN_KERNEL_RESTART_FLAG: flag,
+    },
+  }).catch((error) => {
+    throw new Error(`内核重启失败：${String(error.stderr || error.message || error).slice(0, 400)}`);
+  });
+  return String(result.stdout || "").trim();
+}
+
 function runPluginSetupScript(scriptPath, input) {
   return new Promise((resolve) => {
     let child;
@@ -1150,32 +1255,25 @@ async function handlePluginSetupApi(req, res, pluginName, action) {
     const data = result.data || {};
     const ops = Array.isArray(data.configOps) ? data.configOps : [];
     if (ops.length) {
-      // 路径以 .append 结尾 = 向字符串数组追加元素（去重）：内核 schema 只认
-      // 整表写，setup.js 无法自己读改 agents.<agent>.channels 这类数组。
-      const appends = ops.filter((op) => String((op && op[0]) || "").endsWith(".append"));
-      const plainOps = ops.filter((op) => !String((op && op[0]) || "").endsWith(".append"));
+      // 数组操作：路径以 .append/.remove 结尾表示向字符串数组追加/删除元素。
+      // 内核 schema 只认整表写，setup.js 无法自己读改 agents.<agent>.channels
+      // 或 peer_groups.*.external_peers 这类数组，由网关读改写整表。
+      // 执行顺序：先 removals，再 appends，最后 plainOps——保证先摘旧通道再加新通道。
+      const isSuffixed = (op, suffix) => String((op && op[0]) || "").endsWith(suffix);
+      const removes = ops.filter((op) => isSuffixed(op, ".remove"));
+      const appends = ops.filter((op) => isSuffixed(op, ".append"));
+      const plainOps = ops.filter((op) => !isSuffixed(op, ".append") && !isSuffixed(op, ".remove"));
+      for (const op of removes) {
+        const listPath = String(op[0]).replace(/\.remove$/, "");
+        const item = String(op[1] || "");
+        if (!listPath || !item) continue;
+        await removeConfigListItem(listPath, item, headers);
+      }
       for (const op of appends) {
         const listPath = String(op[0]).replace(/\.append$/, "");
         const item = String(op[1] || "");
         if (!listPath || !item) continue;
-        const cur = await postUpstream(
-          `/api/config/prop?path=${encodeURIComponent(listPath)}`,
-          headers,
-          "",
-          "GET",
-        ).catch(() => ({ status: 500 }));
-        if (cur.status >= 400) throw new Error(`读取 ${listPath} 失败（HTTP ${cur.status}）`);
-        const body = cur.data && typeof cur.data === "object" ? cur.data : {};
-        const raw = body.value ?? body.data ?? [];
-        const list = Array.isArray(raw) ? raw.map(String) : [];
-        if (!list.includes(item)) list.push(item);
-        const w = await postUpstream(
-          "/api/config/prop",
-          headers,
-          JSON.stringify({ path: listPath, value: list }),
-          "PUT",
-        );
-        if (w.status >= 400) throw new Error(`写入 ${listPath} 失败（HTTP ${w.status}）`);
+        await appendConfigListItem(listPath, item, headers);
       }
       for (const op of plainOps) {
         const propPath = String((op && op[0]) || "");
@@ -1190,6 +1288,20 @@ async function handlePluginSetupApi(req, res, pluginName, action) {
       }
       await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
       data.saved = true;
+      // 原生通道注册表变化靠 reload 不一定生效，需要 daemon 完整重启。
+      if (data.activateKernel) {
+        try {
+          await activateKernelConfig(headers);
+          data.restarted = true;
+        } catch (error) {
+          return sendJson(res, 200, {
+            ...data,
+            saved: true,
+            restarted: false,
+            restartError: String(error.message || error).slice(0, 400),
+          });
+        }
+      }
     }
     return sendJson(res, 200, data);
   } catch (error) {

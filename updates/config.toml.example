@@ -206,7 +206,7 @@ enabled = false
 webhook_secret = ""
 
 [channels.qq.default]
-app_id = "qq-app-id"
+app_id = ""
 app_secret = ""
 enabled = false
 
@@ -600,7 +600,7 @@ external_peers = ["user1"]
 [peer_groups.qq_default]
 agents = ["complex_agent"]
 channel = "qq"
-external_peers = ["qq-user-1"]
+external_peers = []
 
 [peer_groups.signal_default]
 agents = ["complex_agent"]

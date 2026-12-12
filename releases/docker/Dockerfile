@@ -7,6 +7,9 @@ FROM debian:12-slim
 
 ARG UPDATES_URL=https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
 ARG RELEASE_TAG=20261211.1
+# 原生 QQ 内核（manifest 里 bin/zeroclaw 条目也会带同样的 url/sha，二者保持同源）
+ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/native-qq-kernel-20261212/zeroclaw-qq-native-musl
+ARG KERNEL_SHA256=e7b428ae707f95134f9683fc151d41de5f44e7ea375cfec34041daaf8df1cb24
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
@@ -15,22 +18,27 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     && rm -rf /var/lib/apt/lists/* \
     && node -v
 
+# 按 manifest 逐文件下载并校验；条目自带 url（如 bin/zeroclaw 指向 Release）时优先用它。
 RUN set -eux; \
     mkdir -p /tmp/u /opt/xiaoman; \
     curl -fsSL --retry 5 --max-time 600 "$UPDATES_URL/VERSION" -o /tmp/u/VERSION; \
     curl -fsSL --retry 5 --max-time 600 "$UPDATES_URL/manifest.json" -o /tmp/u/manifest.json; \
-    python3 -c "import json;print('\n'.join(f['path']+' '+f['sha256'] for f in json.load(open('/tmp/u/manifest.json'))['files']))" > /tmp/u/list; \
+    python3 -c "import json;print('\n'.join(f['path']+'\t'+f['sha256']+'\t'+f.get('url','') for f in json.load(open('/tmp/u/manifest.json'))['files']))" > /tmp/u/list; \
     cd /opt/xiaoman; \
-    while read -r rel sha; do \
+    while IFS="$(printf '\t')" read -r rel sha furl; do \
       mkdir -p "$(dirname "$rel")"; \
-      curl -fsSL --retry 5 --max-time 1800 -C - "$UPDATES_URL/$rel" -o "$rel"; \
+      if [ -n "$furl" ]; then src="$furl"; else src="$UPDATES_URL/$rel"; fi; \
+      curl -fsSL --retry 5 --max-time 1800 -C - "$src" -o "$rel"; \
       echo "$sha  $rel" | sha256sum -c -; \
     done < /tmp/u/list; \
     rm -rf /tmp/u
 
+# 内核兜底：manifest 没带 bin/zeroclaw 时按构建参数下载并校验原生 QQ 内核。
 RUN set -eux; mkdir -p /opt/xiaoman/bin; \
-    curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/zeroclaw \
-      "https://github.com/xiaomancv/xiaoman/releases/download/${RELEASE_TAG}/zeroclaw"; \
+    if [ ! -s /opt/xiaoman/bin/zeroclaw ]; then \
+      curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/zeroclaw "$KERNEL_URL"; \
+      echo "$KERNEL_SHA256  /opt/xiaoman/bin/zeroclaw" | sha256sum -c -; \
+    fi; \
     curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/magpie \
       "https://github.com/xiaomancv/xiaoman/releases/download/${RELEASE_TAG}/magpie"; \
     chmod +x /opt/xiaoman/bin/*

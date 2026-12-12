@@ -1099,9 +1099,80 @@ function openFullView(index) {
 
 const APPROVAL_LABELS = { approve: "已允许一次", always: "已设为始终允许", deny: "已拒绝", timeout: "已超时（内核自动拒绝）", stale: "连接已断开，请求失效" };
 
+// 内核审批事件的 tool 名和参数都是英文原文，这里翻成能看懂的中文说明。
+const APPROVAL_TOOL_NAMES = {
+  shell: "执行命令",
+  bash: "执行命令",
+  exec: "执行命令",
+  process: "运行程序",
+  file_read: "读取文件",
+  read_file: "读取文件",
+  read: "读取文件",
+  file_write: "写入文件",
+  write_file: "写入文件",
+  write: "写入文件",
+  edit_file: "编辑文件",
+  patch: "编辑文件",
+  fs_list: "列出目录",
+  list_dir: "列出目录",
+  fs_search: "搜索文件",
+  grep: "搜索文件",
+  glob: "搜索文件",
+  http_request: "访问网络地址",
+  fetch: "访问网络地址",
+  web_fetch: "访问网络地址",
+  browser: "操作浏览器",
+  web_search: "联网搜索",
+  memory_write: "写入记忆",
+  memory_search: "搜索记忆",
+  delegate: "委派子任务",
+  cron: "管理定时任务",
+};
+
+// arguments_summary 可能是 JSON 字符串（如 {"command":"cat ..."}）或自由文本，
+// 尽量解析出关键字段，逐行给中文标签；解析不了就原样展示。
+function describeApprovalArgs(tool, summary) {
+  const raw = String(summary || "").trim();
+  if (!raw) return { title: "", lines: [] };
+  let obj = null;
+  if (raw.startsWith("{")) {
+    try { obj = JSON.parse(raw); } catch { obj = null; }
+  }
+  const lines = [];
+  const FIELD_LABELS = {
+    command: "要运行的命令",
+    cmd: "要运行的命令",
+    path: "目标路径",
+    file_path: "目标文件",
+    cwd: "工作目录",
+    url: "访问地址",
+    pattern: "匹配内容",
+    query: "查询内容",
+    content: "写入内容",
+    old_string: "原内容",
+    new_string: "改为",
+    timeout_secs: "超时时间（秒）",
+    timeout: "超时时间（秒）",
+  };
+  if (obj && typeof obj === "object") {
+    for (const [key, value] of Object.entries(obj)) {
+      if (value === null || value === undefined || value === "") continue;
+      const label = FIELD_LABELS[key] || key;
+      lines.push(`${label}：${typeof value === "string" ? value : JSON.stringify(value)}`);
+    }
+    if (lines.length) return { title: "", lines };
+  }
+  // shell 工具但摘要不是 JSON：整个摘要大概率就是命令本身
+  if ((tool === "shell" || tool === "bash" || tool === "exec") && !/[a-zA-Z]{4,}\s*[:：]/.test(raw)) {
+    return { title: "", lines: [`要运行的命令：${raw}`] };
+  }
+  return { title: raw, lines: [] };
+}
+
 function renderApprovalCard(message, index) {
-  const tool = message.tool || "tool";
-  const summary = message.arguments_summary || "";
+  const toolKey = (message.tool || "").toLowerCase();
+  const toolName = APPROVAL_TOOL_NAMES[toolKey] || message.tool || "工具";
+  const described = describeApprovalArgs(toolKey, message.arguments_summary);
   const resolved = message.resolved || "";
   const live = !resolved && state.pendingApproval === index;
   let countdown = "";
@@ -1117,11 +1188,16 @@ function renderApprovalCard(message, index) {
         ${countdown}
       </div>`
     : `<div class="approval-result ${resolved === "deny" || resolved === "timeout" ? "deny" : "ok"}">${escapeHtml(APPROVAL_LABELS[resolved] || "")}</div>`;
+  const summaryBlock = described.lines.length
+    ? `<pre class="approval-summary">${escapeHtml(described.lines.join("\n"))}</pre>`
+    : described.title
+      ? `<pre class="approval-summary">${escapeHtml(described.title)}</pre>`
+      : "";
   return `
     <div class="msg approval${live ? " live" : " settled"}">
       <div class="role">需要你确认</div>
-      <div class="approval-head">小满想调用工具 <b>${escapeHtml(tool)}</b></div>
-      ${summary ? `<pre class="approval-summary">${escapeHtml(summary)}</pre>` : ""}
+      <div class="approval-head">小满想<b>${escapeHtml(toolName)}</b></div>
+      ${summaryBlock}
       ${buttons}
     </div>`;
 }
@@ -1135,13 +1211,12 @@ function renderMessages() {
     const content = typing ? message.content.slice(0, state.typing.shown) : message.content;
     return `
     <div class="msg ${escapeHtml(message.role)}${typing ? " streaming" : ""}">
-      ${message.role === "system" ? "" : `<div class="role">${escapeHtml(message.role)}</div>`}
       <div class="msg-body">${message.role === "system" ? escapeHtml(content) : renderMessageContent(content, index)}</div>
       ${typing ? "" : `<div class="msg-actions"><button class="msg-act" data-msg-copy="${index}" title="复制整条">复制</button><button class="msg-act" data-msg-full="${index}" title="全屏查看">全屏</button></div>`}
     </div>`;
   });
   if (state.thinking) {
-    items.push(`<div class="msg assistant thinking"><div class="role">assistant</div><span class="thinking-dots" id="thinking-text">${thinkingText()}</span></div>`);
+    items.push(`<div class="msg assistant thinking"><span class="thinking-dots" id="thinking-text">${thinkingText()}</span></div>`);
   }
   box.innerHTML = items.join("") || `<div class="empty">开始对话吧</div>`;
   bindMessageActions(box);

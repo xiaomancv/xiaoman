@@ -4088,7 +4088,24 @@ async function renderModelsTab() {
     } catch (error) { setStatus("cm-status", `失败：${error.message}`); }
   };
   document.getElementById("open-group-overlay").onclick = () => {
-    const allModels = [...providers.values()].flatMap((provider) => provider.models.map((m) => ({ ...m, providerName: provider.name })));
+    // 同一 model+uri 可能登记了多个别名（历史 save-multi 重复），分组弹窗里只留一个：
+    // 优先保留当前对话选中的那个 ref，否则留字典序最小的，与对话页选择器去重口径一致。
+    const seen = new Map();
+    for (const provider of providers.values()) {
+      for (const m of provider.models) {
+        const dupKey = `${m.model}|${m.uri || ""}`;
+        const existing = seen.get(dupKey);
+        if (existing) {
+          const prefer = (m.value === state.modelProvider) !== (existing.value === state.modelProvider)
+            ? (m.value === state.modelProvider ? m : existing)
+            : (m.value < existing.value ? m : existing);
+          seen.set(dupKey, prefer);
+        } else {
+          seen.set(dupKey, m);
+        }
+      }
+    }
+    const allModels = [...seen.values()].map((m) => ({ ...m, providerName: [...providers.values()].find((p) => p.models.includes(m))?.name || "" }));
     openGroupOverlay(allModels, groups, async () => { await loadChatSettings(); await renderModelsTab(); });
   };
   // 供应商勾选 = 启停旗下全部模型：勾上把每个成员 ref 加进勾选清单，取消就整批移除

@@ -15,6 +15,14 @@
 | `releases/windows/` | Windows 侧说明（WSL2 / Docker Desktop / 浏览器接入） |
 | `docs/` | 安装文档、开发文档、热更新与插件格式说明 |
 
+## Docker 一条命令跑
+
+```bash
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:latest
+```
+
+镜像由 GitHub Actions 在 push main 时自动构建推送到 GHCR，详见 [releases/docker/README.md](releases/docker/README.md)。
+
 ## 一键安装（Linux）
 
 ```bash

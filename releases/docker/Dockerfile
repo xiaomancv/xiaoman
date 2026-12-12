@@ -1,10 +1,12 @@
 # 小满 Docker 镜像：Debian 12 底 + Node + magpie web 运行库 + musl 静态内核
-# 构建时从仓库 updates/ 拉程序并按 manifest.json 校验 SHA256（不依赖本地 142MB bin）
+# 构建时从仓库 updates/ 拉程序并按 manifest.json 校验 SHA256（不依赖本地 142MB bin），
+# bin 两个大文件从 GitHub Releases 拉。
 # 构建（在 releases/docker 目录下）：docker build -t xiaoman:latest -f Dockerfile .
 # 可换源：--build-arg UPDATES_URL=https://github.com/xiaomancv/xiaoman/raw/main/updates
 FROM debian:12-slim
 
 ARG UPDATES_URL=https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
+ARG RELEASE_TAG=20261211.1
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
@@ -24,8 +26,14 @@ RUN set -eux; \
       curl -fsSL --retry 5 --max-time 1800 -C - "$UPDATES_URL/$rel" -o "$rel"; \
       echo "$sha  $rel" | sha256sum -c -; \
     done < /tmp/u/list; \
-    chmod +x bin/*; \
     rm -rf /tmp/u
+
+RUN set -eux; mkdir -p /opt/xiaoman/bin; \
+    curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/zeroclaw \
+      "https://github.com/xiaomancv/xiaoman/releases/download/${RELEASE_TAG}/zeroclaw"; \
+    curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/magpie \
+      "https://github.com/xiaomancv/xiaoman/releases/download/${RELEASE_TAG}/magpie"; \
+    chmod +x /opt/xiaoman/bin/*
 
 COPY docker-entrypoint.sh /opt/xiaoman/entrypoint.sh
 RUN chmod +x /opt/xiaoman/entrypoint.sh

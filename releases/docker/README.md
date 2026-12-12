@@ -2,7 +2,17 @@
 
 镜像基于 `debian:12-slim`，构建时从仓库 `updates/` 拉程序并按 `manifest.json` 校验 SHA256。不需要本地预下载 142MB bin。
 
-## 构建与运行
+## 一条命令直接跑（推荐）
+
+镜像发布在 GitHub Container Registry，push 到 main 会由 Actions 自动构建：
+
+```bash
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:latest
+```
+
+打开 `http://<宿主机>:42717` 即可开始配置。
+
+## 本地构建与运行
 
 ```bash
 git clone --depth 1 https://github.com/xiaomancv/xiaoman.git

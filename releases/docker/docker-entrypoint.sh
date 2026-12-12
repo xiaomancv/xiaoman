@@ -29,7 +29,8 @@ MAGPIE_PORT="$(pick_port "$MAGPIE_PORT_BASE" "$USED")"; USED="$USED $MAGPIE_PORT
 GW_PORT="$(pick_port "$GW_PORT_BASE" "$USED")"; USED="$USED $GW_PORT"
 echo "[xiaoman] ports kernel=$ZC_PORT magpie=$MAGPIE_PORT gateway=$GW_PORT"
 
-MAGPIE_KEY="${MAGPIE_WEB_KEY:-$(tr -dc 'a-f0-9' </dev/urandom | head -c 48)}"
+# od 读定长字节，不用 tr|head（pipefail 下 head 提前关管道会让 tr 收 SIGPIPE 退 141 带崩容器）
+MAGPIE_KEY="${MAGPIE_WEB_KEY:-$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')}"
 ZC_HOME_DIR="$DATA/.zeroclaw"
 export HOME="$ZC_HOME_DIR"
 export MAGPIE_WEB_KEY="$MAGPIE_KEY"
@@ -46,13 +47,13 @@ if [ ! -f "$CFG" ]; then
 fi
 
 cd "$BASE"
-HOME="$HOME" setsid nohup ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" daemon --port "$ZC_PORT" --host 127.0.0.1 > "$DATA/logs/daemon.out" 2>&1 &
-HOME="$HOME" MAGPIE_WEB_KEY="$MAGPIE_WEB_KEY" nohup ./bin/magpie web --no-open --addr "127.0.0.1:$MAGPIE_PORT" > "$DATA/logs/magpie.out" 2>&1 < /dev/null &
+HOME="$HOME" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" daemon --port "$ZC_PORT" --host 127.0.0.1 > "$DATA/logs/daemon.out" 2>&1 &
+HOME="$HOME" MAGPIE_WEB_KEY="$MAGPIE_WEB_KEY" ./bin/magpie web --no-open --addr "127.0.0.1:$MAGPIE_PORT" > "$DATA/logs/magpie.out" 2>&1 < /dev/null &
 HOME="$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="$MAGPIE_PORT" MAGPIE_PASSTHROUGH=1 \
   AUTH_GATEWAY_PORT="$GW_PORT" ZEROCLAW_HOST=127.0.0.1 ZEROCLAW_PORT="$ZC_PORT" \
   AUTH_GATEWAY_DATA="$DATA/auth-gateway" ZC_HOME="$ZC_HOME_DIR" \
   MAGPIE_CLI="$BASE/bin/magpie" MAGPIE_CONFIG_DIR="$HOME/.config/magpie" \
-  setsid nohup node gateway/auth-gateway.js > "$DATA/logs/gateway.out" 2>&1 < /dev/null &
+  node gateway/auth-gateway.js > "$DATA/logs/gateway.out" 2>&1 < /dev/null &
 
 echo "[xiaoman] gateway http://0.0.0.0:$GW_PORT  magpie web 已就绪"
-wait
+wait -n || true

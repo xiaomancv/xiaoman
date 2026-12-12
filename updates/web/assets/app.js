@@ -3036,14 +3036,15 @@ async function openPluginQrSetup(pluginName, action) {
           body: JSON.stringify({ sessionKey: started.sessionKey }),
         });
         if (r.status === "success") {
-          if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
-          statusEl.textContent = r.saved ? "扫码成功，已保存并启用，正在重载…" : "扫码成功";
           stage.innerHTML = `<div class="setup-qr-success">✓ 扫码成功</div>`;
           if (r.saved) {
+            if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
+            statusEl.textContent = "扫码成功，已保存并启用，正在重载…";
             setTimeout(() => { overlay.remove(); renderApp(); }, 1200);
-          } else {
-            statusEl.textContent = r.message || "扫码成功";
+            return;
           }
+          // 配置还没落盘：setup 会话保留，继续轮询让网关重试写入。
+          statusEl.textContent = r.message || "扫码成功，正在保存配置…";
           return;
         }
         if (r.status === "expired" || r.status === "failed" || r.status === "not_started") {
@@ -3054,7 +3055,8 @@ async function openPluginQrSetup(pluginName, action) {
         }
         if (r.message) statusEl.textContent = r.message;
       } catch (error) {
-        // 轮询期间网络抖动很常见，保留二维码继续轮询。
+        // 轮询期间网络抖动/写配置失败很常见，保留二维码继续轮询重试。
+        statusEl.textContent = `暂时保存失败，正在重试：${error.message}`;
       }
     };
     pluginQrPollTimer = setInterval(poll, started.pollIntervalMs || 2000);
@@ -3070,7 +3072,7 @@ async function renderPlugins() {
   const plugins = data.plugins || [];
   const issues = data.issues || [];
   state.pluginTab = state.pluginTab || "installed";
-  const tabs = [["installed", "已安装"], ["market", "发现"]];
+  const tabs = [["installed", "已安装"], ["settings", "插件设置"], ["market", "发现"]];
   shell(`
     ${pageHead("插件", "管理已装插件与发现新插件", `<button class="btn" id="plugins-refresh">刷新</button>`)}
     <div class="settings-tabs">
@@ -3084,20 +3086,21 @@ async function renderPlugins() {
   const box = document.getElementById("plugin-content");
   if (!box) return;
   if (state.pluginTab === "market") return renderPluginMarket(box, data);
+  if (state.pluginTab === "settings") return renderPluginSettings(box, data);
   return renderPluginInstalled(box, data);
 }
 
-async function renderPluginInstalled(box, data) {
-  const enabled = Boolean(data.plugins_enabled);
-  const wasm = Boolean(data.wasm_plugins_available);
-  const plugins = data.plugins || [];
-  const issues = data.issues || [];
-  // 已装插件自带的 setup 声明（setup.json），有声明的插件渲染扫码/表单卡片
+async function loadPluginSetups(plugins) {
   let setups = {};
   try { setups = (await api("/auth/market/setups")).setups || {}; } catch {}
-  const installedNames = new Set(plugins.map((p) => String(p.name || p.alias || "")));
-  const setupCards = Object.entries(setups)
-    .filter(([pluginName]) => installedNames.has(pluginName))
+  const installedNames = new Set((plugins || []).map((p) => String(p.name || p.alias || "")));
+  return Object.fromEntries(
+    Object.entries(setups).filter(([pluginName]) => installedNames.has(pluginName)),
+  );
+}
+
+function renderSetupCards(setups) {
+  return Object.entries(setups)
     .map(([pluginName, setup]) => {
       const actions = (setup && Array.isArray(setup.actions)) ? setup.actions : [];
       const qr = actions.find((a) => a && a.type === "qr");
@@ -3135,39 +3138,9 @@ async function renderPluginInstalled(box, data) {
       </details>` : ""}
     </div>`;
     }).join("");
-  box.innerHTML = `
-    <div class="grid cards">
-      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
-      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
-      <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
-      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
-    </div>
-    ${setupCards}
-    <div class="card" style="margin-top:14px">
-      <div class="card-title">插件目录</div>
-      <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
-    </div>
-    <div class="grid two" style="margin-top:14px">
-      <div class="card">
-        <div class="card-title">插件列表</div>
-        <div class="list">
-          ${plugins.map((plugin) => `
-            <div class="row">
-              <span class="status-dot ok"></span>
-              <div class="grow"><div>${escapeHtml(plugin.name || plugin.alias || "未命名插件")}</div><div class="muted">${escapeHtml(plugin.description || plugin.path || "")}</div></div>
-              <button class="btn" data-plugin-uninstall="${escapeHtml(plugin.file || plugin.name || plugin.alias || "")}">卸载</button>
-              <span class="tag">${escapeHtml(plugin.version || plugin.kind || "已加载")}</span>
-            </div>
-          `).join("") || `<div class="empty">还没有加载插件</div>`}
-        </div>
-      </div>
-      <div class="card">
-        <div class="card-title">加载问题</div>
-        <div class="list">
-          ${issues.map((issue) => `<div class="row"><span class="status-dot err"></span><div class="grow">${escapeHtml(typeof issue === "string" ? issue : JSON.stringify(issue))}</div></div>`).join("") || `<div class="empty">没有加载问题</div>`}
-        </div>
-      </div>
-    </div>`;
+}
+
+function bindSetupCards(setups) {
   document.querySelectorAll("[data-setup-qr]").forEach((button) => {
     button.onclick = () => {
       const pluginName = button.dataset.setupQr;
@@ -3205,6 +3178,56 @@ async function renderPluginInstalled(box, data) {
       }
     };
   });
+}
+
+async function renderPluginSettings(box, data) {
+  const plugins = data.plugins || [];
+  const setups = await loadPluginSetups(plugins);
+  const cards = renderSetupCards(setups);
+  box.innerHTML = cards || `
+    <div class="card" style="margin-top:14px">
+      <div class="empty">已装插件没有可配置的渠道设置。</div>
+    </div>`;
+  bindSetupCards(setups);
+}
+
+async function renderPluginInstalled(box, data) {
+  const enabled = Boolean(data.plugins_enabled);
+  const wasm = Boolean(data.wasm_plugins_available);
+  const plugins = data.plugins || [];
+  const issues = data.issues || [];
+  box.innerHTML = `
+    <div class="grid cards">
+      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
+      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
+      <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
+      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">插件目录</div>
+      <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
+    </div>
+    <div class="grid two" style="margin-top:14px">
+      <div class="card">
+        <div class="card-title">插件列表</div>
+        <div class="list">
+          ${plugins.map((plugin) => `
+            <div class="row">
+              <span class="status-dot ok"></span>
+              <div class="grow"><div>${escapeHtml(plugin.name || plugin.alias || "未命名插件")}</div><div class="muted">${escapeHtml(plugin.description || plugin.path || "")}</div></div>
+              <button class="btn" data-plugin-uninstall="${escapeHtml(plugin.file || plugin.name || plugin.alias || "")}">卸载</button>
+              <span class="tag">${escapeHtml(plugin.version || plugin.kind || "已加载")}</span>
+            </div>
+          `).join("") || `<div class="empty">还没有加载插件</div>`}
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">加载问题</div>
+        <div class="list">
+          ${issues.map((issue) => `<div class="row"><span class="status-dot err"></span><div class="grow">${escapeHtml(typeof issue === "string" ? issue : JSON.stringify(issue))}</div></div>`).join("") || `<div class="empty">没有加载问题</div>`}
+        </div>
+      </div>
+    </div>`;
   document.querySelectorAll("[data-plugin-uninstall]").forEach((button) => {
     button.onclick = async () => {
       const name = button.dataset.pluginUninstall;

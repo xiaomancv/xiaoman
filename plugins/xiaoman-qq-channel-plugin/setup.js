@@ -114,6 +114,8 @@ function qqBuildVerifyUrl(taskId, source) {
 function credentialsOps(appId, appSecret, allowedOpenid) {
   const openid = String(allowedOpenid || "").trim();
   return [
+    // 插件系统未启用时 channel 不会 activate；安装后首次保存一并打开。
+    ["plugins.enabled", true],
     [configPath("app_id"), String(appId).trim()],
     [configPath("app_secret"), String(appSecret)],
     [configPath("allowed_openid"), openid],
@@ -157,10 +159,13 @@ async function handle(action, params) {
         message: "当前没有进行中的扫码绑定，请重新生成二维码。",
       };
     }
+    // 成功后不删会话：网关写 config 可能失败或响应丢失，凭据留在 state 里可重试。
     if (bind.status === "success") {
-      delete state[sessionKey];
-      writeState(state);
-      return { status: "success", message: "扫码成功" };
+      return {
+        status: "success",
+        message: "扫码成功，已保存配置",
+        configOps: credentialsOps(bind.appId, bind.appSecret, bind.userOpenid),
+      };
     }
     if (bind.status === "expired" || bind.status === "failed") {
       const message = bind.failure || "扫码绑定失败，请重试。";
@@ -199,7 +204,10 @@ async function handle(action, params) {
       // 插件比对 allowed_openid 与裸 openid（C2C=user_openid，群=member_openid）。
       // 扫码拿到的 user_openid 直接写入，限定仅本人私聊；拿不到则留空放行所有人。
       const userOpenid = String(data.user_openid || "").trim();
-      delete state[sessionKey];
+      bind.status = "success";
+      bind.appId = appId;
+      bind.appSecret = appSecret;
+      bind.userOpenid = userOpenid;
       writeState(state);
       return {
         status: "success",

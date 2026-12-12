@@ -296,12 +296,14 @@ async function sanitizeConfigForReload(headers) {
   }
   const writes = [];
   for (const base of enabledInstances) {
-    // 该通道实例下任何必填凭据（最后一段是 *_token/*_secret/*_key/*_password）为空就禁用
+    // 该通道实例下任何必填凭据（最后一段是 *_token/*_secret/*_key/*_password）为空就禁用。
+    // 注意：内核对已存密钥（is_secret）不回显 value 字段，populated=true 但 value 是 undefined，
+    // 不能用 `e.value ?? ""` 判空——只有 value 字段存在且为空串才是真没填。
     const credEmpty = entries.some((e) => {
       if (!e || !e.path || !e.path.startsWith(`${base}.`)) return false;
       const key = e.path.split(".").pop();
       if (!/^\w*(token|secret|key|password)\w*$/.test(key)) return false;
-      return e.populated && String(e.value ?? "") === "";
+      return e.populated && "value" in e && String(e.value) === "";
     });
     if (credEmpty) writes.push({ path: `${base}.enabled`, value: "false" });
   }
@@ -2188,8 +2190,28 @@ async function handleModelsApi(req, res, action) {
       }
       if (!/^https?:\/\//i.test(fields.uri)) return sendJson(res, 400, { error: "源模型没有有效的接口地址" });
       const srcKey = getModelKey(`${srcFamily}.${srcAlias}`);
+      // 已登记的同款（family+model+uri 都一样）不重复登记，否则对话选择器里
+      // 同一个模型名会出现多行（别名不同但显示名相同）。
+      const existing = new Map();
+      for (const entry of (list.data && list.data.entries) || []) {
+        const match = entry && entry.populated && entry.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.(model|uri|wire_api)$/);
+        if (!match) continue;
+        const [, fam, alias2, field] = match;
+        if (alias2 === "default" || alias2.startsWith("agent_")) continue;
+        const ref = `${fam}.${alias2}`;
+        if (!existing.has(ref)) existing.set(ref, { model: "", uri: "", wireApi: "" });
+        existing.get(ref)[field] = String(entry.value || "");
+      }
       const saved = [];
       for (const name of picks) {
+        const dup = [...existing.values()].some((e) =>
+          e.model === name && e.uri === fields.uri && (e.wireApi || "") === (fields.wireApi || ""));
+        if (dup) {
+          const dupRef = [...existing.entries()].find(([, e]) =>
+            e.model === name && e.uri === fields.uri && (e.wireApi || "") === (fields.wireApi || ""))[0];
+          saved.push(dupRef);
+          continue;
+        }
         // 成员别名：源别名_模型名（模型名压成合法字符），已存在就跳过（幂等，重复保存不报错）
         const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "model";
         const memberAlias = `${srcAlias}_${slug}`.slice(0, 60);
@@ -2208,6 +2230,7 @@ async function handleModelsApi(req, res, action) {
         }
         if (bad) continue;
         if (srcKey) setModelKey(ref, srcKey);
+        existing.set(ref, { model: name, uri: fields.uri, wireApi: fields.wireApi || "" });
         saved.push(ref);
       }
       if (!saved.length) return sendJson(res, 500, { error: "保存成员模型失败，请检查配置" });

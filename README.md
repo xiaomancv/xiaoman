@@ -17,11 +17,14 @@
 
 ## Docker 一条命令跑
 
+从 [Releases](https://github.com/xiaomancv/xiaoman/releases) 下载最新的 `xiaoman-docker-*.tar.gz`：
+
 ```bash
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:latest
+docker load -i xiaoman-docker-20261211.13.tar.gz
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:20261211.13
 ```
 
-镜像由 GitHub Actions 在 push main 时自动构建推送到 GHCR，详见 [releases/docker/README.md](releases/docker/README.md)。
+也可自行从源码构建，详见 [releases/docker/README.md](releases/docker/README.md)。
 
 ## 一键安装（Linux）
 

@@ -45,7 +45,8 @@ function purgeExpired(state) {
   let changed = false;
   for (const key of Object.keys(state)) {
     const s = state[key];
-    if (!s || now - (s.startedAt || 0) > QQ_QR_TTL_MS) {
+    // TTL 只管「等扫码」的会话；success 会话要留着，网关写配置失败后可凭它重试 configOps。
+    if (!s || (s.status !== "success" && now - (s.startedAt || 0) > QQ_QR_TTL_MS)) {
       delete state[key];
       changed = true;
     }
@@ -119,6 +120,11 @@ function credentialsOps(appId, appSecret, allowedOpenid) {
     [configPath("app_id"), String(appId).trim()],
     [configPath("app_secret"), String(appSecret)],
     [configPath("allowed_openid"), openid],
+    // 渠道实例必须出现在启用 agent 的 channels 列表里，守护进程才会启动它；
+    // 缺了这条扫码成功后 QQ 仍不在线（plugin info 提示「不会激活」）。
+    // 内核 schema 不支持 agents.<agent>.channels 的子路径写，网关把
+    // 「<列表路径>.append」翻译成读改写整表并去重。
+    ["agents.complex_agent.channels.append", `plugin.${CHANNEL_ALIAS}`],
   ];
 }
 

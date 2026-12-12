@@ -1139,7 +1139,34 @@ async function handlePluginSetupApi(req, res, pluginName, action) {
     const data = result.data || {};
     const ops = Array.isArray(data.configOps) ? data.configOps : [];
     if (ops.length) {
-      for (const op of ops) {
+      // 路径以 .append 结尾 = 向字符串数组追加元素（去重）：内核 schema 只认
+      // 整表写，setup.js 无法自己读改 agents.<agent>.channels 这类数组。
+      const appends = ops.filter((op) => String((op && op[0]) || "").endsWith(".append"));
+      const plainOps = ops.filter((op) => !String((op && op[0]) || "").endsWith(".append"));
+      for (const op of appends) {
+        const listPath = String(op[0]).replace(/\.append$/, "");
+        const item = String(op[1] || "");
+        if (!listPath || !item) continue;
+        const cur = await postUpstream(
+          `/api/config/prop?path=${encodeURIComponent(listPath)}`,
+          headers,
+          "",
+          "GET",
+        ).catch(() => ({ status: 500 }));
+        if (cur.status >= 400) throw new Error(`读取 ${listPath} 失败（HTTP ${cur.status}）`);
+        const body = cur.data && typeof cur.data === "object" ? cur.data : {};
+        const raw = body.value ?? body.data ?? [];
+        const list = Array.isArray(raw) ? raw.map(String) : [];
+        if (!list.includes(item)) list.push(item);
+        const w = await postUpstream(
+          "/api/config/prop",
+          headers,
+          JSON.stringify({ path: listPath, value: list }),
+          "PUT",
+        );
+        if (w.status >= 400) throw new Error(`写入 ${listPath} 失败（HTTP ${w.status}）`);
+      }
+      for (const op of plainOps) {
         const propPath = String((op && op[0]) || "");
         if (!propPath) continue;
         const r = await postUpstream(

@@ -956,6 +956,185 @@ async function handleMarketApi(req, res, action) {
   }
 }
 
+// ===== QQ 机器人扫码绑定（腾讯官方 q.qq.com 扫码协议，内联实现，不引入依赖） =====
+// 与 claudecn 桌面端 @tencent-connect/qqbot-connector 走同一套官方端点：
+// create_bind_task 建任务 -> 客户端扫码 -> poll_bind_result 拿加密凭据 -> AES-256-GCM 解密。
+// 这里只做「扫码换取 appId/appSecret」这一步，产物直接写进内核 channels.qq.default 配置。
+const QQ_BIND_HOST = process.env.QQ_BIND_HOST || "q.qq.com";
+const QQ_BIND_SOURCE = process.env.QQ_BIND_SOURCE || "xiaoman";
+const QQ_QR_TTL_MS = 10 * 60 * 1000;
+const QQ_BIND_POLL_MS = 2000;
+const qqBindSessions = new Map();
+
+function qqPostJson(host, endpoint, payload, timeoutMs = 10000) {
+  const raw = JSON.stringify(payload);
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: host,
+      path: endpoint,
+      method: "POST",
+      timeout: timeoutMs,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "Content-Length": Buffer.byteLength(raw),
+      },
+    }, (resp) => {
+      if (resp.statusCode !== 200) {
+        resp.resume();
+        reject(new Error(`QQ 绑定服务返回 HTTP ${resp.statusCode}`));
+        return;
+      }
+      let body = "";
+      resp.on("data", (chunk) => { body += chunk; });
+      resp.on("end", () => {
+        try { resolve(JSON.parse(body)); } catch (e) { reject(new Error("QQ 绑定服务返回了非 JSON 数据")); }
+      });
+    });
+    req.on("error", reject);
+    req.on("timeout", () => { req.destroy(); reject(new Error("请求 QQ 绑定服务超时")); });
+    req.end(raw);
+  });
+}
+
+// 腾讯把 appSecret 用 AES-256-GCM 加密后返回：前 12 字节 iv，末 16 字节 authTag，中间是密文。
+function qqDecryptSecret(encryptedBase64, keyBase64) {
+  const payload = Buffer.from(encryptedBase64, "base64");
+  const key = Buffer.from(keyBase64, "base64");
+  const iv = payload.subarray(0, 12);
+  const tag = payload.subarray(payload.length - 16);
+  const cipherText = payload.subarray(12, payload.length - 16);
+  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  decipher.setAuthTag(tag);
+  return Buffer.concat([decipher.update(cipherText), decipher.final()]).toString("utf8");
+}
+
+function qqBuildVerifyUrl(taskId, source) {
+  return `https://${QQ_BIND_HOST}/qqbot/openclaw/connect.html?task_id=${encodeURIComponent(taskId)}&source=${encodeURIComponent(source || QQ_BIND_SOURCE)}&_wv=2`;
+}
+
+function purgeQqBindSessions() {
+  const now = Date.now();
+  for (const [key, s] of qqBindSessions) {
+    if (now - s.startedAt <= QQ_QR_TTL_MS) continue;
+    qqBindSessions.delete(key);
+  }
+}
+
+async function handleQqQrApi(req, res, action) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  purgeQqBindSessions();
+  try {
+    if (action === "start" && req.method === "POST") {
+      const bindKey = crypto.randomBytes(32).toString("base64");
+      const created = await qqPostJson(QQ_BIND_HOST, "/lite/create_bind_task", { key: bindKey });
+      if (created.retcode !== 0) throw new Error(created.msg || "创建绑定任务失败");
+      const taskId = created.data && created.data.task_id;
+      if (!taskId) throw new Error("QQ 绑定服务没有返回 task_id");
+      // 同一时刻只允许一个扫码会话，避免多个二维码并存导致回调混乱。
+      for (const key of qqBindSessions.keys()) qqBindSessions.delete(key);
+      const sessionKey = crypto.randomBytes(16).toString("hex");
+      qqBindSessions.set(sessionKey, {
+        taskId, bindKey, startedAt: Date.now(),
+        status: "waiting", credentials: null, failure: "",
+      });
+      return sendJson(res, 200, {
+        sessionKey,
+        verificationUrl: qqBuildVerifyUrl(taskId, QQ_BIND_SOURCE),
+        pollIntervalMs: QQ_BIND_POLL_MS,
+        message: "请使用手机 QQ 扫描二维码，创建并授权机器人。",
+      });
+    }
+    if (action === "poll" && req.method === "POST") {
+      const body = await readJson(req);
+      const sessionKey = String(body.sessionKey || "");
+      const bind = qqBindSessions.get(sessionKey);
+      if (!bind) return sendJson(res, 200, { status: "not_started", message: "当前没有进行中的扫码绑定，请重新生成二维码。" });
+      if (bind.status === "success") {
+        qqBindSessions.delete(sessionKey);
+        return sendJson(res, 200, { status: "success", credentials: bind.credentials });
+      }
+      if (bind.status === "expired" || bind.status === "failed") {
+        qqBindSessions.delete(sessionKey);
+        return sendJson(res, 200, { status: bind.status, message: bind.failure || "扫码绑定失败，请重试。" });
+      }
+      let result;
+      try {
+        result = await qqPostJson(QQ_BIND_HOST, "/lite/poll_bind_result", { task_id: bind.taskId });
+      } catch (error) {
+        // 轮询期间网络抖动很常见，保持 waiting 让前端继续轮询。
+        return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
+      }
+      if (result.retcode !== 0) {
+        return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
+      }
+      const data = result.data || {};
+      // status: 0 NONE / 1 PENDING / 2 COMPLETED / 3 EXPIRED
+      if (data.status === 2) {
+        let appSecret;
+        try {
+          appSecret = qqDecryptSecret(data.bot_encrypt_secret || "", bind.bindKey);
+        } catch (error) {
+          bind.status = "failed";
+          bind.failure = "凭据解密失败，请重新扫码。";
+          return sendJson(res, 200, { status: "failed", message: bind.failure });
+        }
+        const appId = String(data.bot_appid || "");
+        if (!appId || !appSecret) {
+          bind.status = "failed";
+          bind.failure = "QQ 返回的机器人凭据不完整，请重新扫码。";
+          return sendJson(res, 200, { status: "failed", message: bind.failure });
+        }
+        bind.status = "success";
+        bind.credentials = { appId, appSecret, userOpenid: data.user_openid || undefined };
+        return sendJson(res, 200, { status: "success", credentials: bind.credentials });
+      }
+      if (data.status === 3) {
+        bind.status = "expired";
+        bind.failure = "二维码已过期，请重新生成。";
+        return sendJson(res, 200, { status: "expired", message: bind.failure });
+      }
+      return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
+    }
+    if (action === "cancel" && req.method === "POST") {
+      const body = await readJson(req);
+      qqBindSessions.delete(String(body.sessionKey || ""));
+      return sendJson(res, 200, { ok: true });
+    }
+    if (action === "save" && req.method === "POST") {
+      // 前端把扫码拿到的凭据交给网关，网关写入内核配置并 reload。
+      // 密钥只经过本请求的 body，不落日志、不写网关数据目录。
+      const body = await readJson(req);
+      const appId = String(body.appId || "").trim();
+      const appSecret = String(body.appSecret || "").trim();
+      if (!/^\d{5,20}$/.test(appId) || !appSecret) {
+        return sendJson(res, 400, { error: "机器人凭据不完整" });
+      }
+      const headers = { authorization: `Bearer ${session.token}` };
+      const ops = [
+        ["channels.qq.default.app_id", appId],
+        ["channels.qq.default.app_secret", appSecret],
+        ["channels.qq.default.enabled", true],
+      ];
+      for (const [propPath, value] of ops) {
+        const r = await postUpstream(
+          "/api/config/prop",
+          headers,
+          JSON.stringify({ path: propPath, value }),
+          "PUT",
+        );
+        if (r.status >= 400) throw new Error(`写入 ${propPath} 失败（HTTP ${r.status}）`);
+      }
+      await postUpstream("/admin/reload", headers, "", "POST");
+      return sendJson(res, 200, { ok: true });
+    }
+    return sendJson(res, 404, { error: "未知 QQ 扫码操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: String(error.message || error).slice(0, 500) });
+  }
+}
+
 async function handleBackupApi(req, res, action) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
@@ -1928,6 +2107,9 @@ const server = http.createServer(async (req, res) => {
   }
   if (url.pathname.startsWith("/auth/market/")) {
     return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));
+  }
+  if (url.pathname.startsWith("/auth/qq-qr/")) {
+    return handleQqQrApi(req, res, url.pathname.slice("/auth/qq-qr/".length));
   }
   if (url.pathname.startsWith("/auth/backup/")) {
     return handleBackupApi(req, res, url.pathname.slice("/auth/backup/".length));

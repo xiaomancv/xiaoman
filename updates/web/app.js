@@ -2092,6 +2092,13 @@ function renderConversation() {
           if (state.sessionId) localStorage.setItem(SESSION_KEY, state.sessionId);
           else localStorage.removeItem(SESSION_KEY);
         }
+        // 删光所有会话后自动开新会话，输入框不用先点「新建」就能直接发消息
+        if (!state.sessionId) {
+          state.sessionId = newSessionId();
+          localStorage.setItem(SESSION_KEY, state.sessionId);
+          const titleEl = document.querySelector(".chat-toolbar .title");
+          if (titleEl) titleEl.textContent = "新会话";
+        }
         button.closest(".session-item")?.remove();
         applyDrawerState();
         state.messages = await loadSessionMessages(state.sessionId);

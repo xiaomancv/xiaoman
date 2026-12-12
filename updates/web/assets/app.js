@@ -3695,6 +3695,224 @@ function reachBadge(status) {
   return `<span class="reach unk" title="未检测">●</span>`;
 }
 
+// 模型管理弹窗：获取模型（拉 /v1/models）→ 测试（逐个探活）→ 多选保存。
+// 多选 = 每个模型登记成独立自定义模型并全部启用（前台切换器出现多个模型）；
+// 分组另用「自定义分组」卡片建（走 /auth/models/group 接口）。
+async function openModelManageOverlay(ref, row, onSaved) {
+  document.getElementById("model-manage-overlay")?.remove();
+  const [family, alias] = ref.split(".");
+  const overlay = document.createElement("div");
+  overlay.className = "msg-full-overlay";
+  overlay.id = "model-manage-overlay";
+  overlay.innerHTML = `
+    <div class="msg-full" style="max-width:560px">
+      <div class="msg-full-head"><span>管理模型 <code>${escapeHtml(ref)}</code></span><button class="btn" id="mm-close">关闭</button></div>
+      <div class="msg-full-body" style="white-space:normal">
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <button class="btn primary" id="mm-fetch">获取模型</button>
+          <button class="btn" id="mm-select-all">全选</button>
+          <button class="btn" id="mm-select-none">反选</button>
+          <button class="btn" id="mm-test-all">测试已选</button>
+          <span class="muted" id="mm-status"></span>
+        </div>
+        <div class="muted" style="margin-top:6px">从接口拉取可用模型列表，勾选一个或多个。勾选的每个模型都会登记到这家供应商名下并启用，出现在对话页切换器里。</div>
+        <div class="field" style="margin-top:10px"><label for="mm-manual">接口没开放模型列表时手填（回车添加）</label>
+          <input id="mm-manual" placeholder="例如 gpt-4o-mini 或 qwen2.5:14b"></div>
+        <div class="list" id="mm-list" style="margin-top:10px;max-height:46vh;overflow:auto">
+          <div class="empty">还没获取。点「获取模型」拉取这家服务商的可用列表。</div>
+        </div>
+        <div class="muted" id="mm-test-result" style="margin-top:8px"></div>
+        <button class="btn primary" id="mm-save" style="margin-top:12px" disabled>添加并启用勾选的模型</button>
+        <span class="muted" id="mm-save-status"></span>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  document.getElementById("mm-close").onclick = () => overlay.remove();
+  overlay.onclick = (event) => { if (event.target === overlay) overlay.remove(); };
+
+  const status = (text) => { document.getElementById("mm-status").textContent = text; };
+  const picked = new Set();
+  const probes = new Map();
+  const saveBtn = document.getElementById("mm-save");
+  const listEl = document.getElementById("mm-list");
+  let models = [];
+
+  const renderList = () => {
+    if (!models.length) {
+      listEl.innerHTML = `<div class="empty">还没获取。点「获取模型」拉取这家服务商的可用列表。</div>`;
+      return;
+    }
+    listEl.innerHTML = models.map((name) => {
+      const pr = probes.get(name);
+      const dot = pr ? reachBadge(pr.status) : `<span class="reach unk" title="未测试">●</span>`;
+      const detail = pr ? (pr.status === "online" ? "可连接" : pr.status === "needkey" ? "缺 API Key" : `连不上${pr.detail ? `：${escapeHtml(pr.detail)}` : ""}`) : "";
+      return `<label class="row pick-row">
+        <input type="checkbox" data-mm-pick="${escapeHtml(name)}" ${picked.has(name) ? "checked" : ""}>
+        <div class="grow">
+          <div>${dot} <code>${escapeHtml(name)}</code> ${name === row.modelRaw ? `<span class="tag on">当前填写</span>` : ""}</div>
+          ${detail ? `<div class="muted">${detail}</div>` : ""}
+        </div>
+        <button class="btn" type="button" data-mm-test="${escapeHtml(name)}">测试</button>
+      </label>`;
+    }).join("");
+    listEl.querySelectorAll("[data-mm-pick]").forEach((cb) => {
+      cb.onchange = () => {
+        if (cb.checked) picked.add(cb.dataset.mmPick); else picked.delete(cb.dataset.mmPick);
+        saveBtn.disabled = picked.size === 0;
+      };
+    });
+    listEl.querySelectorAll("[data-mm-test]").forEach((btn) => {
+      btn.onclick = async () => {
+        const name = btn.dataset.mmTest;
+        btn.disabled = true;
+        document.getElementById("mm-test-result").textContent = `正在测试 ${name}…`;
+        try {
+          const result = await api("/auth/models/probe-model", { method: "POST", body: JSON.stringify({
+            family, alias, uri: row.uriRaw, model: name,
+          }) });
+          probes.set(name, result);
+          document.getElementById("mm-test-result").textContent = `${name}：${result.status === "online" ? "可连接" : result.status === "needkey" ? "地址通但缺 API Key" : `连不上${result.detail ? "：" + result.detail : ""}`}`;
+        } catch (error) {
+          probes.set(name, { status: "offline", detail: error.message });
+          document.getElementById("mm-test-result").textContent = `${name}：检测失败（${error.message}）`;
+        }
+        btn.disabled = false;
+        renderList();
+      };
+    });
+  };
+  renderList();
+
+  // 手填模型名（接口不开放 /models 的站点）
+  document.getElementById("mm-manual").onkeydown = (event) => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    const name = event.target.value.trim();
+    if (!name) return;
+    if (!models.includes(name)) models.unshift(name);
+    event.target.value = "";
+    picked.add(name);
+    saveBtn.disabled = false;
+    renderList();
+  };
+
+  document.getElementById("mm-fetch").onclick = async () => {
+    status("获取中…");
+    try {
+      const result = await api("/auth/models/list-remote", { method: "POST", body: JSON.stringify({
+        family, alias, uri: row.uriRaw, model: row.modelRaw,
+      }) });
+      if (!result.ok) { status(result.error || "获取失败"); return; }
+      models = result.models;
+      if (result.current && models.includes(result.current)) picked.add(result.current);
+      saveBtn.disabled = picked.size === 0;
+      status(`拿到 ${models.length} 个模型`);
+      renderList();
+    } catch (error) { status(`获取失败：${error.message}`); }
+  };
+
+  document.getElementById("mm-select-all").onclick = () => {
+    models.forEach((name) => picked.add(name));
+    saveBtn.disabled = picked.size === 0;
+    renderList();
+  };
+  document.getElementById("mm-select-none").onclick = () => {
+    models.forEach((name) => { if (picked.has(name)) picked.delete(name); else picked.add(name); });
+    saveBtn.disabled = picked.size === 0;
+    renderList();
+  };
+
+  document.getElementById("mm-test-all").onclick = async () => {
+    if (!picked.size) { status("先勾选要测试的模型"); return; }
+    const names = [...picked];
+    document.getElementById("mm-test-result").textContent = `正在测试 ${names.length} 个模型…`;
+    let online = 0;
+    for (const name of names) {
+      try {
+        const result = await api("/auth/models/probe-model", { method: "POST", body: JSON.stringify({
+          family, alias, uri: row.uriRaw, model: name,
+        }) });
+        probes.set(name, result);
+        if (result.status === "online") online++;
+      } catch (error) {
+        probes.set(name, { status: "offline", detail: error.message });
+      }
+      renderList();
+    }
+    document.getElementById("mm-test-result").textContent = `测试完成：${online}/${names.length} 可连接`;
+  };
+
+  saveBtn.onclick = async () => {
+    if (!picked.size) return;
+    document.getElementById("mm-save-status").textContent = "保存中…";
+    try {
+      const result = await api("/auth/models/save-multi", { method: "POST", body: JSON.stringify({
+        agent: state.agent, models: [...picked], groupBase: alias,
+      }) });
+      document.getElementById("mm-save-status").textContent = "";
+      overlay.remove();
+      if (result.mode === "multi") {
+        alert(`已添加 ${result.saved.length} 个模型并启用${result.selected ? `，当前对话模型已切到 ${result.selected}` : ""}`);
+      } else {
+        alert(`已切换到 ${result.value}`);
+      }
+      onSaved && onSaved();
+    } catch (error) {
+      document.getElementById("mm-save-status").textContent = `保存失败：${error.message}`;
+    }
+  };
+}
+
+// 新建分组弹窗：成员来自各供应商旗下已登记的模型，每行显示「供应商名 · 模型名」。
+function openGroupOverlay(allModels, groups, onSaved) {
+  document.getElementById("group-overlay")?.remove();
+  const overlay = document.createElement("div");
+  overlay.className = "msg-full-overlay";
+  overlay.id = "group-overlay";
+  const picked = new Set();
+  overlay.innerHTML = `
+    <div class="msg-full" style="max-width:560px">
+      <div class="msg-full-head"><span>新建分组</span><button class="btn" id="go-close">关闭</button></div>
+      <div class="msg-full-body" style="white-space:normal">
+        <div class="field"><label for="go-name">分组名（英文/数字/短横线）</label><input id="go-name" placeholder="例如 my-fallback"></div>
+        <div class="field"><label for="go-routing">切换策略</label><select id="go-routing">
+          <option value="order">order：按勾选顺序，前一个失败换下一个</option>
+          <option value="fast">fast：谁响应快用谁</option>
+          <option value="free">free：优先免费额度</option>
+          <option value="cheap">cheap：优先便宜</option>
+        </select></div>
+        <div class="muted" style="margin-top:8px">成员模型（按切换顺序勾选，至少 2 个）</div>
+        <div class="list" id="go-list" style="margin-top:6px;max-height:46vh;overflow:auto">
+          ${allModels.map((m) => `
+            <label class="row"><input type="checkbox" data-go-member="${escapeHtml(m.value)}"><div class="grow"><div>${escapeHtml(m.providerName)} · ${escapeHtml(m.model)}</div><div class="muted">${escapeHtml(m.value)}</div></div></label>`).join("") || `<div class="empty">还没有可用模型，先在供应商的「模型」弹窗里添加</div>`}
+        </div>
+        <div class="muted" style="margin-top:8px">已有分组：${groups.length ? groups.map((g) => escapeHtml(g.name || g.id)).join("、") : "无"}</div>
+        <button class="btn primary" id="go-save" style="margin-top:12px">创建分组</button>
+        <span class="muted" id="go-status"></span>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  document.getElementById("go-close").onclick = () => overlay.remove();
+  overlay.onclick = (event) => { if (event.target === overlay) overlay.remove(); };
+  overlay.querySelectorAll("[data-go-member]").forEach((cb) => {
+    cb.onchange = () => { if (cb.checked) picked.add(cb.dataset.goMember); else picked.delete(cb.dataset.goMember); };
+  });
+  document.getElementById("go-save").onclick = async () => {
+    const members = [...picked];
+    if (members.length < 2) { document.getElementById("go-status").textContent = "至少勾选 2 个成员模型"; return; }
+    document.getElementById("go-status").textContent = "创建中…";
+    try {
+      await api("/auth/models/group", { method: "POST", body: JSON.stringify({
+        name: document.getElementById("go-name").value.trim(),
+        models: members.join(","),
+        routing: document.getElementById("go-routing").value,
+      }) });
+      overlay.remove();
+      onSaved && onSaved();
+    } catch (error) { document.getElementById("go-status").textContent = `失败：${error.message}`; }
+  };
+}
+
 async function renderModelsTab() {
   const box = document.getElementById("setting-content");
   if (!box) return;
@@ -3735,47 +3953,73 @@ async function renderModelsTab() {
       kind: "group",
     })),
   ];
-  const pickList = pickRows.map((row) => `
+  // 供应商制：同 family 且同接口地址的自定义模型归到同一家供应商。
+  // 供应商名优先取「只填了地址还没选模型」的那个别名（添加供应商时创建的占位条目）。
+  const providers = new Map();
+  for (const m of custom) {
+    const [pFamily, pAlias] = String(m.value || "").split(".");
+    const pKey = `${pFamily}|${m.uri || ""}`;
+    if (!providers.has(pKey)) providers.set(pKey, { ref: m.value, name: pAlias, family: pFamily, models: [], reach: m.reach || "unknown", uri: m.uri || "", reachDetail: m.reachDetail || "" });
+    const provider = providers.get(pKey);
+    if (m.model && m.model !== "PLACEHOLDER__PENDING") {
+      provider.models.push({ value: m.value, model: m.model, label: m.label, checked: m.checked, current: m.current });
+    } else {
+      // 占位条目就是供应商本尊，引用和名字以它为准
+      provider.ref = m.value;
+      provider.name = pAlias;
+    }
+    if (m.reach && m.reach !== "unknown") { provider.reach = m.reach; provider.reachDetail = m.reachDetail || ""; }
+  }
+  const providerRows = [...providers.values()].map((provider) => ({
+    ...provider,
+    checked: provider.models.some((m) => m.checked) || (provider.models.length === 0 && isChecked(provider.ref, false)),
+    current: provider.models.some((m) => m.current) || (provider.models.length === 0 && provider.ref === current),
+  }));
+  const providerList = providerRows.map((provider) => `
     <label class="row pick-row">
-      <input type="checkbox" data-toggle-model="${escapeHtml(row.value)}" ${row.checked ? "checked" : ""}>
+      <input type="checkbox" data-toggle-provider="${escapeHtml(provider.ref)}" ${provider.checked ? "checked" : ""}>
       <div class="grow">
-        <div>${row.kind === "custom" ? `${reachBadge(row.reach)} ` : ""}${escapeHtml(row.title)} ${row.current ? `<span class="tag on">当前</span>` : ""}</div>
-        <div class="muted">${escapeHtml(row.detail)}</div>
-        <div class="muted reach-info" data-reach-info="${escapeHtml(row.value)}">${row.kind === "custom"
-          ? (row.reach === "online" ? "接口可连接" : row.reach === "needkey" ? "地址可连接，但未设置 API Key" : row.reach === "offline" ? `连不上${row.reachDetail ? `：${escapeHtml(row.reachDetail)}` : "，检查地址或服务是否启动"}` : "")
-          : ""}</div>
+        <div>${reachBadge(provider.reach)} <strong>${escapeHtml(provider.name)}</strong> <span class="muted">（${escapeHtml(provider.family)}）</span>${provider.current ? `<span class="tag on">当前</span>` : ""}</div>
+        <div class="muted">${escapeHtml(provider.uri || "未设地址")} · ${provider.models.length ? `${provider.models.length} 个模型` : "还没选模型，点「模型」获取"}</div>
+        <div class="muted reach-info">${provider.reach === "online" ? "接口可连接" : provider.reach === "needkey" ? "地址可连接，但未设置 API Key" : provider.reach === "offline" ? `连不上${provider.reachDetail ? `：${escapeHtml(provider.reachDetail)}` : ""}` : ""}</div>
       </div>
-      ${row.kind === "custom" ? `<div class="row-actions">
-        <button class="btn" type="button" data-test-model="${escapeHtml(row.value)}">测试</button>
-        <button class="btn" type="button" data-edit-model="${escapeHtml(row.value)}" data-model="${escapeHtml(row.modelRaw || "")}" data-uri="${escapeHtml(row.uriRaw || "")}">编辑</button>
-        <button class="btn danger" type="button" data-remove-model="${escapeHtml(row.value)}">删除</button>
-      </div>` : ""}
-    </label>`).join("") || `<div class="empty">还没有可勾选的模型，先在 magpie 里配置，或添加自定义模型</div>`;
+      <div class="row-actions">
+        <button class="btn" type="button" data-manage-model="${escapeHtml(provider.ref)}" data-model="${escapeHtml(provider.models[0]?.model || "")}" data-uri="${escapeHtml(provider.uri || "")}">模型</button>
+        <button class="btn" type="button" data-edit-model="${escapeHtml(provider.ref)}" data-model="${escapeHtml(provider.models[0]?.model || "")}" data-uri="${escapeHtml(provider.uri || "")}">编辑</button>
+        <button class="btn danger" type="button" data-remove-model="${escapeHtml(provider.ref)}">删除</button>
+      </div>
+    </label>`).join("") || `<div class="empty">还没有模型供应商，先在上面添加</div>`;
+  const groupList = groups.map((g) => `
+    <label class="row pick-row">
+      <input type="checkbox" data-toggle-model="${escapeHtml(g.provider)}" ${g.checked ? "checked" : ""}>
+      <div class="grow">
+        <div>${escapeHtml(g.name || g.id)} <span class="muted">（路由组）</span>${g.provider === current ? `<span class="tag on">当前</span>` : ""}</div>
+        <div class="muted">${escapeHtml([g.models || "", g.routing || "order"].filter(Boolean).join(" · "))}</div>
+      </div>
+    </label>`).join("") || "";
   box.innerHTML = `
     <div class="card">
-      <div class="card-title">添加自定义模型</div>
-      <div class="muted">本地模型或单独 API。添加后出现在下方勾选列表里。</div>
+      <div class="card-title">添加模型供应商</div>
+      <div class="muted">填服务商的接口地址和 Key。添加后点它的「模型」按钮拉取模型列表，勾选启用。</div>
       <form id="custom-model-form" style="margin-top:12px">
         <div class="field"><label for="cm-family">类型</label><select id="cm-family">
           <option value="openai">OpenAI 兼容（本地/第三方）</option>
           <option value="anthropic">Anthropic 兼容</option>
           <option value="ollama">Ollama</option>
         </select></div>
-        <div class="field"><label for="cm-alias">别名（小写字母/数字/下划线）</label><input id="cm-alias" placeholder="例如 qwen_local" required></div>
-        <div class="field"><label for="cm-model">模型名</label><input id="cm-model" placeholder="例如 qwen2.5:14b 或 gpt-4o-mini" required></div>
-        <div class="field"><label for="cm-uri">接口地址（填服务商给的 Base URL 或完整地址都行）</label><input id="cm-uri" placeholder="https://api.example.com/v1" required></div>
-        <div class="muted" style="margin-top:-6px">填 <code>https://xxx/v1</code> 即可。Chat Completions 和 Responses 协议会自动识别，不用手写 127.0.0.1 代理地址。</div>
+        <div class="field"><label for="cm-alias">供应商名（小写字母/数字/下划线）</label><input id="cm-alias" placeholder="例如 myapi" required></div>
+        <div class="field"><label for="cm-uri">接口地址（填服务商给的 Base URL）</label><input id="cm-uri" placeholder="https://api.example.com/v1" required></div>
+        <div class="muted" style="margin-top:-6px">填 <code>https://xxx/v1</code> 即可。Chat Completions 和 Responses 协议会自动识别。</div>
         <div class="field"><label for="cm-key">API Key（可选，保存后不回显）</label><input id="cm-key" type="password" placeholder="本地模型可留空"></div>
-        <button class="btn primary" type="submit">添加模型</button>
+        <button class="btn primary" type="submit">添加供应商</button>
         <span class="muted" id="cm-status"></span>
       </form>
     </div>
     <div class="card" id="edit-model-card" style="margin-top:14px;display:none">
-      <div class="card-title">编辑自定义模型 <code id="em-ref"></code></div>
-      <div class="muted">类型和别名不允许修改。API Key 留空表示保持原值。</div>
+      <div class="card-title">编辑供应商 <code id="em-ref"></code></div>
+      <div class="muted">名称和类型不允许修改。API Key 留空表示保持原值。模型在「模型」弹窗里管理。</div>
       <form id="edit-model-form" style="margin-top:12px">
-        <div class="field"><label>类型 / 别名</label><input id="em-family" disabled></div>
-        <div class="field"><label for="em-model">模型名</label><input id="em-model" required></div>
+        <div class="field"><label>名称 / 类型</label><input id="em-family" disabled></div>
         <div class="field"><label for="em-uri">接口地址（Base URL 或完整地址）</label><input id="em-uri" placeholder="https://api.example.com/v1" required></div>
         <div class="field"><label for="em-key">API Key（留空保持原值）</label><input id="em-key" type="password" placeholder="留空则不修改"></div>
         <button class="btn primary" type="submit">保存修改</button>
@@ -3784,9 +4028,13 @@ async function renderModelsTab() {
       </form>
     </div>
     <div class="card" style="margin-top:14px">
-      <div class="card-title">勾选模型</div>
-      <div class="muted">勾选的自定义模型和 magpie 路由组才会出现在对话页的模型切换器里。路由组在 magpie 里管理。</div>
-      <div class="list pick-list" style="margin-top:14px">${pickList}</div>
+      <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
+        <span>模型供应商</span>
+        <button class="btn" type="button" id="open-group-overlay">新建分组</button>
+      </div>
+      <div class="muted">勾选=启用这家供应商的模型（出现在对话页切换器），取消勾选=旗下模型全部禁用。点「模型」管理旗下模型列表。</div>
+      <div class="list pick-list" style="margin-top:14px">${providerList}</div>
+      ${groupList ? `<div class="muted" style="margin-top:16px">路由组</div><div class="list pick-list" style="margin-top:8px">${groupList}</div>` : ""}
       <div class="muted" style="margin-top:10px">当前对话模型：<code>${escapeHtml(current || "-")}</code></div>
     </div>`;
   const setStatus = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
@@ -3794,10 +4042,11 @@ async function renderModelsTab() {
     event.preventDefault();
     setStatus("cm-status", "保存中…");
     try {
-      await api("/auth/models/custom", { method: "POST", body: JSON.stringify({
+      // 占位模型名：供应商制下模型从弹窗「获取模型」勾选，这里只登记供应商本身
+      const result = await api("/auth/models/custom", { method: "POST", body: JSON.stringify({
         family: document.getElementById("cm-family").value.trim(),
         alias: document.getElementById("cm-alias").value.trim(),
-        model: document.getElementById("cm-model").value.trim(),
+        model: "PLACEHOLDER__PENDING",
         uri: document.getElementById("cm-uri").value.trim(),
         apiKey: document.getElementById("cm-key").value,
       }) });
@@ -3805,8 +4054,45 @@ async function renderModelsTab() {
       state.settingsLoaded = true;
       state.settingsAgent = state.agent;
       await renderModelsTab();
+      // 新供应商没有任何可用模型时自动把当前对话模型切过去，客户开箱不踩 openai.default 缺 Key
+      const current = state.modelProvider;
+      if (current === "openai.default" || current === "anthropic.default" || !current) {
+        await api("/auth/models/select", { method: "POST", body: JSON.stringify({ value: result.value, agent: state.agent }) }).catch(() => {});
+        await loadChatSettings();
+      }
+      setStatus("cm-status", "");
     } catch (error) { setStatus("cm-status", `失败：${error.message}`); }
   };
+  document.getElementById("open-group-overlay").onclick = () => {
+    const allModels = [...providers.values()].flatMap((provider) => provider.models.map((m) => ({ ...m, providerName: provider.name })));
+    openGroupOverlay(allModels, groups, async () => { await loadChatSettings(); await renderModelsTab(); });
+  };
+  // 供应商勾选 = 启停旗下全部模型：勾上把每个成员 ref 加进勾选清单，取消就整批移除
+  document.querySelectorAll("[data-toggle-provider]").forEach((checkbox) => {
+    checkbox.onchange = async () => {
+      checkbox.disabled = true;
+      const provider = providers.get(checkbox.dataset.toggleProvider);
+      const memberRefs = (provider?.models || []).map((m) => m.value);
+      try {
+        const prefs = await api("/auth/models/status?agent=" + encodeURIComponent(state.agent));
+        const checked = new Set(prefs.checked || []);
+        if (checkbox.checked) memberRefs.forEach((ref) => checked.add(ref));
+        else memberRefs.forEach((ref) => checked.delete(ref));
+        // 没有成员模型的供应商本身也记进勾选清单，代表「这家供应商启用」
+        if (checkbox.checked) checked.add(checkbox.dataset.toggleProvider);
+        else checked.delete(checkbox.dataset.toggleProvider);
+        await api("/auth/models/toggle-batch", { method: "POST", body: JSON.stringify({
+          agent: state.agent, checked: [...checked],
+        }) });
+        await loadChatSettings();
+      } catch (error) {
+        checkbox.checked = !checkbox.checked;
+        alert(`保存勾选失败：${error.message}`);
+      } finally {
+        checkbox.disabled = false;
+      }
+    };
+  });
   document.querySelectorAll("[data-toggle-model]").forEach((checkbox) => {
     checkbox.onchange = async () => {
       checkbox.disabled = true;
@@ -3823,44 +4109,13 @@ async function renderModelsTab() {
       }
     };
   });
-  document.querySelectorAll("[data-test-model]").forEach((button) => {
-    button.onclick = async (event) => {
+  document.querySelectorAll("[data-manage-model]").forEach((button) => {
+    button.onclick = (event) => {
       event.preventDefault();
-      const value = button.dataset.testModel;
+      const value = button.dataset.manageModel;
       const row = pickRows.find((item) => item.value === value);
       if (!row) return;
-      const info = document.querySelector(`[data-reach-info="${CSS.escape(value)}"]`);
-      const badge = button.closest(".pick-row")?.querySelector(".reach");
-      const [family, alias] = value.split(".");
-      button.disabled = true;
-      if (badge) { badge.className = "reach unk"; badge.title = "检测中"; }
-      if (info) info.textContent = "检测中…";
-      try {
-        const result = await api("/auth/models/probe", { method: "POST", body: JSON.stringify({
-          family, alias, uri: row.uriRaw, model: row.modelRaw,
-        }) });
-        if (badge) {
-          badge.className = `reach ${result.status === "online" ? "on" : result.status === "offline" ? "off" : result.status === "needkey" ? "warn" : "unk"}`;
-          badge.title = result.status === "online" ? "接口可连接" : result.status === "offline" ? "接口连不上或 Key 无效" : result.status === "needkey" ? "地址可连接，但未设置 API Key" : "未检测";
-        }
-        if (info) {
-          info.textContent = result.status === "online"
-            ? `可连接${result.reachable ? ` · 服务报告模型 ${result.reachable}` : ""}`
-            : result.status === "needkey"
-              ? "地址可连接，但未设置 API Key"
-              : result.status === "offline"
-                ? `连不上${result.detail ? `：${result.detail}` : "，检查地址或服务是否启动"}`
-                : "未检测";
-        }
-        row.reach = result.status;
-        row.reachName = result.reachable || "";
-        row.reachDetail = result.detail || "";
-      } catch (error) {
-        if (info) info.textContent = `检测失败：${error.message}`;
-        if (badge) { badge.className = "reach unk"; }
-      } finally {
-        button.disabled = false;
-      }
+      openModelManageOverlay(value, row, () => { loadChatSettings(); renderModelsTab(); });
     };
   });
   let editingRef = "";
@@ -3874,12 +4129,11 @@ async function renderModelsTab() {
       card.style.display = "";
       document.getElementById("em-ref").textContent = value;
       document.getElementById("em-family").value = `${family} / ${alias}`;
-      document.getElementById("em-model").value = button.dataset.model || "";
       document.getElementById("em-uri").value = button.dataset.uri || "";
       document.getElementById("em-key").value = "";
       setStatus("em-status", "");
       card.scrollIntoView({ behavior: "smooth", block: "nearest" });
-      document.getElementById("em-model").focus();
+      document.getElementById("em-uri").focus();
     };
   });
   const editForm = document.getElementById("edit-model-form");
@@ -3892,7 +4146,7 @@ async function renderModelsTab() {
       try {
         await api("/auth/models/custom", { method: "POST", body: JSON.stringify({
           family, alias, existing: editingRef, update: true,
-          model: document.getElementById("em-model").value.trim(),
+          model: "PLACEHOLDER__PENDING",
           uri: document.getElementById("em-uri").value.trim(),
           apiKey: document.getElementById("em-key").value,
         }) });

@@ -236,6 +236,9 @@ function postUpstreamOnce(requestPath, headers, body, method) {
     if (body && !Object.keys(requestHeaders).some((name) => name.toLowerCase() === "content-type")) {
       requestHeaders["content-type"] = "application/json";
     }
+    // 显式声明长度：不设的话 Node 走 chunked 编码，部分上游实现读不到请求体，
+    // 写配置类请求会静默丢 body（返回 2xx 但什么都没写）。
+    if (body) requestHeaders["content-length"] = String(Buffer.byteLength(body));
     const upstream = http.request({
       hostname: UPSTREAM_HOST,
       port: UPSTREAM_PORT,
@@ -874,7 +877,17 @@ async function readConfigList(listPath, headers) {
   );
   if (cur.status >= 400) throw new Error(`读取 ${listPath} 失败（HTTP ${cur.status}）`);
   const body = cur.data && typeof cur.data === "object" ? cur.data : {};
-  const raw = body.value ?? body.data ?? [];
+  let raw = body.value ?? body.data ?? [];
+  // 内核把 string-array 类型序列化成 JSON 字符串返回（如 "[\"a\",\"b\"]"）。
+  // 直接当数组判断会读成空列表，后续整表写入就会抹掉机器上已有的条目。
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return [];
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Array.isArray(parsed)) raw = parsed;
+    } catch {}
+  }
   return Array.isArray(raw) ? raw.map(String) : [];
 }
 
@@ -1811,6 +1824,30 @@ async function handleChatSetting(req, res) {
   }
 }
 
+// 当前对话模型是否真的可用：引用要存在，且要么带 api_key 要么是本地地址
+// （127.0.0.1/localhost/内网 IP 不需要 Key）。用来判断要不要自动切走。
+async function providerHasConfig(ref, headers) {
+  const match = String(ref || "").match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
+  if (!match) return false;
+  const [, family, alias] = match;
+  try {
+    const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+    const prefix = `providers.models.${family}.${alias}.`;
+    let hasUri = false;
+    let hasKey = false;
+    for (const entry of (list.data && list.data.entries) || []) {
+      if (!entry || !entry.populated) continue;
+      if (entry.path === `${prefix}uri`) hasUri = Boolean(String(entry.value || ""));
+      if (entry.path === `${prefix}api_key`) hasKey = true;
+    }
+    if (!hasUri) return false;
+    if (hasKey) return true;
+    const key = getModelKey(ref);
+    if (key) return true;
+    return /^(https?:\/\/)(127\.0\.0\.1|localhost|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(String(list.data?.entries?.find((e) => e.path === `${prefix}uri`)?.value || ""));
+  } catch { return false; }
+}
+
 async function handleModelsApi(req, res, action) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
@@ -1921,6 +1958,8 @@ async function handleModelsApi(req, res, action) {
         return sendJson(res, 400, { error: "缺少原始模型引用" });
       }
       if (!model) return sendJson(res, 400, { error: "请填写模型名" });
+      // 供应商制：添加供应商时还没有模型名，落一个占位值，弹窗「获取模型」勾选后覆盖。
+      const isProviderPlaceholder = model === "PLACEHOLDER__PENDING";
       if (!/^https?:\/\//i.test(uri)) return sendJson(res, 400, { error: "接口地址必须是 http:// 或 https://" });
       const prefix = `providers.models.${family}.${alias}`;
       const ref = `${family}.${alias}`;
@@ -1936,7 +1975,7 @@ async function handleModelsApi(req, res, action) {
       if (family === "openai" && effectiveKey) {
         wireApi = await detectWireApi(baseUri, effectiveKey).catch(() => "");
       }
-      const writes = [[`${prefix}.model`, model], [`${prefix}.uri`, baseUri]];
+      const writes = [[`${prefix}.model`, isProviderPlaceholder ? "" : model], [`${prefix}.uri`, baseUri]];
       if (apiKey) writes.push([`${prefix}.api_key`, apiKey]);
       if (wireApi) writes.push([`${prefix}.wire_api`, wireApi]);
       for (const [path, value] of writes) {
@@ -1977,8 +2016,38 @@ async function handleModelsApi(req, res, action) {
       if (!/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,63}$/.test(name)) return sendJson(res, 400, { error: "组名只能用英文、数字、空格、点、下划线或短横线" });
       if (!models) return sendJson(res, 400, { error: "请填写成员模型" });
       if (!["order", "free", "cheap", "fast", "drain", "weight"].includes(routing)) return sendJson(res, 400, { error: "路由策略无效" });
+      // 成员若是自定义模型（family.alias），先同步登记成 magpie provider（同地址同 Key，
+      // 只暴露这一个模型），magpie 才能引用它建组。已有同名 provider 就覆盖（add 语义=替换）。
+      const refs = models.split(",").map((m) => m.trim()).filter(Boolean);
+      const magpieRefs = [];
+      for (const ref of refs) {
+        if (!/^[a-z]+\.[A-Za-z0-9_-]+$/.test(ref)) { magpieRefs.push(ref); continue; } // 直接写 magpie 的 provider/model
+        const [mFamily, mAlias] = ref.split(".");
+        if (mAlias === "default" || mAlias.startsWith("agent_")) { magpieRefs.push(ref); continue; }
+        const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET").catch(() => ({ data: {} }));
+        const prefix = `providers.models.${mFamily}.${mAlias}.`;
+        let mUri = "";
+        let mModel = "";
+        for (const entry of (list.data && list.data.entries) || []) {
+          if (!entry || !entry.populated) continue;
+          if (entry.path === `${prefix}uri`) mUri = String(entry.value || "");
+          if (entry.path === `${prefix}model`) mModel = String(entry.value || "");
+        }
+        if (!mUri || !mModel) return sendJson(res, 400, { error: `模型 ${ref} 缺接口地址或模型名，先补全再建组` });
+        const provId = `zc_${mFamily}_${mAlias}`.replace(/-/g, "_").slice(0, 60);
+        const kv = [`url=${mUri.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`, `models=${mModel}`];
+        const key = getModelKey(ref);
+        if (key) kv.push(`key=${key}`);
+        try {
+          await runMagpie(["provider", "add", provId, ...kv]);
+        } catch (error) {
+          return sendJson(res, 500, { error: `登记 magpie provider 失败：${String(error.message || "").slice(0, 300)}` });
+        }
+        magpieRefs.push(`${provId}/${mModel}`);
+      }
+      const magpieModels = magpieRefs.join(",");
       try {
-        const result = await runMagpie(["group", "add", name, `models=${models}`, `routing=${routing}`]);
+        const result = await runMagpie(["group", "add", name, `models=${magpieModels}`, `routing=${routing}`]);
         const message = [result.stdout, result.stderr].join(" ").trim();
         if (/unknown model|magpie knows no model/i.test(message)) return sendJson(res, 400, { error: "magpie 里还没有这些模型，请先在 magpie 添加 provider 或改用已存在的模型名" });
         if (message && !/added|created|group/i.test(message)) return sendJson(res, 400, { error: message.slice(0, 500) });
@@ -2001,8 +2070,8 @@ async function handleModelsApi(req, res, action) {
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true });
     }
-    if (action === "probe" && req.method === "POST") {
-      // 只探用户已加的自定义模型，不探 magpie 内部协议。
+    if ((action === "probe" || action === "probe-model") && req.method === "POST") {
+      // probe：探已保存模型当前配置；probe-model：弹窗里按指定模型名探（获取列表后逐个测）。
       const body = await readJson(req);
       const family = String(body.family || "").trim().toLowerCase();
       if (!validFamily(family)) return sendJson(res, 400, { error: "无效的模型类型" });
@@ -2031,6 +2100,125 @@ async function handleModelsApi(req, res, action) {
         model, detail: detail,
       });
     }
+    if (action === "save-multi" && req.method === "POST") {
+      // 弹窗多选保存：不建组。勾了哪些模型就全部登记成独立自定义模型
+      // （<源别名>_<模型名>，共用同一 API 地址/Key），并全部勾选启用，
+      // 前台切换器里出现多个模型。分组由用户在设置页单独建（group 接口）。
+      const body = await readJson(req);
+      const agentName = String(body.agent || "simple_agent");
+      if (!validAlias(agentName)) return sendJson(res, 400, { error: "无效的 agent 名称" });
+      const sourceAlias = String(body.groupBase || "").replace(/[^a-z0-9_-]/gi, "").slice(0, 24);
+      const picks = [...new Set((Array.isArray(body.models) ? body.models : []).map((m) => String(m).trim()).filter(Boolean))];
+      if (!picks.length) return sendJson(res, 400, { error: "请至少勾选一个模型" });
+      if (picks.length > 30) return sendJson(res, 400, { error: "一次最多选 30 个模型" });
+      for (const name of picks) {
+        if (!/^[\x20-\x7e]{1,120}$/.test(name)) return sendJson(res, 400, { error: `模型名包含非法字符：${name.slice(0, 40)}` });
+      }
+      // 源模型的真实地址/协议（成员模型共用同一 API）
+      const srcFamily = String(body.family || "").trim().toLowerCase();
+      const srcAlias = String(body.alias || "").trim();
+      if (!validFamily(srcFamily) || !validAlias(srcAlias)) return sendJson(res, 400, { error: "无效的源模型" });
+      const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+      if (list.status >= 300) return sendJson(res, list.status, list.data || { error: "读取配置失败" });
+      const fields = { uri: "", wireApi: "" };
+      const srcPrefix = `providers.models.${srcFamily}.${srcAlias}.`;
+      for (const entry of (list.data && list.data.entries) || []) {
+        if (!entry || !entry.populated) continue;
+        if (entry.path === `${srcPrefix}uri`) fields.uri = String(entry.value || "");
+        if (entry.path === `${srcPrefix}wire_api`) fields.wireApi = String(entry.value || "");
+      }
+      if (!/^https?:\/\//i.test(fields.uri)) return sendJson(res, 400, { error: "源模型没有有效的接口地址" });
+      const srcKey = getModelKey(`${srcFamily}.${srcAlias}`);
+      const saved = [];
+      for (const name of picks) {
+        // 成员别名：源别名_模型名（模型名压成合法字符），已存在就跳过（幂等，重复保存不报错）
+        const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40) || "model";
+        const memberAlias = `${srcAlias}_${slug}`.slice(0, 60);
+        if (!validAlias(memberAlias) || memberAlias === "default" || memberAlias.startsWith("agent_")) continue;
+        const ref = `${srcFamily}.${memberAlias}`;
+        const prefix = `providers.models.${srcFamily}.${memberAlias}`;
+        const writes = [
+          [`${prefix}.model`, name],
+          [`${prefix}.uri`, fields.uri],
+        ];
+        if (fields.wireApi) writes.push([`${prefix}.wire_api`, fields.wireApi]);
+        let bad = false;
+        for (const [path, value] of writes) {
+          const r = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
+          if (r.status < 200 || r.status >= 300) { bad = true; break; }
+        }
+        if (bad) continue;
+        if (srcKey) setModelKey(ref, srcKey);
+        saved.push(ref);
+      }
+      if (!saved.length) return sendJson(res, 500, { error: "保存成员模型失败，请检查配置" });
+      // 全部加入勾选 = 启用（前台切换器可见；用户可随后用勾选框禁用）
+      const prefs = loadModelPrefs();
+      const checkedSet = new Set(agentChecked(prefs, agentName));
+      for (const ref of saved) checkedSet.add(ref);
+      setAgentChecked(prefs, agentName, [...checkedSet]);
+      saveModelPrefs(prefs);
+      // 新加了可用模型就把当前对话模型切过去，避免客户机停在没配 Key 的
+      // openai.default 上报「未配置凭据」。
+      const currentResult = await postUpstream(`/api/config/prop?path=${encodeURIComponent(`agents.${agentName}.model_provider`)}`, headers, "", "GET").catch(() => ({ data: {} }));
+      const currentProvider = String(currentResult.data?.value ?? currentResult.data?.data ?? "");
+      const currentHasConfig = currentProvider && currentProvider !== "openai.default" && currentProvider !== "anthropic.default"
+        ? await providerHasConfig(currentProvider, headers)
+        : false;
+      if (!currentHasConfig) {
+        const select = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: saved[0] }), "PUT");
+        if (select.status < 200 || select.status >= 300) return sendJson(res, select.status, select.data || { error: "切换当前模型失败" });
+      }
+      const reload = await postUpstream("/admin/reload", headers, "");
+      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
+      return sendJson(res, 200, { ok: true, mode: "multi", saved, selected: currentHasConfig ? currentProvider : saved[0] });
+    }
+    if (action === "list-remote" && req.method === "POST") {
+      // 拉服务商的模型列表（GET /v1/models），供弹窗「获取模型」。
+      const body = await readJson(req);
+      const family = String(body.family || "").trim().toLowerCase();
+      const alias = String(body.alias || "").trim();
+      let uri = String(body.uri || "").trim();
+      let model = String(body.model || "").trim();
+      let wireApi = "";
+      if (validFamily(family) && validAlias(alias) && alias !== "default" && !alias.startsWith("agent_")) {
+        // 已保存的模型从配置补真实地址/协议，避免弹窗探错地方。
+        try {
+          const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+          const prefix = `providers.models.${family}.${alias}.`;
+          for (const entry of (list.data && list.data.entries) || []) {
+            if (!entry || !entry.populated) continue;
+            if (entry.path === `${prefix}uri` && !uri) uri = String(entry.value || "");
+            if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");
+            if (entry.path === `${prefix}wire_api`) wireApi = String(entry.value || "");
+          }
+        } catch {}
+      }
+      if (!/^https?:\/\//i.test(uri)) return sendJson(res, 400, { error: "请先填接口地址（http:// 或 https://）" });
+      const base = normalizeBase(uri);
+      const key = validFamily(family) && validAlias(alias) ? getModelKey(`${family}.${alias}`) : (String(body.apiKey || "") || undefined);
+      const auth = "Bearer " + (key || process.env.ZEROCLAW_PROBE_KEY || "local");
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const r = await fetch(modelsUrl(base), { signal: controller.signal, headers: { authorization: auth } }).catch(() => null);
+        if (!r) return sendJson(res, 200, { ok: false, error: "地址不可达（域名解析失败或网络不通）" });
+        const text = await r.text().catch(() => "");
+        if (r.status === 401 || r.status === 403) return sendJson(res, 200, { ok: false, error: "获取模型列表被拒（HTTP " + r.status + "）。该站点可能不开放 /models，直接手填模型名后用测试验证。" });
+        if (r.status < 200 || r.status >= 300) return sendJson(res, 200, { ok: false, error: `HTTP ${r.status}：${text.slice(0, 160)}` });
+        let ids = [];
+        try {
+          const j = JSON.parse(text);
+          const arr = (j.data || j.models || []);
+          ids = arr.map((m) => String(m.id || m.name || m.model || "")).filter(Boolean);
+        } catch {}
+        ids = [...new Set(ids)];
+        if (!ids.length) return sendJson(res, 200, { ok: false, error: "地址通了，但列表为空或格式不认识。可直接手填模型名。" });
+        return sendJson(res, 200, { ok: true, models: ids, current: model });
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     if (action === "toggle" && req.method === "POST") {
       const body = await readJson(req);
       const value = String(body.value || "").trim();
@@ -2043,6 +2231,18 @@ async function handleModelsApi(req, res, action) {
       setAgentChecked(prefs, agentName, [...list]);
       saveModelPrefs(prefs);
       return sendJson(res, 200, { ok: true, checked: [...list] });
+    }
+    if (action === "toggle-batch" && req.method === "POST") {
+      // 供应商整体启停：前端算好整份勾选清单一次性写回。
+      const body = await readJson(req);
+      const agentName = String(body.agent || "simple_agent");
+      if (!validAlias(agentName)) return sendJson(res, 400, { error: "无效的 agent 名称" });
+      if (!Array.isArray(body.checked)) return sendJson(res, 400, { error: "checked 必须是数组" });
+      const list = body.checked.map((v) => String(v).trim()).filter((v) => /^[a-z]+\.[A-Za-z0-9_.-]+$/.test(v));
+      const prefs = loadModelPrefs();
+      setAgentChecked(prefs, agentName, [...new Set(list)]);
+      saveModelPrefs(prefs);
+      return sendJson(res, 200, { ok: true, checked: [...new Set(list)] });
     }
     if (action === "select" && req.method === "POST") {
       const body = await readJson(req);

@@ -105,7 +105,7 @@ archive = true
 bot_token = ""
 channel_ids = ["555566667777"]
 draft_update_interval_ms = 1000
-enabled = true
+enabled = false
 guild_ids = ["111122223333"]
 listen_to_bots = false
 mention_only = true
@@ -130,18 +130,10 @@ topic = "projects/zeroclaw-fixture/topics/inbox"
 [channels.imessage.default]
 enabled = false
 
-[channels.irc.default]
-channels = ["#zeroclaw"]
-enabled = false
-nickname = "zeroclaw"
-port = 6697
-server = "irc.example.org"
-username = ""
-
 [channels.lark.default]
 app_id = "cli_lark_v1"
 app_secret = ""
-enabled = true
+enabled = false
 encrypt_key = "lark-encrypt-key"
 mention_only = false
 receive_mode = "websocket"
@@ -152,7 +144,7 @@ verification_token = ""
 allowed_users = ["ou_feishu_admin"]
 app_id = "cli_feishu_v1"
 app_secret = ""
-enabled = true
+enabled = false
 encrypt_key = "feishu-encrypt-key"
 receive_mode = "websocket"
 use_feishu = true
@@ -168,7 +160,7 @@ access_token = ""
 allowed_rooms = ["!fixture-room:matrix.example.org"]
 device_id = "ZEROCLAW_FIXTURE"
 draft_update_interval_ms = 2000
-enabled = true
+enabled = false
 homeserver = "https://matrix.example.org"
 interrupt_on_new_message = false
 multi_message_delay_ms = 500
@@ -178,7 +170,7 @@ user_id = "@zeroclaw:matrix.example.org"
 [channels.mattermost.default]
 bot_token = ""
 channel_ids = ["mm-channel-abc"]
-enabled = true
+enabled = false
 interrupt_on_new_message = false
 mention_only = false
 url = "https://mattermost.example.com"
@@ -192,7 +184,7 @@ poll_interval_secs = 5
 [channels.mqtt.default]
 broker_url = "mqtt://broker.example.com:1883"
 client_id = "zeroclaw-fixture"
-enabled = true
+enabled = false
 keep_alive_secs = 30
 qos = 1
 topics = ["zeroclaw/sop/v1"]
@@ -230,7 +222,7 @@ app_token = ""
 bot_token = ""
 channel_ids = ["C0123456789"]
 draft_update_interval_ms = 1200
-enabled = true
+enabled = false
 interrupt_on_new_message = false
 mention_only = true
 stream_drafts = false
@@ -240,7 +232,7 @@ use_markdown_blocks = false
 ack_reactions = false
 bot_token = ""
 draft_update_interval_ms = 1000
-enabled = true
+enabled = false
 interrupt_on_new_message = false
 mention_only = false
 stream_mode = "partial"
@@ -256,7 +248,7 @@ enabled = false
 from_number = ""
 
 [channels.webhook.default]
-enabled = true
+enabled = false
 listen_path = "/webhook"
 port = 8080
 send_method = "POST"
@@ -316,7 +308,7 @@ reserve_percent = 10
 
 [cron.heartbeat_ping]
 command = "curl -fsS https://uptime.example.com/ping"
-enabled = true
+enabled = false
 job_type = "shell"
 
 [cron.heartbeat_ping.schedule]
@@ -324,7 +316,7 @@ every_ms = 60000
 kind = "every"
 
 [cron.morning_briefing]
-enabled = true
+enabled = false
 job_type = "agent"
 model = "gpt-4o-mini"
 name = "Morning briefing"
@@ -550,52 +542,52 @@ loop_ignore_tools = []
 [peer_groups.dingtalk_default]
 agents = ["complex_agent"]
 channel = "dingtalk"
-external_peers = ["staff-001"]
+external_peers = []
 
 [peer_groups.discord_default]
 agents = ["complex_agent"]
 channel = "discord"
-external_peers = ["222233334444"]
+external_peers = []
 
 [peer_groups.imessage_default]
 agents = ["complex_agent"]
 channel = "imessage"
-external_peers = ["+15551234567"]
+external_peers = []
 
 [peer_groups.irc_default]
 agents = ["complex_agent"]
 channel = "irc"
-external_peers = ["operator"]
+external_peers = []
 
 [peer_groups.lark_default]
 agents = ["complex_agent"]
 channel = "lark"
-external_peers = ["ou_admin"]
+external_peers = []
 
 [peer_groups.linq_default]
 agents = ["complex_agent"]
 channel = "linq"
-external_peers = ["+15555550104"]
+external_peers = []
 
 [peer_groups.matrix_default]
 agents = ["complex_agent"]
 channel = "matrix"
-external_peers = ["@operator:matrix.example.org"]
+external_peers = []
 
 [peer_groups.mattermost_default]
 agents = ["complex_agent"]
 channel = "mattermost"
-external_peers = ["mm-user-1"]
+external_peers = []
 
 [peer_groups.mochat_default]
 agents = ["complex_agent"]
 channel = "mochat"
-external_peers = ["mochat-user-1"]
+external_peers = []
 
 [peer_groups.nextcloud_talk_default]
 agents = ["complex_agent"]
 channel = "nextcloud_talk"
-external_peers = ["user1"]
+external_peers = []
 
 [peer_groups.qq_default]
 agents = ["complex_agent"]
@@ -605,35 +597,32 @@ external_peers = []
 [peer_groups.signal_default]
 agents = ["complex_agent"]
 channel = "signal"
-external_peers = ["+15555550101"]
+external_peers = []
 
 [peer_groups.slack_default]
 agents = ["complex_agent"]
 channel = "slack"
-external_peers = ["U9999999"]
+external_peers = []
 
 [peer_groups.telegram_default]
 agents = ["complex_agent"]
 channel = "telegram"
-external_peers = [
-    "@v1_admin",
-    "12345678",
-]
+external_peers = []
 
 [peer_groups.twitter_default]
 agents = ["complex_agent"]
 channel = "twitter"
-external_peers = ["twitter-user-1"]
+external_peers = []
 
 [peer_groups.wecom_default]
 agents = ["complex_agent"]
 channel = "wecom"
-external_peers = ["wecom-user-1"]
+external_peers = []
 
 [peer_groups.whatsapp_default]
 agents = ["complex_agent"]
 channel = "whatsapp"
-external_peers = ["+15555550102"]
+external_peers = []
 
 [peripherals]
 

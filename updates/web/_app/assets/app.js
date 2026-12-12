@@ -1807,12 +1807,29 @@ async function loadChatSettings() {
   const checked = Array.isArray(status.checked) ? status.checked : [];
   const checkedSet = new Set(checked);
   const options = new Map();
+  const dupSeen = new Map();
   for (const item of status.custom || []) {
     if (!item || !item.value) continue;
     const value = String(item.value);
     const model = String(item.model || "");
     if (!model || model === "default" || model === "custom") continue;
     if (checkedSet.size && !checkedSet.has(value) && value !== currentProvider) continue;
+    // 同一 model+uri 的重复登记（历史 save-multi 幂等修复前的遗留）只显示一条：
+    // 当前选中的别名优先，否则保留字典序最小的，避免下拉框出现多行同名模型。
+    const dupKey = `${model}|${item.uri || ""}`;
+    const existing = dupSeen.get(dupKey);
+    if (existing) {
+      const prefer = (value === currentProvider) !== (existing.value === currentProvider)
+        ? (value === currentProvider ? value : existing.value)
+        : (value < existing.value ? value : existing.value);
+      if (prefer !== existing.value) {
+        options.delete(existing.value);
+        dupSeen.set(dupKey, { value: prefer, uri: String(item.uri || ""), model });
+        options.set(prefer, { uri: String(item.uri || ""), model });
+      }
+      continue;
+    }
+    dupSeen.set(dupKey, { value, uri: String(item.uri || ""), model });
     options.set(value, { uri: String(item.uri || ""), model });
   }
   for (const group of status.groups || []) {

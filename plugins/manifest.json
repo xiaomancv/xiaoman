@@ -3,11 +3,35 @@
   "maintainer": "xiaomancv",
   "plugins": [
     {
-      "name": "qq-channel-demo.wasm",
-      "description": "QQ 渠道插件（演示占位，用于验证插件市场发现与安装流程）",
+      "name": "xiaoman-qq-channel-plugin",
+      "description": "QQ 机器人渠道：市场安装后扫码绑定即可收发消息（选装 WASM 插件）",
       "version": "0.1.0",
-      "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/wasm/qq-channel-demo.wasm",
-      "sha256": "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476"
+      "files": [
+        {
+          "path": "manifest.toml",
+          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/manifest.toml",
+          "sha256": "e8376969ef0ba516320b2b88fb99c9f515cdefd0574ad8976847e8dccff4f233"
+        },
+        {
+          "path": "xiaoman_qq_channel_plugin.wasm",
+          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/xiaoman_qq_channel_plugin.wasm",
+          "sha256": "c966e29540b1a612496eb6f89d16205ee7875a21bdb6c46b2427480a4d0ee3bd"
+        },
+        {
+          "path": "setup.js",
+          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.js",
+          "sha256": "d8d443e897b1c0a44217d292a9b3644d564d20b93226cfa0f98f8c4d351ba62d"
+        },
+        {
+          "path": "setup.json",
+          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.json",
+          "sha256": "cf9f516ce8aa2d87d457c0c10ab8005b844a82244c1fcfadf904bdb070d60e32"
+        }
+      ],
+      "install": {
+        "channelAlias": "qq",
+        "egress": "declared"
+      }
     }
   ]
 }

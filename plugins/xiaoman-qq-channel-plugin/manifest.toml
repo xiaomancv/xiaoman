@@ -1,0 +1,26 @@
+name = "xiaoman-qq-channel-plugin"
+version = "0.1.0"
+description = "QQ 机器人渠道插件（扫码绑定后收发消息）"
+wasm_path = "xiaoman_qq_channel_plugin.wasm"
+capabilities = ["channel"]
+permissions = ["config_read", "http_client", "websocket_client"]
+
+[config_schema]
+"$schema" = "https://json-schema.org/draft/2020-12/schema"
+type = "object"
+required = ["app_id", "app_secret", "allowed_openid"]
+additionalProperties = false
+
+[config_schema.properties.app_id]
+type = "string"
+minLength = 1
+
+[config_schema.properties.app_secret]
+type = "string"
+x-secret = true
+
+[config_schema.properties.allowed_openid]
+type = "string"
+
+[egress]
+hosts = ["bots.qq.com", "api.sgroup.qq.com", "*.sgroup.qq.com"]

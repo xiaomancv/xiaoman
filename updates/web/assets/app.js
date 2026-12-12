@@ -2953,85 +2953,69 @@ async function uploadAttachment(event) {
   }
 }
 
-async function loadQQChannel() {
-  const data = await api("/api/channels");
-  const list = Array.isArray(data?.channels) ? data.channels : [];
-  return list.find((channel) => channel.type === "qq" && channel.alias === "default") || null;
-}
-
-function qqStatus(channel) {
-  if (!channel) return { text: "未找到 qq.default", tone: "err" };
-  if (!channel.compiled) return { text: "本机二进制未编译 QQ 适配器", tone: "err" };
-  if (!channel.enabled) return { text: "已编译，未启用", tone: "warn" };
-  return { text: `已启用（健康度 ${channel.health || "unknown"}）`, tone: "ok" };
-}
-
-async function saveQQChannel(form) {
-  const appId = form.qqAppId.value.trim();
-  const secret = form.qqAppSecret.value.trim();
-  const enabled = form.qqEnabled.checked;
-  const ops = [];
-  if (appId) ops.push(["channels.qq.default.app_id", appId]);
-  if (secret) ops.push(["channels.qq.default.app_secret", secret]);
-  ops.push(["channels.qq.default.enabled", enabled]);
-  for (const [path, value] of ops) {
-    await api("/api/config/prop", { method: "PUT", body: JSON.stringify({ path, value }) });
-  }
-  await api("/admin/reload", { method: "POST" });
-}
-
-// 手机 QQ 扫码绑定机器人：调腾讯官方绑定协议，扫完直接写入 channels.qq.default。
-let qqQrPollTimer = null;
-function closeQqQrOverlay(overlay) {
-  if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
+// ===== 插件 setup UI（由插件包 setup.json 声明驱动；协议逻辑在插件 setup.js 里） =====
+// 核心只负责渲染声明出来的二维码弹窗/表单，把动作转发给 /auth/plugin-setup/<name>/<action>。
+let pluginQrPollTimer = null;
+function closePluginQrOverlay(overlay) {
+  if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
   const sessionKey = overlay && overlay.dataset && overlay.dataset.sessionKey;
-  if (sessionKey) api("/auth/qq-qr/cancel", { method: "POST", body: JSON.stringify({ sessionKey }) }).catch(() => {});
+  const pluginName = overlay && overlay.dataset && overlay.dataset.pluginName;
+  const cancelAction = (overlay && overlay.dataset && overlay.dataset.cancelAction) || "cancel";
+  if (sessionKey && pluginName) {
+    api(`/auth/plugin-setup/${encodeURIComponent(pluginName)}/${encodeURIComponent(cancelAction)}`, {
+      method: "POST", body: JSON.stringify({ sessionKey }),
+    }).catch(() => {});
+  }
   overlay?.remove();
 }
 
-async function openQqQrBind() {
-  document.getElementById("qq-qr-overlay")?.remove();
-  if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
+async function openPluginQrSetup(pluginName, action) {
+  document.getElementById("plugin-qr-overlay")?.remove();
+  if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
   const overlay = document.createElement("div");
   overlay.className = "msg-full-overlay";
-  overlay.id = "qq-qr-overlay";
+  overlay.id = "plugin-qr-overlay";
+  overlay.dataset.pluginName = pluginName;
+  overlay.dataset.cancelAction = action.cancelAction || "cancel";
   overlay.innerHTML = `
     <div class="msg-full" style="max-width:480px">
-      <div class="msg-full-head"><span>扫码绑定 QQ 机器人</span><button class="btn" id="qq-qr-close">关闭</button></div>
+      <div class="msg-full-head"><span>${escapeHtml(action.title || "扫码绑定")}</span><button class="btn" id="plugin-qr-close">关闭</button></div>
       <div class="msg-full-body" style="white-space:normal;text-align:center">
-        <div id="qq-qr-stage" class="qq-qr-stage">
+        <div id="plugin-qr-stage" class="setup-qr-stage">
           <div class="muted">正在生成二维码…</div>
         </div>
-        <div class="muted" id="qq-qr-status" style="margin-top:12px">准备中…</div>
+        <div class="muted" id="plugin-qr-status" style="margin-top:12px">准备中…</div>
         <div style="margin-top:14px">
-          <button class="btn" id="qq-qr-refresh">重新生成二维码</button>
+          <button class="btn" id="plugin-qr-refresh">重新生成二维码</button>
         </div>
-        <div class="qq-qr-help" style="margin-top:16px;text-align:left">
+        <div class="setup-qr-help" style="margin-top:16px;text-align:left">
           <div class="card-title">操作说明</div>
           <ol style="margin:8px 0 0;padding-left:20px;line-height:1.8">
-            <li>用手机 QQ 扫描下方二维码</li>
-            <li>在手机上确认创建并授权机器人</li>
-            <li>扫码成功后会自动填入 App ID 和 Secret 并启用 QQ 渠道</li>
+            ${(Array.isArray(action.help) ? action.help : []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
           </ol>
         </div>
       </div>
     </div>`;
   document.body.appendChild(overlay);
-  const stop = () => closeQqQrOverlay(overlay);
-  document.getElementById("qq-qr-close").onclick = stop;
+  const stop = () => closePluginQrOverlay(overlay);
+  document.getElementById("plugin-qr-close").onclick = stop;
   overlay.onclick = (event) => { if (event.target === overlay) stop(); };
-  document.getElementById("qq-qr-refresh").onclick = () => startQr();
+  document.getElementById("plugin-qr-refresh").onclick = () => startQr();
 
-  const stage = document.getElementById("qq-qr-stage");
-  const statusEl = document.getElementById("qq-qr-status");
+  const stage = document.getElementById("plugin-qr-stage");
+  const statusEl = document.getElementById("plugin-qr-status");
+  const startAction = action.startAction || "start";
+  const pollAction = action.pollAction || "poll";
 
   async function startQr() {
-    if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
+    if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
     stage.innerHTML = `<div class="muted">正在生成二维码…</div>`;
     statusEl.textContent = "准备中…";
     let started;
     try {
-      started = await api("/auth/qq-qr/start", { method: "POST", body: "{}" });
+      started = await api(`/auth/plugin-setup/${encodeURIComponent(pluginName)}/${encodeURIComponent(startAction)}`, {
+        method: "POST", body: "{}",
+      });
     } catch (error) {
       stage.innerHTML = `<div class="error">生成失败：${escapeHtml(error.message)}</div>`;
       return;
@@ -3039,43 +3023,33 @@ async function openQqQrBind() {
     overlay.dataset.sessionKey = started.sessionKey;
     const url = started.verificationUrl;
     stage.innerHTML = `
-      <canvas id="qq-qr-canvas" class="qq-qr-canvas" title="扫码绑定 QQ 机器人"></canvas>
-      <div class="qq-qr-link"><a href="${escapeHtml(url)}" target="_blank" rel="noopener">打不开二维码？点此打开绑定链接</a></div>`;
-    try { renderQrCode(document.getElementById("qq-qr-canvas"), url); }
+      <canvas id="plugin-qr-canvas" class="setup-qr-canvas" title="${escapeHtml(action.title || "扫码绑定")}"></canvas>
+      <div class="setup-qr-link"><a href="${escapeHtml(url)}" target="_blank" rel="noopener">打不开二维码？点此打开绑定链接</a></div>`;
+    try { renderQrCode(document.getElementById("plugin-qr-canvas"), url); }
     catch (error) { stage.innerHTML = `<div class="error">二维码渲染失败：${escapeHtml(error.message)}</div>`; }
     statusEl.textContent = "等待扫码…";
 
     const poll = async () => {
       try {
-        const r = await api("/auth/qq-qr/poll", {
+        const r = await api(`/auth/plugin-setup/${encodeURIComponent(pluginName)}/${encodeURIComponent(pollAction)}`, {
           method: "POST",
           body: JSON.stringify({ sessionKey: started.sessionKey }),
         });
-        if (r.status === "success" && r.credentials) {
-          if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
-          statusEl.textContent = "扫码成功，正在保存并启用 QQ 渠道…";
-          stage.innerHTML = `<div class="qq-qr-success">✓ 扫码成功</div>`;
-          try {
-            await api("/auth/qq-qr/save", {
-              method: "POST",
-              body: JSON.stringify({ appId: r.credentials.appId, appSecret: r.credentials.appSecret }),
-            });
-            statusEl.textContent = "已保存并启用，正在重载…";
-            setTimeout(() => { if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; } overlay.remove(); renderApp(); }, 1200);
-          } catch (error) {
-            statusEl.textContent = `保存失败：${error.message}`;
+        if (r.status === "success") {
+          if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
+          statusEl.textContent = r.saved ? "扫码成功，已保存并启用，正在重载…" : "扫码成功";
+          stage.innerHTML = `<div class="setup-qr-success">✓ 扫码成功</div>`;
+          if (r.saved) {
+            setTimeout(() => { overlay.remove(); renderApp(); }, 1200);
+          } else {
+            statusEl.textContent = r.message || "扫码成功";
           }
           return;
         }
-        if (r.status === "expired" || r.status === "failed") {
-          if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
+        if (r.status === "expired" || r.status === "failed" || r.status === "not_started") {
+          if (pluginQrPollTimer) { clearInterval(pluginQrPollTimer); pluginQrPollTimer = null; }
           statusEl.textContent = r.message || "二维码已失效，请重新生成";
           stage.innerHTML = `<div class="error">${escapeHtml(r.message || "二维码已失效")}</div>`;
-          return;
-        }
-        if (r.status === "not_started") {
-          if (qqQrPollTimer) { clearInterval(qqQrPollTimer); qqQrPollTimer = null; }
-          statusEl.textContent = "绑定会话已失效，请重新生成二维码";
           return;
         }
         if (r.message) statusEl.textContent = r.message;
@@ -3083,7 +3057,7 @@ async function openQqQrBind() {
         // 轮询期间网络抖动很常见，保留二维码继续轮询。
       }
     };
-    qqQrPollTimer = setInterval(poll, started.pollIntervalMs || 2000);
+    pluginQrPollTimer = setInterval(poll, started.pollIntervalMs || 2000);
   }
   await startQr();
 }
@@ -3114,14 +3088,53 @@ async function renderPlugins() {
 }
 
 async function renderPluginInstalled(box, data) {
-  const qq = await loadQQChannel().catch(() => null);
-  const showQQ = Boolean(qq && qq.compiled);
-  const qqError = qq ? "" : "读取渠道失败";
   const enabled = Boolean(data.plugins_enabled);
   const wasm = Boolean(data.wasm_plugins_available);
   const plugins = data.plugins || [];
   const issues = data.issues || [];
-  const qqState = qqStatus(qq);
+  // 已装插件自带的 setup 声明（setup.json），有声明的插件渲染扫码/表单卡片
+  let setups = {};
+  try { setups = (await api("/auth/market/setups")).setups || {}; } catch {}
+  const installedNames = new Set(plugins.map((p) => String(p.name || p.alias || "")));
+  const setupCards = Object.entries(setups)
+    .filter(([pluginName]) => installedNames.has(pluginName))
+    .map(([pluginName, setup]) => {
+      const actions = (setup && Array.isArray(setup.actions)) ? setup.actions : [];
+      const qr = actions.find((a) => a && a.type === "qr");
+      const form = actions.find((a) => a && a.type === "form");
+      if (!qr && !form) return "";
+      return `
+    <div class="card setup-card" style="margin-top:14px">
+      <div class="card-title">${escapeHtml(setup.title || pluginName)}</div>
+      ${qr ? `
+      <div class="setup-hero">
+        <div class="setup-hero-text">
+          <div class="setup-hero-title">${escapeHtml(qr.title || "扫码绑定")}</div>
+          <div class="muted">${escapeHtml(qr.description || "")}</div>
+        </div>
+        <button class="btn primary" data-setup-qr="${escapeHtml(pluginName)}">${escapeHtml(qr.button || "扫码绑定")}</button>
+      </div>` : ""}
+      ${form ? `
+      <details class="setup-manual" style="margin-top:14px">
+        <summary class="muted" style="cursor:pointer">${escapeHtml(form.summary || "手动配置")}</summary>
+        <form data-setup-form="${escapeHtml(pluginName)}" style="margin-top:14px">
+          ${(Array.isArray(form.fields) ? form.fields : []).map((f) => f && f.type === "checkbox" ? `
+            <label class="row" style="cursor:pointer">
+              <input type="checkbox" name="${escapeHtml(f.name || "")}" ${f.checked ? "checked" : ""}>
+              <div class="grow"><div>${escapeHtml(f.label || f.name || "")}</div>${f.hint ? `<div class="muted">${escapeHtml(f.hint)}</div>` : ""}</div>
+            </label>` : `
+            <div class="field">
+              <label>${escapeHtml((f && f.label) || (f && f.name) || "")}</label>
+              <input name="${escapeHtml((f && f.name) || "")}" type="${f && f.type === "password" ? "password" : "text"}" placeholder="${escapeHtml((f && f.placeholder) || "")}" autocomplete="off">
+            </div>`).join("")}
+          <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
+            <button class="btn primary" type="submit">保存</button>
+            <span class="muted" data-setup-form-status></span>
+          </div>
+        </form>
+      </details>` : ""}
+    </div>`;
+    }).join("");
   box.innerHTML = `
     <div class="grid cards">
       <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
@@ -3129,46 +3142,7 @@ async function renderPluginInstalled(box, data) {
       <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
       <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
     </div>
-    ${showQQ ? `
-    <div class="card qq-bind-card" style="margin-top:14px">
-      <div class="card-title">QQ 机器人</div>
-      <div class="list">
-        <div class="row">
-          <span class="status-dot ${qqState.tone}"></span>
-          <div class="grow"><div>qq.default</div><div class="muted">${escapeHtml(qqState.text)}</div></div>
-          <span class="tag ${qq?.enabled ? "on" : "off"}">${qq?.enabled ? "已启用" : "未启用"}</span>
-        </div>
-      </div>
-      <div class="qq-bind-hero">
-        <div class="qq-bind-hero-text">
-          <div class="qq-bind-hero-title">扫码绑定，一步到位</div>
-          <div class="muted">用手机 QQ 扫码即可创建并授权机器人，自动填好 App ID 和 Secret，不用去开发者后台手动抄。</div>
-        </div>
-        <button class="btn primary" id="qq-qr-bind">扫码绑定</button>
-      </div>
-      ${qqError ? `<div class="error" style="margin-top:10px">${escapeHtml(qqError)}</div>` : ""}
-      <details class="qq-manual" style="margin-top:14px">
-        <summary class="muted" style="cursor:pointer">已配置 App ID / Secret？手动填写</summary>
-      <form id="qq-form" style="margin-top:14px">
-        <div class="field">
-          <label for="qq-app-id">App ID（QQ 机器人开发者后台获取）</label>
-          <input id="qq-app-id" name="qqAppId" placeholder="${escapeHtml(qq && qq.enabled ? "已配置，留空不修改" : "例如 102000000")}" autocomplete="off">
-        </div>
-        <div class="field">
-          <label for="qq-app-secret">App Secret（保存后不再回显）</label>
-          <input id="qq-app-secret" name="qqAppSecret" type="password" placeholder="已配置过就留空" autocomplete="new-password">
-        </div>
-        <label class="row" style="cursor:pointer">
-          <input type="checkbox" name="qqEnabled" id="qq-enabled" ${qq?.enabled ? "checked" : ""}>
-          <div class="grow"><div>启用 QQ 渠道</div><div class="muted">保存后会触发 daemon 重载</div></div>
-        </label>
-        <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
-          <button class="btn primary" type="submit" id="qq-save">保存</button>
-          <span class="muted" id="qq-status"></span>
-        </div>
-      </form>
-      </details>
-    </div>` : ""}
+    ${setupCards}
     <div class="card" style="margin-top:14px">
       <div class="card-title">插件目录</div>
       <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
@@ -3194,17 +3168,35 @@ async function renderPluginInstalled(box, data) {
         </div>
       </div>
     </div>`;
-  const qqForm = document.getElementById("qq-form");
-  if (qqForm) {
-    qqForm.onsubmit = async (event) => {
+  document.querySelectorAll("[data-setup-qr]").forEach((button) => {
+    button.onclick = () => {
+      const pluginName = button.dataset.setupQr;
+      const setup = setups[pluginName] || {};
+      const qr = (Array.isArray(setup.actions) ? setup.actions : []).find((a) => a && a.type === "qr");
+      if (qr) openPluginQrSetup(pluginName, qr);
+    };
+  });
+  document.querySelectorAll("[data-setup-form]").forEach((form) => {
+    form.onsubmit = async (event) => {
       event.preventDefault();
-      const status = document.getElementById("qq-status");
-      const saveBtn = document.getElementById("qq-save");
+      const pluginName = form.dataset.setupForm;
+      const setup = setups[pluginName] || {};
+      const decl = (Array.isArray(setup.actions) ? setup.actions : []).find((a) => a && a.type === "form");
+      const status = form.querySelector("[data-setup-form-status]");
+      const saveBtn = form.querySelector('button[type="submit"]');
       saveBtn.disabled = true;
       if (status) status.textContent = "保存中…";
       try {
-        await saveQQChannel(qqForm);
-        if (status) status.textContent = "已保存并重载";
+        const params = {};
+        for (const el of form.elements) {
+          if (!el.name) continue;
+          params[el.name] = el.type === "checkbox" ? el.checked : el.value;
+        }
+        const r = await api(
+          `/auth/plugin-setup/${encodeURIComponent(pluginName)}/${encodeURIComponent((decl && decl.submitAction) || "save")}`,
+          { method: "POST", body: JSON.stringify(params) },
+        );
+        if (status) status.textContent = r && r.saved ? "已保存并重载" : "已保存";
         setTimeout(() => renderApp(), 600);
       } catch (error) {
         if (status) status.textContent = `保存失败：${error.message}`;
@@ -3212,9 +3204,7 @@ async function renderPluginInstalled(box, data) {
         saveBtn.disabled = false;
       }
     };
-  }
-  const qqQrBindBtn = document.getElementById("qq-qr-bind");
-  if (qqQrBindBtn) qqQrBindBtn.onclick = openQqQrBind;
+  });
   document.querySelectorAll("[data-plugin-uninstall]").forEach((button) => {
     button.onclick = async () => {
       const name = button.dataset.pluginUninstall;
@@ -3244,7 +3234,7 @@ async function renderPluginMarket(box, localData) {
   const catalogError = data.catalogError || "";
   const installed = data.installed || [];
   const installedNames = new Set(installed.map((p) => String(p.name || p.alias || "")));
-  const items = (catalog && Array.isArray(catalog.plugins) ? catalog.plugins : []).filter((p) => p && p.url);
+  const items = (catalog && Array.isArray(catalog.plugins) ? catalog.plugins : []).filter((p) => p && (p.url || (Array.isArray(p.files) && p.files.length)));
   box.innerHTML = `
     ${catalogError ? `<div class="error">读取市场清单失败：${escapeHtml(catalogError)}</div>` : ""}
     <div class="market-tools">
@@ -3319,7 +3309,11 @@ async function renderPluginMarket(box, localData) {
       button.disabled = true;
       button.textContent = "安装中…";
       try {
-        await api("/auth/market/install", { method: "POST", body: JSON.stringify({ url: plugin.url, sha256: plugin.sha256 || "", name: plugin.file || "" }) });
+        // 整包条目带 files 数组（manifest + wasm + setup 资产），单文件条目走旧格式
+        const payload = Array.isArray(plugin.files) && plugin.files.length
+          ? { name: plugin.name || "", files: plugin.files, install: plugin.install || null }
+          : { url: plugin.url, sha256: plugin.sha256 || "", name: plugin.file || "" };
+        await api("/auth/market/install", { method: "POST", body: JSON.stringify(payload) });
         button.textContent = "已安装";
         setTimeout(() => renderApp(), 1200);
       } catch (error) {

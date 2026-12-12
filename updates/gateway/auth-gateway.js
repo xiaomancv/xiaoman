@@ -4,7 +4,7 @@ const net = require("node:net");
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
-const { execFile } = require("node:child_process");
+const { execFile, spawn } = require("node:child_process");
 const { promisify } = require("node:util");
 const runFile = promisify(execFile);
 
@@ -57,6 +57,9 @@ function readMagpieWebKey() {
   return "";
 }
 const DATA_DIR = process.env.AUTH_GATEWAY_DATA || "/data/zeroclaw/auth-gateway";
+// 插件 setup 资产目录：每个插件包自带的 setup.js（协议逻辑）与 setup.json（UI 声明）
+// 落在这里，与内核插件目录分离——内核目录只归内核管，扫码这类平台逻辑跟插件走。
+const PLUGIN_SETUP_DIR = process.env.XIAOMAN_PLUGIN_SETUP_DIR || path.join(DATA_DIR, "plugin-setups");
 // 小满的 HOME 决定数据/脚本位置（沙盒/推理机都是 /data/home，别处部署可用 ZC_HOME 覆盖）
 const ZC_HOME_DIR = process.env.ZC_HOME || path.join(process.env.HOME || "/data/home", ".zeroclaw");
 const MAGPIE_CONFIG_DIR = process.env.ZC_MAGPIE_DIR ||
@@ -856,6 +859,80 @@ function downloadToFile(url, dest, redirects = 0) {
   });
 }
 
+// 整包安装：清单条目带 files 数组（manifest.toml + wasm + setup 资产）。
+// 渠道包走 `zeroclaw plugin install --channel-alias` 一条完成装+绑+建配置条目；
+// setup.js/setup.json 不进内核目录，落到 PLUGIN_SETUP_DIR 供 setup 执行器使用。
+async function installPackage(body, headers, resolvePluginsDir) {
+  const name = String(body.name || "").trim().replace(/[^\w.-]/g, "_");
+  if (!name || name === "." || name === ".." || path.basename(name) !== name) {
+    throw new Error("插件包名不合法");
+  }
+  const tmpRoot = path.join(DATA_DIR, `.pkg-${name}-${Date.now()}`);
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  try {
+    for (const f of body.files) {
+      const rel = String((f && f.path) || "");
+      if (!rel || rel.includes("..") || path.isAbsolute(rel)) throw new Error(`包内路径不合法：${rel}`);
+      const dest = path.join(tmpRoot, rel);
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      const u = String(f.url || "");
+      if (!/^https?:\/\//i.test(u) && !u.startsWith("/")) {
+        throw new Error(`${rel} 的地址必须是 http(s):// 或服务器本机绝对路径`);
+      }
+      if (u.startsWith("/")) {
+        fs.copyFileSync(u, dest);
+        if (f.sha256) {
+          const actual = sha256File(dest);
+          if (actual !== String(f.sha256).toLowerCase()) throw new Error(`${rel} SHA256 校验失败，已放弃安装`);
+        }
+      } else {
+        const dl = await downloadToFile(u, dest);
+        if (f.sha256 && dl.sha256 !== String(f.sha256).toLowerCase()) {
+          throw new Error(`${rel} SHA256 校验失败，已放弃安装`);
+        }
+      }
+    }
+    // setup 资产独立存放，不随包进内核插件目录
+    const setupDest = path.join(PLUGIN_SETUP_DIR, name);
+    const hasSetup = ["setup.js", "setup.json"].some((f) => fs.existsSync(path.join(tmpRoot, f)));
+    if (hasSetup) {
+      fs.rmSync(setupDest, { recursive: true, force: true });
+      fs.mkdirSync(setupDest, { recursive: true });
+      for (const f of ["setup.js", "setup.json"]) {
+        const src = path.join(tmpRoot, f);
+        if (fs.existsSync(src)) fs.copyFileSync(src, path.join(setupDest, f));
+        fs.rmSync(src, { force: true });
+      }
+    }
+    const installCfg = body.install && typeof body.install === "object" ? body.install : null;
+    let installedVia = "copy";
+    if (installCfg && installCfg.channelAlias) {
+      const zcBin = resolveZcBin();
+      if (!zcBin) throw new Error("找不到 zeroclaw 可执行文件，无法安装渠道插件");
+      const args = ["plugin", "install", tmpRoot, "--channel-alias", String(installCfg.channelAlias)];
+      const egress = String(installCfg.egress || "declared");
+      if (egress === "declared" || egress === "none") args.push("--egress", egress);
+      try {
+        await runFile(zcBin, args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+      } catch (error) {
+        throw new Error(`内核安装失败：${String(error.stderr || error.message || error).slice(0, 400)}`);
+      }
+      installedVia = "kernel";
+    } else {
+      // 工具型插件：整目录落进插件目录，reload 后内核按 manifest 识别
+      const pluginsDir = await resolvePluginsDir();
+      fs.mkdirSync(pluginsDir, { recursive: true });
+      const dest = path.join(pluginsDir, name);
+      fs.rmSync(dest, { recursive: true, force: true });
+      fs.cpSync(tmpRoot, dest, { recursive: true });
+    }
+    await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
+    return { ok: true, name, package: true, installedVia, setup: fs.existsSync(path.join(setupDest, "setup.json")) };
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
 async function handleMarketApi(req, res, action) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
@@ -889,6 +966,18 @@ async function handleMarketApi(req, res, action) {
         pluginsDir: (pluginsRes.data && pluginsRes.data.plugins_dir) || "",
       });
     }
+    if (action === "setups" && req.method === "GET") {
+      // 已装插件的 setup 声明（setup.json），前端据此外渲染扫码/表单卡片。
+      const setups = {};
+      try {
+        for (const entry of fs.readdirSync(PLUGIN_SETUP_DIR)) {
+          const file = path.join(PLUGIN_SETUP_DIR, entry, "setup.json");
+          if (!fs.existsSync(file)) continue;
+          try { setups[entry] = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
+        }
+      } catch {}
+      return sendJson(res, 200, { setups });
+    }
     if (action === "source" && req.method === "POST") {
       const body = await readJson(req);
       const u = String(body.url || "").trim();
@@ -900,6 +989,15 @@ async function handleMarketApi(req, res, action) {
     }
     if ((action === "install" || action === "import") && req.method === "POST") {
       const body = await readJson(req);
+      // 整包条目（files 数组）：manifest + wasm + setup 走内核安装事务
+      if (Array.isArray(body.files) && body.files.length) {
+        try {
+          const r = await installPackage(body, headers, resolvePluginsDir);
+          return sendJson(res, 200, r);
+        } catch (error) {
+          return sendJson(res, 400, { error: String(error.message || error).slice(0, 500) });
+        }
+      }
       const u = String(body.url || "").trim();
       const sha = String(body.sha256 || "").trim().toLowerCase();
       let name = String(body.name || "").trim();
@@ -945,10 +1043,26 @@ async function handleMarketApi(req, res, action) {
       const pluginsDir = await resolvePluginsDir();
       const target = path.join(pluginsDir, name);
       if (!target.startsWith(pluginsDir + path.sep)) return sendJson(res, 400, { error: "插件名不合法" });
-      if (!fs.existsSync(target)) return sendJson(res, 404, { error: "插件目录里没找到这个文件" });
-      fs.unlinkSync(target);
+      // 内核装的包先走 `plugin remove`（解绑渠道、清配置条目）；失败不挡后续删文件
+      const zcBin = resolveZcBin();
+      let removedByKernel = false;
+      if (zcBin) {
+        try {
+          await runFile(zcBin, ["plugin", "remove", name], { timeout: 60000, maxBuffer: 1024 * 1024 });
+          removedByKernel = true;
+        } catch {}
+      }
+      if (fs.existsSync(target)) {
+        const st = fs.statSync(target);
+        if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
+        else fs.unlinkSync(target);
+      } else if (!removedByKernel) {
+        return sendJson(res, 404, { error: "插件目录里没找到这个文件" });
+      }
+      // 随包的 setup 资产一并清掉
+      fs.rmSync(path.join(PLUGIN_SETUP_DIR, name), { recursive: true, force: true });
       await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, removedByKernel });
     }
     return sendJson(res, 404, { error: "未知插件市场操作" });
   } catch (error) {
@@ -956,183 +1070,106 @@ async function handleMarketApi(req, res, action) {
   }
 }
 
-// ===== QQ 机器人扫码绑定（腾讯官方 q.qq.com 扫码协议，内联实现，不引入依赖） =====
-// 与 claudecn 桌面端 @tencent-connect/qqbot-connector 走同一套官方端点：
-// create_bind_task 建任务 -> 客户端扫码 -> poll_bind_result 拿加密凭据 -> AES-256-GCM 解密。
-// 这里只做「扫码换取 appId/appSecret」这一步，产物直接写进内核 channels.qq.default 配置。
-const QQ_BIND_HOST = process.env.QQ_BIND_HOST || "q.qq.com";
-const QQ_BIND_SOURCE = process.env.QQ_BIND_SOURCE || "xiaoman";
-const QQ_QR_TTL_MS = 10 * 60 * 1000;
-const QQ_BIND_POLL_MS = 2000;
-const qqBindSessions = new Map();
+// ===== 插件 setup 执行器（协议逻辑在插件包自带的 setup.js 里，核心只负责跑） =====
+// 约定：setup.js 从 stdin 读一行 JSON {action, params}，向 stdout 写一行 JSON
+// {ok:true, data} 或 {ok:false, error}。会话状态由 setup.js 自己落盘管理，核心无
+// 状态、不理解动作内容。setup.js 可在 data.configOps 返回 [[路径, 值], …]，由网关
+// 统一写入内核配置并 reload——写哪条路径同样由插件决定，核心零平台知识。
+const SETUP_TIMEOUT_MS = 30 * 1000;
 
-function qqPostJson(host, endpoint, payload, timeoutMs = 10000) {
-  const raw = JSON.stringify(payload);
-  return new Promise((resolve, reject) => {
-    const req = https.request({
-      hostname: host,
-      path: endpoint,
-      method: "POST",
-      timeout: timeoutMs,
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-        "Content-Length": Buffer.byteLength(raw),
-      },
-    }, (resp) => {
-      if (resp.statusCode !== 200) {
-        resp.resume();
-        reject(new Error(`QQ 绑定服务返回 HTTP ${resp.statusCode}`));
+function runPluginSetupScript(scriptPath, input) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(process.execPath, [scriptPath], {
+        cwd: path.dirname(scriptPath),
+        env: process.env,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolve({ ok: false, error: String(error.message || error) });
+      return;
+    }
+    let out = "", err = "";
+    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, SETUP_TIMEOUT_MS);
+    child.stdout.on("data", (chunk) => { out += chunk; });
+    child.stderr.on("data", (chunk) => { err += chunk; });
+    child.on("error", (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, error: String(error.message || error) });
+    });
+    child.on("close", () => {
+      clearTimeout(timer);
+      const line = out.split("\n").map((s) => s.trim()).filter(Boolean).pop();
+      if (!line) {
+        resolve({ ok: false, error: (err.trim() || "setup 脚本没有输出").slice(0, 300) });
         return;
       }
-      let body = "";
-      resp.on("data", (chunk) => { body += chunk; });
-      resp.on("end", () => {
-        try { resolve(JSON.parse(body)); } catch (e) { reject(new Error("QQ 绑定服务返回了非 JSON 数据")); }
-      });
+      try {
+        const parsed = JSON.parse(line);
+        resolve(parsed && typeof parsed.ok === "boolean" ? parsed : { ok: true, data: parsed });
+      } catch {
+        resolve({ ok: false, error: "setup 脚本输出不是 JSON" });
+      }
     });
-    req.on("error", reject);
-    req.on("timeout", () => { req.destroy(); reject(new Error("请求 QQ 绑定服务超时")); });
-    req.end(raw);
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(input));
   });
 }
 
-// 腾讯把 appSecret 用 AES-256-GCM 加密后返回：前 12 字节 iv，末 16 字节 authTag，中间是密文。
-function qqDecryptSecret(encryptedBase64, keyBase64) {
-  const payload = Buffer.from(encryptedBase64, "base64");
-  const key = Buffer.from(keyBase64, "base64");
-  const iv = payload.subarray(0, 12);
-  const tag = payload.subarray(payload.length - 16);
-  const cipherText = payload.subarray(12, payload.length - 16);
-  const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  decipher.setAuthTag(tag);
-  return Buffer.concat([decipher.update(cipherText), decipher.final()]).toString("utf8");
-}
-
-function qqBuildVerifyUrl(taskId, source) {
-  return `https://${QQ_BIND_HOST}/qqbot/openclaw/connect.html?task_id=${encodeURIComponent(taskId)}&source=${encodeURIComponent(source || QQ_BIND_SOURCE)}&_wv=2`;
-}
-
-function purgeQqBindSessions() {
-  const now = Date.now();
-  for (const [key, s] of qqBindSessions) {
-    if (now - s.startedAt <= QQ_QR_TTL_MS) continue;
-    qqBindSessions.delete(key);
-  }
-}
-
-async function handleQqQrApi(req, res, action) {
+async function handlePluginSetupApi(req, res, pluginName, action) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
-  purgeQqBindSessions();
+  if (!/^[\w.-]+$/.test(pluginName || "") || pluginName === "." || pluginName === "..") {
+    return sendJson(res, 400, { error: "插件名不合法" });
+  }
+  if (action && !/^[\w.-]+$/.test(action)) {
+    return sendJson(res, 400, { error: "动作名不合法" });
+  }
+  if (req.method !== "POST") return sendJson(res, 405, { error: "setup 只支持 POST" });
   try {
-    if (action === "start" && req.method === "POST") {
-      const bindKey = crypto.randomBytes(32).toString("base64");
-      const created = await qqPostJson(QQ_BIND_HOST, "/lite/create_bind_task", { key: bindKey });
-      if (created.retcode !== 0) throw new Error(created.msg || "创建绑定任务失败");
-      const taskId = created.data && created.data.task_id;
-      if (!taskId) throw new Error("QQ 绑定服务没有返回 task_id");
-      // 同一时刻只允许一个扫码会话，避免多个二维码并存导致回调混乱。
-      for (const key of qqBindSessions.keys()) qqBindSessions.delete(key);
-      const sessionKey = crypto.randomBytes(16).toString("hex");
-      qqBindSessions.set(sessionKey, {
-        taskId, bindKey, startedAt: Date.now(),
-        status: "waiting", credentials: null, failure: "",
-      });
-      return sendJson(res, 200, {
-        sessionKey,
-        verificationUrl: qqBuildVerifyUrl(taskId, QQ_BIND_SOURCE),
-        pollIntervalMs: QQ_BIND_POLL_MS,
-        message: "请使用手机 QQ 扫描二维码，创建并授权机器人。",
-      });
+    const params = await readJson(req);
+    const headers = { authorization: `Bearer ${session.token}` };
+    const script = path.join(PLUGIN_SETUP_DIR, pluginName, "setup.js");
+    if (!fs.existsSync(script)) {
+      return sendJson(res, 404, { error: "该插件没有随包的 setup 脚本" });
     }
-    if (action === "poll" && req.method === "POST") {
-      const body = await readJson(req);
-      const sessionKey = String(body.sessionKey || "");
-      const bind = qqBindSessions.get(sessionKey);
-      if (!bind) return sendJson(res, 200, { status: "not_started", message: "当前没有进行中的扫码绑定，请重新生成二维码。" });
-      if (bind.status === "success") {
-        qqBindSessions.delete(sessionKey);
-        return sendJson(res, 200, { status: "success", credentials: bind.credentials });
-      }
-      if (bind.status === "expired" || bind.status === "failed") {
-        qqBindSessions.delete(sessionKey);
-        return sendJson(res, 200, { status: bind.status, message: bind.failure || "扫码绑定失败，请重试。" });
-      }
-      let result;
-      try {
-        result = await qqPostJson(QQ_BIND_HOST, "/lite/poll_bind_result", { task_id: bind.taskId });
-      } catch (error) {
-        // 轮询期间网络抖动很常见，保持 waiting 让前端继续轮询。
-        return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
-      }
-      if (result.retcode !== 0) {
-        return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
-      }
-      const data = result.data || {};
-      // status: 0 NONE / 1 PENDING / 2 COMPLETED / 3 EXPIRED
-      if (data.status === 2) {
-        let appSecret;
-        try {
-          appSecret = qqDecryptSecret(data.bot_encrypt_secret || "", bind.bindKey);
-        } catch (error) {
-          bind.status = "failed";
-          bind.failure = "凭据解密失败，请重新扫码。";
-          return sendJson(res, 200, { status: "failed", message: bind.failure });
-        }
-        const appId = String(data.bot_appid || "");
-        if (!appId || !appSecret) {
-          bind.status = "failed";
-          bind.failure = "QQ 返回的机器人凭据不完整，请重新扫码。";
-          return sendJson(res, 200, { status: "failed", message: bind.failure });
-        }
-        bind.status = "success";
-        bind.credentials = { appId, appSecret, userOpenid: data.user_openid || undefined };
-        return sendJson(res, 200, { status: "success", credentials: bind.credentials });
-      }
-      if (data.status === 3) {
-        bind.status = "expired";
-        bind.failure = "二维码已过期，请重新生成。";
-        return sendJson(res, 200, { status: "expired", message: bind.failure });
-      }
-      return sendJson(res, 200, { status: "waiting", message: "等待 QQ 扫码确认…" });
-    }
-    if (action === "cancel" && req.method === "POST") {
-      const body = await readJson(req);
-      qqBindSessions.delete(String(body.sessionKey || ""));
-      return sendJson(res, 200, { ok: true });
-    }
-    if (action === "save" && req.method === "POST") {
-      // 前端把扫码拿到的凭据交给网关，网关写入内核配置并 reload。
-      // 密钥只经过本请求的 body，不落日志、不写网关数据目录。
-      const body = await readJson(req);
-      const appId = String(body.appId || "").trim();
-      const appSecret = String(body.appSecret || "").trim();
-      if (!/^\d{5,20}$/.test(appId) || !appSecret) {
-        return sendJson(res, 400, { error: "机器人凭据不完整" });
-      }
-      const headers = { authorization: `Bearer ${session.token}` };
-      const ops = [
-        ["channels.qq.default.app_id", appId],
-        ["channels.qq.default.app_secret", appSecret],
-        ["channels.qq.default.enabled", true],
-      ];
-      for (const [propPath, value] of ops) {
+    const result = await runPluginSetupScript(script, { action: String(action || ""), params: params || {} });
+    if (!result.ok) return sendJson(res, 400, { error: result.error || "setup 执行失败" });
+    const data = result.data || {};
+    const ops = Array.isArray(data.configOps) ? data.configOps : [];
+    if (ops.length) {
+      for (const op of ops) {
+        const propPath = String((op && op[0]) || "");
+        if (!propPath) continue;
         const r = await postUpstream(
           "/api/config/prop",
           headers,
-          JSON.stringify({ path: propPath, value }),
+          JSON.stringify({ path: propPath, value: op[1] }),
           "PUT",
         );
         if (r.status >= 400) throw new Error(`写入 ${propPath} 失败（HTTP ${r.status}）`);
       }
-      await postUpstream("/admin/reload", headers, "", "POST");
-      return sendJson(res, 200, { ok: true });
+      await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
+      data.saved = true;
     }
-    return sendJson(res, 404, { error: "未知 QQ 扫码操作" });
+    return sendJson(res, 200, data);
   } catch (error) {
     return sendJson(res, 500, { error: String(error.message || error).slice(0, 500) });
   }
+}
+
+// zeroclaw CLI 位置：整包安装/卸载要跑 `plugin install/bind/remove`。
+function resolveZcBin() {
+  const candidates = [
+    process.env.XIAOMAN_ZC_BIN,
+    path.join(XIAOMAN_APP_DIR, "bin", "zeroclaw"),
+    path.join(__dirname, "..", "bin", "zeroclaw"),
+  ].filter(Boolean);
+  for (const candidate of candidates) {
+    try { if (fs.existsSync(candidate)) return candidate; } catch {}
+  }
+  return null;
 }
 
 async function handleBackupApi(req, res, action) {
@@ -2108,8 +2145,14 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname.startsWith("/auth/market/")) {
     return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));
   }
-  if (url.pathname.startsWith("/auth/qq-qr/")) {
-    return handleQqQrApi(req, res, url.pathname.slice("/auth/qq-qr/".length));
+  if (url.pathname.startsWith("/auth/plugin-setup/")) {
+    const rest = url.pathname.slice("/auth/plugin-setup/".length);
+    const slash = rest.indexOf("/");
+    return handlePluginSetupApi(
+      req, res,
+      slash > 0 ? rest.slice(0, slash) : "",
+      slash > 0 ? rest.slice(slash + 1) : "",
+    );
   }
   if (url.pathname.startsWith("/auth/backup/")) {
     return handleBackupApi(req, res, url.pathname.slice("/auth/backup/".length));

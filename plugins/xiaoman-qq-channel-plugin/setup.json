@@ -1,0 +1,45 @@
+{
+  "title": "QQ 渠道设置",
+  "actions": [
+    {
+      "type": "qr",
+      "title": "扫码绑定 QQ 机器人",
+      "description": "用手机 QQ 扫码创建并授权机器人，绑定成功后自动写入配置。",
+      "button": "扫码绑定",
+      "startAction": "start",
+      "pollAction": "poll",
+      "cancelAction": "cancel",
+      "help": [
+        "点「扫码绑定」生成二维码",
+        "用手机 QQ 扫码，按提示创建并授权机器人",
+        "授权完成后回到本页，会自动保存并启用"
+      ]
+    },
+    {
+      "type": "form",
+      "summary": "手动填写 AppID / AppSecret",
+      "submitAction": "save",
+      "fields": [
+        {
+          "name": "appId",
+          "label": "机器人 AppID",
+          "type": "text",
+          "placeholder": "QQ 开放平台的机器人 AppID"
+        },
+        {
+          "name": "appSecret",
+          "label": "机器人 AppSecret",
+          "type": "password",
+          "placeholder": "QQ 开放平台的机器人 AppSecret"
+        },
+        {
+          "name": "allowedOpenid",
+          "label": "允许的 openid（可选）",
+          "type": "text",
+          "placeholder": "留空=任何人；填 openid=仅该用户私聊",
+          "hint": "扫码绑定会自动填入你的 openid；群聊请填群的 group_openid 或留空"
+        }
+      ]
+    }
+  ]
+}

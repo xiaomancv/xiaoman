@@ -1,5 +1,6 @@
 const SESSION_KEY = "custom_ui_session";
 const CONTEXT_USAGE_KEY = "custom_ui_context_usage";
+const STATS_KEY = "custom_ui_turn_stats";
 const PENDING_KEY = "custom_ui_pending";
 localStorage.removeItem("zeroclaw_token");
 const state = {
@@ -30,6 +31,7 @@ const state = {
   lastTurnWaitMs: 0,
   lastInputTokens: 0,
   lastOutputTokens: 0,
+  statsSessionId: "",
   turnStartedAt: 0,
   turnFirstTokenAt: 0,
   turnOutputTokens: 0,
@@ -609,6 +611,37 @@ function saveSessionContextUsage(sessionId, used) {
   } catch {}
 }
 
+// 耗时/token/速度按会话存 localStorage：手机浏览器刷新或切后台重开后，
+// 内存 state 会清零，但历史消息还在，三项统计不该变成 --。
+function loadTurnStats(sessionId) {
+  try {
+    const all = JSON.parse(localStorage.getItem(STATS_KEY) || "{}");
+    return all[sessionId] || null;
+  } catch { return null; }
+}
+
+function saveTurnStats(sessionId) {
+  if (!sessionId) return;
+  try {
+    const all = JSON.parse(localStorage.getItem(STATS_KEY) || "{}");
+    all[sessionId] = {
+      speed: state.lastTokenSpeed || 0,
+      waitMs: state.lastTurnWaitMs || 0,
+      inTok: state.lastInputTokens || 0,
+      outTok: state.lastOutputTokens || 0,
+    };
+    localStorage.setItem(STATS_KEY, JSON.stringify(all));
+  } catch {}
+}
+
+function restoreTurnStats(sessionId) {
+  const saved = loadTurnStats(sessionId);
+  state.lastTokenSpeed = saved?.speed || 0;
+  state.lastTurnWaitMs = saved?.waitMs || 0;
+  state.lastInputTokens = saved?.inTok || 0;
+  state.lastOutputTokens = saved?.outTok || 0;
+}
+
 function loadPending() {
   try { return JSON.parse(localStorage.getItem(PENDING_KEY) || "{}"); } catch { return {}; }
 }
@@ -637,13 +670,13 @@ function contextSheet() {
         <div class="context-summary">
           <div><span>已使用</span><strong>${formatTokensCompact(used)}</strong></div>
           <div><span>剩余</span><strong>${formatTokensCompact(windowTokens - used)}</strong></div>
-          <div><span>窗口</span><strong>${formatTokensCompact(windowTokens)}</strong></div>
+          <div title="模型固定上下文上限，换个模型才会变；聊久了会满，满了内核自动压缩"><span>窗口</span><strong>${formatTokensCompact(windowTokens)}</strong></div>
         </div>
         <div class="context-bar"><i style="width:${percent}%"></i></div>
         <div class="context-speed-row"><span>本轮总耗时</span><strong id="context-wait">${(state.lastTurnWaitMs > 0 ? (state.lastTurnWaitMs / 1000).toFixed(1) + " 秒" : "--")}</strong></div>
         <div class="context-speed-row"><span>输入 / 输出 token</span><strong id="context-tokens">${state.lastOutputTokens > 0 ? (formatTokensCompact(state.lastInputTokens) + " / " + formatTokensCompact(state.lastOutputTokens)) : "--"}</strong></div>
         <div class="context-speed-row"><span>平均速度（端到端）</span><strong id="context-speed">${currentSpeedText()}</strong></div>
-        <div class="context-updated">端到端 = 输出 token ÷ 总耗时，含 CPU 预填充等待（本机输入约 4500 token、预填充每秒约 55 token，占掉大部分时间）。内核不逐字返回，纯生成阶段实测约 12 tok/s</div>
+        <div class="context-updated">端到端 = 输出 token ÷ 本轮总耗时，含请求与预填充等待。本地模型走 CPU 时预填充占掉大部分时间，所以端到端速度会明显低于纯生成速度；云端模型快得多。上一轮结果会保留，刷新不丢。</div>
       </div>
     </div>`;
 }
@@ -1421,18 +1454,23 @@ function connectChat(options = {}) {
       // 回复已经落库，刷新时能从库里读回，撤掉本地未落库缓存。
       if (type === "done") savePending(state.sessionId, null);
       if (type === "done") {
+        // token 数从 done 帧取，与计时无关：即使页面在后台被挂起、startedAt 丢失，
+        // 输入/输出 token 也要记下来。
+        const reply = state.messages.filter((m) => m.role === "assistant").at(-1)?.content || "";
+        const outputTokens = outTok || state.turnOutputTokens || estimateTextTokens(reply);
+        if (inTok) state.lastInputTokens = inTok;
+        if (outputTokens) state.lastOutputTokens = outputTokens;
         // 内核 done 帧只有 token 数、无耗时；chunk 是生成结束后一次性返回，
         // 所以唯一可测的是「从点发送到收到回复」的端到端时间，起点用 turnStartedAt。
+        // 重连恢复的回合没有起点，就不编造耗时，但 token 仍已保存。
         const startedAt = state.turnStartedAt || state.turnFirstTokenAt;
-        if (startedAt) {
+        if (startedAt && outputTokens > 0) {
           const waitMs = Math.max(100, Date.now() - startedAt);
-          const reply = state.messages.filter((m) => m.role === "assistant").at(-1)?.content || "";
-          const outputTokens = outTok || state.turnOutputTokens || estimateTextTokens(reply);
           state.lastTurnWaitMs = waitMs;
-          state.lastInputTokens = inTok;
-          state.lastOutputTokens = outputTokens;
-          state.lastTokenSpeed = outputTokens > 0 ? outputTokens / (waitMs / 1000) : 0;
+          state.lastTokenSpeed = outputTokens / (waitMs / 1000);
         }
+        state.statsSessionId = state.sessionId;
+        saveTurnStats(state.sessionId);
       }
       if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
@@ -1535,6 +1573,11 @@ function currentSpeedText() {
 }
 
 function updateSpeedChip() {
+  // 刷新/切会话后内存统计归零，按当前会话从 localStorage 懒恢复一次。
+  if (state.statsSessionId !== state.sessionId) {
+    restoreTurnStats(state.sessionId);
+    state.statsSessionId = state.sessionId;
+  }
   const box = document.getElementById("context-speed");
   if (box) box.textContent = state.contextCompacting ? `压缩中 · ${currentSpeedText()}` : currentSpeedText();
   const wait = document.getElementById("context-wait");

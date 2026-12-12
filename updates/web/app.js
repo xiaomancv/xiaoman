@@ -41,6 +41,9 @@ const state = {
   thinking: false,
   typeTimer: null,
   typing: null,
+  // 流式回复期间累积中的 assistant 气泡下标；null 表示当前没有在流的气泡。
+  // 内核 chunk/delta 一条条到，必须并进同一气泡，否则每个字变成一条消息。
+  streamingIndex: null,
   settingsLoaded: false,
   settingsAgent: "",
   // 内核在 supervised/readonly 下会停下来等审批：{request_id, tool, summary,
@@ -905,6 +908,7 @@ async function resumeInFlightTurn() {
     clearInterval(state.syncTimer);
     state.syncTimer = null;
     if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
+    state.streamingIndex = null;
     setThinking(false);
     setBusy(false);
     appendMessage("system", "上一条提问没有收到回复（服务已空闲），可以重新发送。");
@@ -1171,6 +1175,23 @@ function appendTypedMessage(content) {
   renderMessages();
 }
 
+// 流式上游（如 Responses 协议）的 chunk/delta 一条条到：
+// 第一片开一个气泡，后续片并入同一气泡直接追加显示，
+// done 帧后回合结束会重置 streamingIndex（turn done 分支里处理）。
+function appendStreamChunk(content) {
+  state.thinking = false;
+  if (state.streamingIndex === null || state.messages[state.streamingIndex]?.role !== "assistant") {
+    state.streamingIndex = state.messages.length;
+    state.messages.push({ role: "assistant", content });
+    savePendingMessages();
+  } else {
+    const msg = state.messages[state.streamingIndex];
+    msg.content += content;
+    savePendingMessages();
+  }
+  renderMessages();
+}
+
 function finishTyping() {
   if (state.typeTimer) { clearInterval(state.typeTimer); state.typeTimer = null; }
   state.typing = null;
@@ -1244,6 +1265,7 @@ async function syncMissedReply() {
   clearInterval(state.syncTimer);
   state.syncTimer = null;
   state.syncTicks = 0;
+  state.streamingIndex = null;
   if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
   setBusy(false);
 }
@@ -1279,6 +1301,7 @@ function connectChat(options = {}) {
     if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
     if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
     state.syncTicks = 0;
+    state.streamingIndex = null;
     setThinking(false);
     finishTyping();
   }
@@ -1339,6 +1362,7 @@ function connectChat(options = {}) {
       if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
       state.syncTicks = 0;
+      state.streamingIndex = null;
       setThinking(false);
       setBusy(false);
       // 回合结束说明内核不再等任何审批；遗留卡片收起，避免留下无效按钮。
@@ -1369,7 +1393,7 @@ function connectChat(options = {}) {
           state.turnFirstTokenAt = Date.now();
           if (state.turnStartedAt && state.turnTimer) updateSpeedChip();
         }
-        appendTypedMessage(content);
+        appendStreamChunk(content);
       }
     } else if (type === "approval_request") {
       showApprovalRequest(data);
@@ -1411,6 +1435,7 @@ function sendMessage() {
     state.turnFirstTokenAt = 0;
     state.turnOutputTokens = 0;
     state.lastTokenSpeed = 0;
+    state.streamingIndex = null;
     if (state.turnTimer) clearInterval(state.turnTimer);
     state.turnTimer = setInterval(() => { updateSpeedChip(); tickThinking(); }, 500);
   }

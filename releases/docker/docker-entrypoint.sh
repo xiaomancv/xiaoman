@@ -56,4 +56,33 @@ HOME="$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="$MAGPIE_PORT" MAGPIE_PASSTHROUGH
   node gateway/auth-gateway.js > "$DATA/logs/gateway.out" 2>&1 < /dev/null &
 
 echo "[xiaoman] gateway http://0.0.0.0:$GW_PORT  magpie web 已就绪"
+
+# 首次启动把配对码直接打到容器日志，行为对齐裸机 install.sh；码过期可用 README 手动重生成。
+PAIRCODE_FLAG="$DATA/auth-gateway/.paircode_printed"
+if [ ! -f "$PAIRCODE_FLAG" ]; then
+  for _ in $(seq 1 30); do
+    if [ -f "$ZC_HOME_DIR/data/gateway-admin.token" ]; then
+      break
+    fi
+    sleep 1
+  done
+  if [ -f "$ZC_HOME_DIR/data/gateway-admin.token" ]; then
+    PAIRCODE_OUT="$(cd "$BASE" && HOME="$ZC_HOME_DIR" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" gateway get-paircode --new --port "$ZC_PORT" 2>&1 || true)"
+    case "$PAIRCODE_OUT" in
+      *X-Pairing-Code:*)
+        echo "===== 小满首次登录配对码（10 分钟内有效）====="
+        echo "$PAIRCODE_OUT"
+        echo "=============================================="
+        : > "$PAIRCODE_FLAG"
+        ;;
+      *)
+        echo "[xiaoman] 配对码生成失败，请用 README 的手动命令重试" >&2
+        echo "$PAIRCODE_OUT" >&2
+        ;;
+    esac
+  else
+    echo "[xiaoman] 等待内核管理令牌超时，配对码请用 README 的手动命令获取" >&2
+  fi
+fi
+
 wait -n || true

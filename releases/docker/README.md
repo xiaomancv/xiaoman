@@ -7,8 +7,8 @@
 预构建镜像发布在 GitHub Releases（`xiaoman-docker-<版本>.tar.gz`，由 Actions 维护或手动上传）：
 
 ```bash
-docker load -i xiaoman-docker-20261211.13.tar.gz
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:20261211.13
+docker load -i xiaoman-docker-20261211.14.tar.gz
+docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:20261211.14
 ```
 
 打开 `http://<宿主机>:42717` 即可开始配置。
@@ -52,7 +52,23 @@ docker build --build-arg UPDATES_URL=https://github.com/xiaomancv/xiaoman/raw/ma
 
 ## 首次使用
 
-打开 `http://<宿主机>:42717` → 设置登录密码 → 设置模型 API → 「设置 → 关于」填更新源。
+打开 `http://<宿主机>:42717`，首次要填「一次性配对码」。配对码来自内核 gateway 的设备配对机制，不是图形界面专属：裸机安装脚本会直接打印，Docker 容器首次启动也会打印到 `docker logs`。
+
+```bash
+docker logs xiaoman
+```
+
+看到 `X-Pairing-Code: <码>` 后填进网页，一次性生效，10 分钟内有效。配对码只在首次启动自动打印一次，重开容器不会重复生成，避免把还没用的码顶掉。
+
+如果码已过期或没看到，手动生成新码（必须用绝对 `--config-dir`，否则 CLI 会把默认 `./.zeroclaw` 拼到 HOME 后面报「No gateway admin token」）：
+
+```bash
+docker exec xiaoman bash -lc 'cd /opt/xiaoman && HOME=/opt/xiaoman-data/.zeroclaw ./bin/zeroclaw --config-dir /opt/xiaoman-data/.zeroclaw gateway get-paircode --new --port 42617'
+```
+
+若改过 `ZEROCLAW_PORT`，把 `--port 42617` 换成实际内核端口。
+
+然后设置登录密码 → 设置模型 API → 「设置 → 关于」填更新源。
 
 ## 热更新在容器里的行为
 

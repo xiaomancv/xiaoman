@@ -1,11 +1,11 @@
 {
   "version": "20261211.13",
-  "generated": "2026-12-12T06:51:17Z",
+  "generated": "2026-12-12T09:31:01Z",
   "files": [
     {"path":"VERSION","sha256":"a5ec8d24617a16cd8f0888f9d8b587ffd3b19d6da10ac04620eaa82ec61a80de","size":12},
     {"path":"config.toml.example","sha256":"0b3d4420a450616bfa7187b8bf94d49f1f0dbca7b63651a9fd2febb856a20805","size":16755},
     {"path":"gateway/auth-gateway.js","sha256":"0bc0edabc8cf1aaed58c01041ce96e3e9a894f7c60a18d418e223889c48902a8","size":109359},
-    {"path":"scripts/docker-entrypoint.sh","sha256":"8689c034d51b070f23a0a331ee256a1558d0190347aee31ff5e74b99c465b57b","size":2468},
+    {"path":"scripts/docker-entrypoint.sh","sha256":"1d0f58c5a7a6962a9bf572e531cdac391569de87bf8662858965b768d371ca4b","size":3655},
     {"path":"scripts/install.sh","sha256":"36f1a120c4de06f7891b87883017956c5c04e57e5530168231a5408846761068","size":11045},
     {"path":"scripts/make-manifest.sh","sha256":"3d44f3487cdd4622217dfc5821d4b7e4af8a3c00365a0ca56680e1558a5201ab","size":2298},
     {"path":"scripts/update.sh","sha256":"511047dc70da6590f8e2540397721f82b7c9f4d233f525b73835add3431e3146","size":11958},

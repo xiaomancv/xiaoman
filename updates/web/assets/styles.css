@@ -340,6 +340,34 @@ pre.json {
 .empty { color: var(--muted); padding: 24px; text-align: center; }
 .loading { color: var(--muted); padding: 20px 0; }
 
+.market-tool {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  margin: 2px 2px 12px;
+}
+.market-tool .muted { font-size: 12px; }
+.market-list-card { margin-top: 0; }
+.market-item { align-items: center; }
+.market-item-name {
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.market-item .muted {
+  margin-top: 3px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.market-item .btn { flex: 0 0 auto; }
+@media (max-width: 640px) {
+  .market-tool { flex-wrap: wrap; }
+  .market-item .btn { min-height: 36px; }
+}
+
 @media (max-width: 900px) {
   html, body { height: 100%; }
   .login-wrap { padding: 18px; align-items: start; }

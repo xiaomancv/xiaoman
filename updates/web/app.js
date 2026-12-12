@@ -140,7 +140,7 @@ async function loginView(message = "") {
   let status = { configured: false, available: true };
   try { status = await api("/auth/status"); } catch (error) {
     if (!/401/.test(String(error.status || ""))) {
-      app.innerHTML = `<div class="login-wrap"><div class="login-card"><h1>ZeroClaw 控制台</h1><div class="error">${escapeHtml(error.message)}</div></div></div>`;
+      app.innerHTML = `<div class="login-wrap"><div class="login-card"><h1>小满控制台</h1><div class="error">${escapeHtml(error.message)}</div></div></div>`;
       return;
     }
   }
@@ -148,7 +148,7 @@ async function loginView(message = "") {
   app.innerHTML = `
     <div class="login-wrap">
       <div class="login-card">
-        <h1>ZeroClaw 控制台</h1>
+        <h1>小满控制台</h1>
         <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：设置密码并用配对码绑定。"}</p>
         ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
         <div class="field">
@@ -272,8 +272,8 @@ function shell(content) {
     <div class="shell">
       <aside class="sidebar">
         <div class="brand">
-          <div class="brand-mark">Z</div>
-          <div><div class="brand-name">ZeroClaw</div><div class="brand-sub">自建控制台</div></div>
+          <div class="brand-mark">X</div>
+          <div><div class="brand-name">小满</div><div class="brand-sub">自建控制台</div></div>
         </div>
         <nav class="nav">
           ${pages.map((page) => `<button data-page="${page}" class="${page === state.page ? "active" : ""}">${pageLabel(page)}</button>`).join("")}
@@ -1842,7 +1842,7 @@ async function renderPluginInstalled(box, data) {
 }
 
 async function renderPluginMarket(box, localData) {
-  const marketState = state.pluginMarket = state.pluginMarket || { source: "", url: "", msg: "", busy: false };
+  const marketState = state.pluginMarket = state.pluginMarket || { msg: "", busy: false };
   let data = {};
   try {
     data = await api("/auth/market/catalog");
@@ -1852,44 +1852,28 @@ async function renderPluginMarket(box, localData) {
   }
   const catalog = data.catalog;
   const catalogError = data.catalogError || "";
-  const source = data.source || "";
   const installed = data.installed || [];
   const installedNames = new Set(installed.map((p) => String(p.name || p.alias || "")));
   const items = (catalog && Array.isArray(catalog.plugins) ? catalog.plugins : []).filter((p) => p && p.url);
   box.innerHTML = `
     ${catalogError ? `<div class="error">读取市场清单失败：${escapeHtml(catalogError)}</div>` : ""}
-    ${catalog && !items.length ? `<div class="empty">市场清单里还没有插件</div>` : ""}
-    <div class="card">
-      <div class="card-title">导入插件</div>
-      <div class="muted">从插件包地址安装，装完自动重载。</div>
-      <div style="display:flex;gap:10px;align-items:center;margin-top:10px">
-        <button class="btn primary" id="plugin-import-open">导入安装</button>
-        <span class="muted" id="plugin-import-msg">${escapeHtml(marketState.msg)}</span>
-      </div>
+    <div class="market-tools">
+      <button class="btn primary" id="plugin-import-open">导入安装</button>
+      <span class="muted" id="plugin-import-msg">${escapeHtml(marketState.msg)}</span>
     </div>
-    <div class="card" style="margin-top:14px">
-      <div class="card-title">市场源</div>
-      <div class="muted">官方仓库地址已默认配置，切换到其他清单时才需要修改。</div>
-      <div class="field" style="margin-top:10px"><label for="market-source-input">市场源地址</label><input id="market-source-input" type="text" value="${escapeHtml(source)}" placeholder="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json" autocomplete="off"></div>
-      <div style="display:flex;gap:10px;align-items:center">
-        <button class="btn" id="market-source-save">保存市场源</button>
-        <span class="muted">${source ? escapeHtml(source) : "使用默认官方源"}</span>
-      </div>
-    </div>
-    <div class="card" style="margin-top:14px">
-      <div class="card-title">发现列表${catalog ? ` · ${escapeHtml(catalog.name || "")} ${escapeHtml(catalog.version || "")}` : ""}</div>
+    <div class="card market-list-card">
+      <div class="card-title">发现列表${catalog && catalog.name ? ` · ${escapeHtml(catalog.name)}` : ""}</div>
       <div class="list">
         ${items.map((plugin, index) => `
-          <div class="row">
+          <div class="row market-item">
             <span class="status-dot ok"></span>
             <div class="grow">
-              <div>${escapeHtml(plugin.name || "未命名插件")}</div>
+              <div class="market-item-name">${escapeHtml(plugin.name || "未命名插件")}</div>
               <div class="muted">${escapeHtml(plugin.description || "")} ${plugin.version ? "· v" + escapeHtml(plugin.version) : ""}</div>
             </div>
-            ${plugin.sha256 ? `<span class="tag" title="${escapeHtml(plugin.sha256)}">已签名</span>` : ""}
             <button class="btn ${installedNames.has(plugin.name) ? "" : "primary"}" data-market-install="${index}">${installedNames.has(plugin.name) ? "重装" : "安装"}</button>
           </div>
-        `).join("") || `<div class="empty">${catalog ? "市场清单为空" : "配置市场源后这里会列出可安装的插件"}</div>`}
+        `).join("") || `<div class="empty">${catalog ? "市场清单为空" : "暂无可安装的插件"}</div>`}
       </div>
     </div>`;
   document.getElementById("plugin-import-open").onclick = () => {
@@ -1934,17 +1918,6 @@ async function renderPluginMarket(box, localData) {
         btn.disabled = false;
       }
     };
-  };
-  document.getElementById("market-source-save").onclick = async () => {
-    const input = document.getElementById("market-source-input");
-    const u = input.value.trim();
-    try {
-      await api("/auth/market/source", { method: "POST", body: JSON.stringify({ url: u }) });
-      marketState.msg = "市场源已保存";
-      await renderPluginMarket(box, localData);
-    } catch (error) {
-      alert(`保存失败：${error.message}`);
-    }
   };
   document.querySelectorAll("[data-market-install]").forEach((button) => {
     button.onclick = async () => {

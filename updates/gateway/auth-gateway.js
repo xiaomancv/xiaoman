@@ -949,6 +949,17 @@ async function handleMarketApi(req, res, action) {
       const source = url.searchParams.get("url") || readMarketSource();
       const pluginsRes = await postUpstream("/api/plugins", headers, "", "GET").catch(() => ({ data: {} }));
       const installed = (pluginsRes.data && pluginsRes.data.plugins) || [];
+      // 渠道包（kernel 事务安装）不进 /api/plugins；setup 资产还在就算已安装，
+      // 否则市场条目永远显示「安装」、卸载重装后状态对不上。
+      const installedNames = new Set(installed.map((p) => String(p.name || p.alias || "")));
+      const installedFiles = new Set(installed.map((p) => String(p.file || "")));
+      try {
+        for (const entry of fs.readdirSync(PLUGIN_SETUP_DIR)) {
+          if (!installedNames.has(entry) && !installedFiles.has(entry)) {
+            installed.push({ name: entry, alias: entry, kind: "channel", source: "package" });
+          }
+        }
+      } catch {}
       let catalog = null, catalogError = "";
       if (source) {
         const tmp = path.join(DATA_DIR, ".market-manifest.tmp");

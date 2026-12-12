@@ -3072,7 +3072,7 @@ async function renderPlugins() {
   const plugins = data.plugins || [];
   const issues = data.issues || [];
   state.pluginTab = state.pluginTab || "installed";
-  const tabs = [["installed", "已安装"], ["settings", "插件设置"], ["market", "发现"]];
+  const tabs = [["installed", "已安装"], ["market", "发现"]];
   shell(`
     ${pageHead("插件", "管理已装插件与发现新插件", `<button class="btn" id="plugins-refresh">刷新</button>`)}
     <div class="settings-tabs">
@@ -3086,17 +3086,13 @@ async function renderPlugins() {
   const box = document.getElementById("plugin-content");
   if (!box) return;
   if (state.pluginTab === "market") return renderPluginMarket(box, data);
-  if (state.pluginTab === "settings") return renderPluginSettings(box, data);
   return renderPluginInstalled(box, data);
 }
 
 async function loadPluginSetups(plugins) {
   let setups = {};
   try { setups = (await api("/auth/market/setups")).setups || {}; } catch {}
-  const installedNames = new Set((plugins || []).map((p) => String(p.name || p.alias || "")));
-  return Object.fromEntries(
-    Object.entries(setups).filter(([pluginName]) => installedNames.has(pluginName)),
-  );
+  return setups || {};
 }
 
 function renderSetupCards(setups) {
@@ -3180,27 +3176,23 @@ function bindSetupCards(setups) {
   });
 }
 
-async function renderPluginSettings(box, data) {
-  const plugins = data.plugins || [];
-  const setups = await loadPluginSetups(plugins);
-  const cards = renderSetupCards(setups);
-  box.innerHTML = cards || `
-    <div class="card" style="margin-top:14px">
-      <div class="empty">已装插件没有可配置的渠道设置。</div>
-    </div>`;
-  bindSetupCards(setups);
-}
+
 
 async function renderPluginInstalled(box, data) {
   const enabled = Boolean(data.plugins_enabled);
   const wasm = Boolean(data.wasm_plugins_available);
   const plugins = data.plugins || [];
   const issues = data.issues || [];
+  // 渠道包（kernel 事务安装）不进 /api/plugins 列表，但 setup 资产在网关侧；
+  // 一起展示成「已安装」，设置入口直接放在每个插件条目里。
+  const setups = await loadPluginSetups();
+  const fileNames = new Set(plugins.map((p) => String(p.file || p.name || p.alias || "")));
+  const packagePlugins = Object.keys(setups).filter((name) => !fileNames.has(name));
   box.innerHTML = `
     <div class="grid cards">
       <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
       <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
-      <div class="card"><div class="card-title">已加载插件</div><div class="card-value">${plugins.length}</div></div>
+      <div class="card"><div class="card-title">已安装插件</div><div class="card-value">${plugins.length + packagePlugins.length}</div></div>
       <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
     </div>
     <div class="card" style="margin-top:14px">
@@ -3211,14 +3203,29 @@ async function renderPluginInstalled(box, data) {
       <div class="card">
         <div class="card-title">插件列表</div>
         <div class="list">
-          ${plugins.map((plugin) => `
+          ${plugins.map((plugin) => {
+            const name = String(plugin.file || plugin.name || plugin.alias || "");
+            const setup = setups[name];
+            return `
             <div class="row">
               <span class="status-dot ok"></span>
               <div class="grow"><div>${escapeHtml(plugin.name || plugin.alias || "未命名插件")}</div><div class="muted">${escapeHtml(plugin.description || plugin.path || "")}</div></div>
-              <button class="btn" data-plugin-uninstall="${escapeHtml(plugin.file || plugin.name || plugin.alias || "")}">卸载</button>
+              ${setup ? `<button class="btn" data-plugin-settings="${escapeHtml(name)}">设置</button>` : ""}
+              <button class="btn" data-plugin-uninstall="${escapeHtml(name)}">卸载</button>
               <span class="tag">${escapeHtml(plugin.version || plugin.kind || "已加载")}</span>
             </div>
-          `).join("") || `<div class="empty">还没有加载插件</div>`}
+            ${setup ? `<div data-plugin-settings-panel="${escapeHtml(name)}" hidden>${renderSetupCards({ [name]: setup })}</div>` : ""}`;
+          }).join("") || `<div class="empty">还没有安装插件</div>`}
+          ${packagePlugins.map((name) => `
+            <div class="row">
+              <span class="status-dot ok"></span>
+              <div class="grow"><div>${escapeHtml((setups[name] && setups[name].title) || name)}</div><div class="muted">渠道插件</div></div>
+              <button class="btn" data-plugin-settings="${escapeHtml(name)}">设置</button>
+              <button class="btn" data-plugin-uninstall="${escapeHtml(name)}">卸载</button>
+              <span class="tag">渠道</span>
+            </div>
+            <div data-plugin-settings-panel="${escapeHtml(name)}" hidden>${renderSetupCards({ [name]: setups[name] })}</div>
+          `).join("")}
         </div>
       </div>
       <div class="card">
@@ -3228,6 +3235,13 @@ async function renderPluginInstalled(box, data) {
         </div>
       </div>
     </div>`;
+  document.querySelectorAll("[data-plugin-settings]").forEach((button) => {
+    button.onclick = () => {
+      const panel = document.querySelector(`[data-plugin-settings-panel="${CSS.escape(button.dataset.pluginSettings)}"]`);
+      if (panel) panel.hidden = !panel.hidden;
+    };
+  });
+  bindSetupCards(setups);
   document.querySelectorAll("[data-plugin-uninstall]").forEach((button) => {
     button.onclick = async () => {
       const name = button.dataset.pluginUninstall;

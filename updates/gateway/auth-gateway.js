@@ -276,6 +276,61 @@ async function postUpstream(requestPath, headers, body, method = "POST") {
   throw lastError;
 }
 
+// 模板遗留会让内核拒绝 reload：①通道 enabled=true 但 token/secret 全空（reload 校验
+// 报 value is required）；②peer_group 指向被禁用/不存在的通道（报 invalid setting in
+// peer_groups）。写配置触发 reload 前先清这两类残留，新机器开箱即用。
+async function sanitizeConfigForReload(headers) {
+  const list = await postUpstream("/api/config/list", headers, "", "GET").catch(() => null);
+  const entries = (list && list.data && list.data.entries) || [];
+  const get = (path) => {
+    const e = entries.find((x) => x && x.path === path);
+    return e && e.populated ? String(e.value ?? "") : undefined;
+  };
+  const enabledInstances = [];
+  for (const e of entries) {
+    if (!e || !e.path || !e.path.startsWith("channels.")) continue;
+    const parts = e.path.split(".");
+    if (parts.length === 4 && parts[3] === "enabled" && String(e.value) === "true") {
+      enabledInstances.push(parts.slice(0, 3).join("."));
+    }
+  }
+  const writes = [];
+  for (const base of enabledInstances) {
+    // 该通道实例下任何必填凭据（最后一段是 *_token/*_secret/*_key/*_password）为空就禁用
+    const credEmpty = entries.some((e) => {
+      if (!e || !e.path || !e.path.startsWith(`${base}.`)) return false;
+      const key = e.path.split(".").pop();
+      if (!/^\w*(token|secret|key|password)\w*$/.test(key)) return false;
+      return e.populated && String(e.value ?? "") === "";
+    });
+    if (credEmpty) writes.push({ path: `${base}.enabled`, value: "false" });
+  }
+  // peer_groups.<name>.channel 不指向任何启用通道实例的组直接删掉
+  const groupNames = new Set(
+    entries
+      .filter((e) => e && e.path && e.path.startsWith("peer_groups."))
+      .map((e) => e.path.split(".")[1]),
+  );
+  for (const name of groupNames) {
+    const channel = get(`peer_groups.${name}.channel`);
+    // channel 值可以是通道类型（qq）或实例名（qq.default），按前缀匹配实例
+    const alive = channel && enabledInstances.some((inst) =>
+      inst === `channels.${channel}` || inst.startsWith(`channels.${channel}.`));
+    if (alive) continue;
+    if (!channel) continue; // 读不到 channel 的组不动，免误删
+    writes.push({ path: `peer_groups.${name}`, delKey: name });
+  }
+  if (!writes.length) return 0;
+  for (const w of writes) {
+    if (w.delKey) {
+      await postUpstream(`/api/config/map-key?path=${encodeURIComponent("peer_groups")}&key=${encodeURIComponent(w.delKey)}`, headers, "", "DELETE").catch(() => {});
+    } else {
+      await postUpstream("/api/config/prop", headers, JSON.stringify({ path: w.path, value: w.value }), "PUT").catch(() => {});
+    }
+  }
+  return writes.length;
+}
+
 function proxyHttp(req, res) {
   const isMagpie = req.url === MAGPIE_PREFIX || req.url.startsWith(`${MAGPIE_PREFIX}/`) ||
     req.url.startsWith(`${MAGPIE_PREFIX}-api/`) ||
@@ -1816,6 +1871,7 @@ async function handleChatSetting(req, res) {
     if (!CHAT_SETTING_PATHS.some((re) => re.test(path))) return sendJson(res, 400, { error: "不支持的设置项" });
     const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
     if (put.status < 200 || put.status >= 300) return sendJson(res, put.status, put.data || { error: "写入失败" });
+    await sanitizeConfigForReload(headers);
     const reload = await postUpstream("/admin/reload", headers, "");
     if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请稍后再试" });
     return sendJson(res, 200, { ok: true });
@@ -1983,6 +2039,7 @@ async function handleModelsApi(req, res, action) {
         if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
       }
       if (apiKey) setModelKey(ref, apiKey);
+      await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions" });
@@ -2004,6 +2061,7 @@ async function handleModelsApi(req, res, action) {
         return sendJson(res, result.status, { error: `删除失败${reason}` });
       }
       setModelKey(value, "");
+      await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true });
@@ -2066,6 +2124,7 @@ async function handleModelsApi(req, res, action) {
       catch (error) { return sendJson(res, 500, { error: error.message }); }
       const remove = await postUpstream(`/api/config/map-key?path=${encodeURIComponent("providers.models.openai")}&key=${encodeURIComponent(`magpie_${id}`)}`, headers, "", "DELETE");
       if (remove.status >= 300 && remove.status !== 404) return sendJson(res, remove.status, { error: "magpie 组已删，但清理 ZeroClaw provider 失败" });
+      await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true });
@@ -2169,6 +2228,7 @@ async function handleModelsApi(req, res, action) {
         const select = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: saved[0] }), "PUT");
         if (select.status < 200 || select.status >= 300) return sendJson(res, select.status, select.data || { error: "切换当前模型失败" });
       }
+      await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true, mode: "multi", saved, selected: currentHasConfig ? currentProvider : saved[0] });
@@ -2267,6 +2327,7 @@ async function handleModelsApi(req, res, action) {
       const selected = body.kind === "group" ? `openai.magpie_${body.id}` : value;
       const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: selected }), "PUT");
       if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: "切换模型失败" });
+      await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
       return sendJson(res, 200, { ok: true, value: selected });

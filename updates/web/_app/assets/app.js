@@ -3847,7 +3847,7 @@ async function openModelManageOverlay(ref, row, onSaved) {
     document.getElementById("mm-save-status").textContent = "保存中…";
     try {
       const result = await api("/auth/models/save-multi", { method: "POST", body: JSON.stringify({
-        agent: state.agent, models: [...picked], groupBase: alias,
+        agent: state.agent, models: [...picked], groupBase: alias, family, alias,
       }) });
       document.getElementById("mm-save-status").textContent = "";
       overlay.remove();

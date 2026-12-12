@@ -1,5 +1,13 @@
 {
   "name": "小满官方插件市场",
   "maintainer": "xiaomancv",
-  "plugins": []
+  "plugins": [
+    {
+      "name": "qq-channel-demo.wasm",
+      "description": "QQ 渠道插件（演示占位，用于验证插件市场发现与安装流程）",
+      "version": "0.1.0",
+      "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/wasm/qq-channel-demo.wasm",
+      "sha256": "93a44bbb96c751218e4c00d479e4c14358122a389acca16205b1e4d0dc5f9476"
+    }
+  ]
 }

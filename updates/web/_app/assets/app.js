@@ -3000,19 +3000,55 @@ function guessMime(name, type) {
   }[ext] || "application/octet-stream";
 }
 
+async function maybeCompressImage(file, type) {
+  if (!UPLOAD_IMAGE_TYPES.includes(type) || type === "image/gif" || file.size <= 512 * 1024) {
+    return { file, type, compressed: false };
+  }
+  try {
+    const bitmap = await createImageBitmap(file);
+    const maxSide = 1600;
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+    const w = Math.max(1, Math.round(bitmap.width * scale));
+    const h = Math.max(1, Math.round(bitmap.height * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    if (type === "image/png" || type === "image/webp") {
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(0, 0, w, h);
+    }
+    ctx.drawImage(bitmap, 0, 0, w, h);
+    bitmap.close && bitmap.close();
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.82));
+    if (!blob || blob.size >= file.size) return { file, type, compressed: false };
+    const base = file.name.replace(/\.[^.]+$/, "") || "image";
+    return { file: new File([blob], `${base}.jpg`, { type: "image/jpeg" }), type: "image/jpeg", compressed: true };
+  } catch (_) {
+    return { file, type, compressed: false };
+  }
+}
+
 async function uploadAttachment(event) {
   const input = event.target;
-  const file = input.files?.[0];
+  let file = input.files?.[0];
   const status = document.getElementById("upload-status");
   if (!file) return;
-  const type = guessMime(file.name, String(file.type || "").toLowerCase());
+  let type = guessMime(file.name, String(file.type || "").toLowerCase());
   const isImage = UPLOAD_IMAGE_TYPES.includes(type);
   if (!isImage && file.size > UPLOAD_FILE_LIMIT) {
     if (status) status.textContent = `文件过大（上限 20MB）：${file.name}`;
     input.value = "";
     return;
   }
-  if (status) status.textContent = `上传中：${file.name}`;
+  if (isImage) {
+    if (status) status.textContent = `处理图片：${file.name}`;
+    const out = await maybeCompressImage(file, type);
+    file = out.file;
+    type = out.type;
+    if (out.compressed && status) status.textContent = `已压缩到 ${(file.size / 1024).toFixed(0)}KB，上传中：${file.name}`;
+  }
+  if (status && !status.textContent.startsWith("已压缩")) status.textContent = `上传中：${file.name}`;
   input.disabled = true;
   try {
     const data = await api(`/api/upload?agent=${encodeURIComponent(state.agent)}&name=${encodeURIComponent(file.name)}`, {

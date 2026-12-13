@@ -1663,6 +1663,11 @@ function modelsUrl(base) {
   return hasVersionPath(base) ? `${base}/models` : `${base}/v1/models`;
 }
 
+// 上游要求流式请求的识别（如 OpenMinds 返回 400 stream_required，提示 set "stream": true）。
+function isStreamRequired(text) {
+  return /stream[_ ]?required|只支持流式|set\s+"?stream"?\s*:\s*true|requires?\s+(a\s+)?stream(ing)?\s+request/i.test(String(text || ""));
+}
+
 // 前缀端点是否可用。判定标准是「按当前配置真能调通」，不是「端口开着」：
 //   1) GET /models 只用来判地址是否可达、没配 Key 时给 needkey；
 //   2) 真正决定绿/红点的是按 wire_api 发的一次最小调用（带配置里的模型名）；
@@ -1704,19 +1709,29 @@ async function probeEndpoint(uri, opts = {}) {
           || (j.models && j.models[0] && (j.models[0].name || j.models[0].model)) || "");
       } catch {}
     }
-    // 第二步：按配置协议发真实调用。
+    // 第二步：按配置协议发真实调用。streamRequired=1 时请求体带 stream:true
+    // 重试——某些站点（OpenMinds）只接受流式请求，非流式一律 400。
+    let streamRequired = 0;
     const name = configuredModel || listedName || "probe";
     const call = async (kind) => {
       const isResp = kind === "responses";
-      const res = await fetch(`${prefix}${isResp ? "/responses" : "/chat/completions"}`, {
-        method: "POST", signal: controller.signal,
-        headers: { "content-type": "application/json", authorization: "Bearer " + authKey },
-        body: JSON.stringify(isResp
-          ? { model: name, input: "hi", max_output_tokens: 1, store: false }
-          : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }),
-      }).catch(() => null);
-      if (!res) return null;
-      return { code: res.status, text: (await res.text().catch(() => "")).slice(0, 2000) };
+      const attempt = async (streamFlag) => {
+        const res = await fetch(`${prefix}${isResp ? "/responses" : "/chat/completions"}`, {
+          method: "POST", signal: controller.signal,
+          headers: { "content-type": "application/json", authorization: "Bearer " + authKey },
+          body: JSON.stringify(isResp
+            ? { model: name, input: "hi", max_output_tokens: 1, store: false, ...(streamFlag ? { stream: true } : {}) }
+            : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: Boolean(streamFlag) }),
+        }).catch(() => null);
+        if (!res) return null;
+        return { code: res.status, text: (await res.text().catch(() => "")).slice(0, 2000) };
+      };
+      const r = await attempt(streamRequired);
+      if (r && !streamRequired && r.code >= 400 && r.code < 500 && isStreamRequired(r.text)) {
+        streamRequired = 1;
+        return attempt(1);
+      }
+      return r;
     };
     const verdict = (r, kind) => {
       if (!r) return { status: "offline", ok: false, detail: "调用接口时网络中断" };
@@ -1740,6 +1755,8 @@ async function probeEndpoint(uri, opts = {}) {
     // 能试通则说明配置协议错了，红点要给「协议不匹配」提示而不是单纯离线。
     const firstKind = wireApi === "responses" ? "responses" : "chat";
     const first = verdict(await call(firstKind), firstKind);
+    // 探测发现上游只收流式请求：返回标记，调用方负责把 provider_extra 写进内核配置。
+    if (streamRequired && first.ok) return { ...first, streamRequired: true, detail: "该站点只接受流式请求，已自动启用流式适配" };
     if (first.status === "notfound" || first.status === "wrongwire") {
       const other = firstKind === "chat" ? "responses" : "chat";
       const alt = verdict(await call(other), other);
@@ -1786,13 +1803,21 @@ async function detectWireApi(baseUri, apiKey) {
   const chat = await post("/chat/completions", {
     model: "wire-api-probe", messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false,
   });
+  // 只接受流式请求的站点：非流式探测报 400 stream_required，先记下来，
+  // 后面按流式重试再定协议。
+  const chatNeedsStream = chat.status >= 400 && chat.status < 500 && isStreamRequired(chat.text);
+  const chatFinal = chatNeedsStream
+    ? await post("/chat/completions", {
+      model: "wire-api-probe", messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: true,
+    })
+    : chat;
   // 明确拒绝 chat completions 的站点（如只开 Responses 的第三方），按错误文案识别。
-  if (/unsupported_endpoint|only supports|responses api|use \/v1\/responses/i.test(chat.text)) return "responses";
-  if (chat.status >= 200 && chat.status < 300) return "chat_completions";
+  if (/unsupported_endpoint|only supports|responses api|use \/v1\/responses/i.test(chatFinal.text)) return "responses";
+  if (chatFinal.status >= 200 && chatFinal.status < 300) return "chat_completions";
   // 401/403：端点存在但 Key 不对，无法判断协议，保守按 chat 处理（多数站点兼容）。
-  if (chat.status === 401 || chat.status === 403) return "chat_completions";
+  if (chatFinal.status === 401 || chatFinal.status === 403) return "chat_completions";
   // 404：路径不存在，看看 Responses 端点是否在。
-  if (chat.status === 404) {
+  if (chatFinal.status === 404) {
     const resp = await post("/responses", {
       model: "wire-api-probe", input: [{ role: "user", content: "hi" }], max_output_tokens: 1, store: false,
     });
@@ -1858,11 +1883,18 @@ async function probeLocalEndpoint(chatUrl, opts = {}) {
   if ((listed.code === 401 || listed.code === 403) && !realKey) return authFail(listed.code);
   const listedName = listed.reachableName || "";
   const name = configuredModel || listedName || "probe";
+  let streamRequired = 0;
   const call = async (kind) => {
     const isResp = kind === "responses";
-    return request(`${base}/v1${isResp ? "/responses" : "/chat/completions"}`, JSON.stringify(isResp
-      ? { model: name, input: "hi", max_output_tokens: 1, store: false }
-      : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }));
+    const attempt = (streamFlag) => request(`${base}/v1${isResp ? "/responses" : "/chat/completions"}`, JSON.stringify(isResp
+      ? { model: name, input: "hi", max_output_tokens: 1, store: false, ...(streamFlag ? { stream: true } : {}) }
+      : { model: name, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: Boolean(streamFlag) }));
+    const r = await attempt(streamRequired);
+    if (r && r.code && !streamRequired && r.code >= 400 && r.code < 500 && isStreamRequired(r.text)) {
+      streamRequired = 1;
+      return attempt(1);
+    }
+    return r;
   };
   const verdict = (r) => {
     if (!r.code) return { status: "offline", ok: false, detail: r.detail || "网络不可达" };
@@ -1882,6 +1914,7 @@ async function probeLocalEndpoint(chatUrl, opts = {}) {
   };
   const firstKind = wireApi === "responses" ? "responses" : "chat";
   const first = verdict(await call(firstKind));
+  if (streamRequired && first.ok) return { ...first, streamRequired: true, detail: "该站点只接受流式请求，已自动启用流式适配" };
   if (first.status === "notfound" || first.status === "wrongwire") {
     const alt = verdict(await call(firstKind === "chat" ? "responses" : "chat"));
     if (alt.status === "online") return { ...alt, detail: "接口可连接（按 Responses 协议调用成功）" };
@@ -2115,10 +2148,22 @@ async function handleModelsApi(req, res, action) {
         if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
       }
       if (apiKey) setModelKey(ref, apiKey);
+      // 保存后立刻用真实配置探测一次；站点只收流式请求时把 provider_extra
+      // 一起写进内核配置，用户不用手工处理（未配 Key 时跳过，探测本来就不准）。
+      let streamAdapted = false;
+      if (!isProviderPlaceholder && effectiveKey && wireApi) {
+        const probe = await probeEndpoint(baseUri, { apiKey: effectiveKey, model: isProviderPlaceholder ? "" : model, wireApi }).catch(() => null);
+        if (probe && probe.streamRequired) {
+          const extra = await postUpstream("/api/config/prop", headers, JSON.stringify({
+            path: `${prefix}.provider_extra`, value: { stream: true },
+          }), "PUT");
+          if (extra.status >= 200 && extra.status < 300) streamAdapted = true;
+        }
+      }
       await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions" });
+      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions", stream_adapted: streamAdapted });
     }
     if (action === "custom" && req.method === "DELETE") {
       const body = await readJson(req);
@@ -2229,10 +2274,22 @@ async function handleModelsApi(req, res, action) {
       } catch {}
       if (!/^https?:\/\//i.test(uri)) return sendJson(res, 200, { status: "unknown", ok: false, detail: "没有可探测的 http 地址" });
       const result = await probeEndpoint(uri, { apiKey: getModelKey(`${family}.${alias}`), model, wireApi });
+      // 探测发现站点只收流式请求：直接把 provider_extra 写进内核配置并 reload，
+      // 不等用户重新保存。写失败不拦绿点，只在 detail 里说明。
+      let streamAdapted = false;
+      if (result.streamRequired && validAlias(alias) && alias !== "default" && !alias.startsWith("agent_")) {
+        const extra = await postUpstream("/api/config/prop", headers, JSON.stringify({
+          path: `providers.models.${family}.${alias}.provider_extra`, value: { stream: true },
+        }), "PUT");
+        if (extra.status >= 200 && extra.status < 300) {
+          streamAdapted = true;
+          await postUpstream("/admin/reload", headers, "").catch(() => {});
+        }
+      }
       const detail = String(result.detail || "").slice(0, 300);
       return sendJson(res, 200, {
         status: result.status, ok: Boolean(result.ok), reachable: result.reachableName || "",
-        model, detail: detail,
+        model, detail: detail, stream_adapted: streamAdapted,
       });
     }
     if (action === "save-multi" && req.method === "POST") {
@@ -2255,12 +2312,13 @@ async function handleModelsApi(req, res, action) {
       if (!validFamily(srcFamily) || !validAlias(srcAlias)) return sendJson(res, 400, { error: "无效的源模型" });
       const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
       if (list.status >= 300) return sendJson(res, list.status, list.data || { error: "读取配置失败" });
-      const fields = { uri: "", wireApi: "" };
+      const fields = { uri: "", wireApi: "", streamExtra: "" };
       const srcPrefix = `providers.models.${srcFamily}.${srcAlias}.`;
       for (const entry of (list.data && list.data.entries) || []) {
         if (!entry || !entry.populated) continue;
         if (entry.path === `${srcPrefix}uri`) fields.uri = String(entry.value || "");
         if (entry.path === `${srcPrefix}wire_api`) fields.wireApi = String(entry.value || "");
+        if (entry.path === `${srcPrefix}provider_extra`) fields.streamExtra = String(entry.value || "");
       }
       if (!/^https?:\/\//i.test(fields.uri)) return sendJson(res, 400, { error: "源模型没有有效的接口地址" });
       const srcKey = getModelKey(`${srcFamily}.${srcAlias}`);
@@ -2297,6 +2355,7 @@ async function handleModelsApi(req, res, action) {
           [`${prefix}.uri`, fields.uri],
         ];
         if (fields.wireApi) writes.push([`${prefix}.wire_api`, fields.wireApi]);
+        if (fields.streamExtra) writes.push([`${prefix}.provider_extra`, fields.streamExtra]);
         let bad = false;
         for (const [path, value] of writes) {
           const r = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");

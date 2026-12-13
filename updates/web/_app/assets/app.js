@@ -3795,7 +3795,7 @@ async function openModelManageOverlay(ref, row, onSaved) {
             family, alias, uri: row.uriRaw, model: name,
           }) });
           probes.set(name, result);
-          document.getElementById("mm-test-result").textContent = `${name}：${result.status === "online" ? "可连接" : result.status === "needkey" ? "地址通但缺 API Key" : `连不上${result.detail ? "：" + result.detail : ""}`}`;
+          document.getElementById("mm-test-result").textContent = `${name}：${result.status === "online" ? (result.stream_adapted ? "可连接（已自动启用流式适配）" : "可连接") : result.status === "needkey" ? "地址通但缺 API Key" : `连不上${result.detail ? "：" + result.detail : ""}`}`;
         } catch (error) {
           probes.set(name, { status: "offline", detail: error.message });
           document.getElementById("mm-test-result").textContent = `${name}：检测失败（${error.message}）`;
@@ -4193,6 +4193,7 @@ async function renderModelsTab() {
         }) });
         await loadChatSettings();
         await renderModelsTab();
+        setStatus("em-status", "");
       } catch (error) { setStatus("em-status", `失败：${error.message}`); }
     };
   }

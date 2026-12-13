@@ -2415,7 +2415,7 @@ function openFullView(index) {
           <button class="btn" id="msg-full-close">关闭</button>
         </div>
       </div>
-      <div class="msg-full-body">${renderMessageContent(message.content, index)}</div>
+      <div class="msg-full-body">${renderMessageContent(displayContent(message), index)}</div>
     </div>`;
   document.body.appendChild(overlay);
   document.getElementById("msg-full-close").onclick = () => overlay.remove();
@@ -2529,13 +2529,21 @@ function renderApprovalCard(message, index) {
     </div>`;
 }
 
+// 内核落库的 user 消息自带 [CURRENT DATE & TIME: ...] 前缀，气泡里只显示正文。
+// 只在渲染层剥，不动存储（syncMissedReply 靠原文匹配库内容）。
+function displayContent(message) {
+  const raw = String(message.content ?? "");
+  if (message.role !== "user") return raw;
+  return raw.replace(/^\s*\[(?:CURRENT DATE[^\]]*|\d{4}-\d{2}-\d{2}[^\]]*)\]\s*\n*/i, "");
+}
+
 function renderMessages() {
   const box = document.getElementById("messages");
   if (!box) return;
   const items = state.messages.map((message, index) => {
     if (message.role === "approval") return renderApprovalCard(message, index);
     const typing = state.typing && state.typing.index === index;
-    const content = typing ? message.content.slice(0, state.typing.shown) : message.content;
+    const content = typing ? message.content.slice(0, state.typing.shown) : displayContent(message);
     return `
     <div class="msg ${escapeHtml(message.role)}${typing ? " streaming" : ""}">
       <div class="msg-body">${message.role === "system" ? escapeHtml(content) : renderMessageContent(content, index)}</div>

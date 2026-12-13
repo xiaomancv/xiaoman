@@ -4,6 +4,11 @@ on:
   push:
     branches: [build/native-stream-kernel]
   workflow_dispatch:
+    inputs:
+      dummy:
+        description: "Build trigger"
+        required: false
+        default: "1"
 
 permissions:
   contents: read

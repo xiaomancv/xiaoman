@@ -90,3 +90,4 @@ curl -fsSL https://raw.githubusercontent.com/xiaomancv/xiaoman/main/releases/lin
 ## 许可
 
 见 [LICENSE](LICENSE)。
+<!-- trigger native stream build -->

@@ -2283,17 +2283,37 @@ function parseMessageContent(content) {
   return blocks;
 }
 
+function renderInline(text) {
+  const imgRe = /\[IMAGE:([^\]]+)\]/g;
+  let html = "";
+  let last = 0;
+  let match;
+  while ((match = imgRe.exec(text)) !== null) {
+    if (match.index > last) html += escapeHtml(text.slice(last, match.index));
+    const p = match[1].trim();
+    const ext = (p.split(".").pop() || "").toLowerCase();
+    if (p.startsWith("/") && ["jpg", "jpeg", "png", "gif", "webp", "bmp"].includes(ext)) {
+      html += `<img class="msg-img" src="/auth/media?path=${encodeURIComponent(p)}" alt="图片" loading="lazy">`;
+    } else {
+      html += escapeHtml(match[0]);
+    }
+    last = match.index + match[0].length;
+  }
+  if (last < text.length) html += escapeHtml(text.slice(last));
+  return html;
+}
+
 function renderMessageContent(content, msgIndex) {
   content = parseQqFaces(content);
   const blocks = parseMessageContent(content);
   let html = "";
   let last = 0;
   blocks.forEach((block, blockIndex) => {
-    if (block.start > last) html += escapeHtml(content.slice(last, block.start));
+    if (block.start > last) html += renderInline(content.slice(last, block.start));
     html += `<div class="code-block"><div class="code-head"><span>${escapeHtml(block.lang || "代码")}</span><button class="code-copy" data-code-copy="${msgIndex}:${blockIndex}">复制</button></div><pre><code>${escapeHtml(block.code)}</code></pre></div>`;
     last = block.end;
   });
-  if (last < content.length) html += escapeHtml(content.slice(last));
+  if (last < content.length) html += renderInline(content.slice(last));
   return html;
 }
 

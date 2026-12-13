@@ -2706,6 +2706,29 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  // IM/插件收到的图片是内核数据目录里的本地绝对路径，浏览器拿不到。这里经登录校验后
+  // 放行数据目录下的图片文件（不限具体渠道或 agent），路径必须落在根目录内、后缀为常见
+  // 图片，防止穿越读任意文件。ZC_MEDIA_ROOT 可覆盖根目录以适配别的部署形态。
+  if (url.pathname === "/auth/media") {
+    if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+    const raw = url.searchParams.get("path") || "";
+    const mediaRoot = path.resolve(process.env.ZC_MEDIA_ROOT || ZC_HOME_DIR);
+    const resolved = path.resolve(raw);
+    const ext = path.extname(resolved).toLowerCase();
+    if (!raw.startsWith("/") || !ext || ![".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"].includes(ext)) {
+      return sendJson(res, 400, { error: "仅支持图片文件" });
+    }
+    if (resolved !== mediaRoot && !resolved.startsWith(mediaRoot + path.sep)) {
+      return sendJson(res, 403, { error: "路径不在允许范围" });
+    }
+    let stat;
+    try { stat = fs.statSync(resolved); } catch { return sendJson(res, 404, { error: "文件不存在" }); }
+    if (!stat.isFile() || stat.size > 32 * 1024 * 1024) return sendJson(res, 400, { error: "文件不可用" });
+    const mime = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp" }[ext];
+    res.writeHead(200, { "Content-Type": mime, "Content-Length": stat.size, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" });
+    return fs.createReadStream(resolved).pipe(res);
+  }
+
   if (url.pathname === "/auth/dashboard/model") {
     return handleDashboardModel(req, res, url.searchParams.get("agent"));
   }

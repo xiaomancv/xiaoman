@@ -322,7 +322,68 @@ async function sanitizeConfigForReload(headers) {
     if (!channel) continue; // 读不到 channel 的组不动，免误删
     writes.push({ path: `peer_groups.${name}`, delKey: name });
   }
-  if (!writes.length) return 0;
+  // 模型别名去重：同一 family+model+uri+wire_api 的重复登记（历史 save-multi
+  // 幂等修复前的遗留）只留一个，其他自动删掉——任何机器自愈，不需要手工清配置。
+  // 不动 default / agent_* / magpie_*（路由组入口）/ 没填模型的供应商占位条目。
+  const providerRefs = new Map(); // ref -> { fam, alias, model, uri, wireApi }
+  for (const e of entries) {
+    const m = e && e.populated && e.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.model$/);
+    if (!m) continue;
+    const [, fam, alias] = m;
+    if (alias === "default" || alias.startsWith("agent_") || alias.startsWith("magpie_")) continue;
+    const field = (suffix) => {
+      const x = entries.find((y) => y && y.path === `providers.models.${fam}.${alias}.${suffix}`);
+      return x && x.populated ? String(x.value ?? "") : "";
+    };
+    const model = String(e.value ?? "");
+    const uri = field("uri");
+    if (!model || !uri) continue; // 占位供应商条目不动
+    providerRefs.set(`${fam}.${alias}`, { fam, alias, model, uri, wireApi: field("wire_api") });
+  }
+  const currentRefs = new Set(
+    entries
+      .filter((e) => e && e.populated && /^agents\.[^.]+\.model_provider$/.test(e.path))
+      .map((e) => String(e.value ?? "")),
+  );
+  const dupGroups = new Map(); // key -> refs[]
+  for (const [ref, info] of providerRefs) {
+    const k = `${info.fam}|${info.model}|${info.uri}|${info.wireApi || ""}`;
+    if (!dupGroups.has(k)) dupGroups.set(k, []);
+    dupGroups.get(k).push(ref);
+  }
+  let dupDeleted = 0;
+  for (const refs of dupGroups.values()) {
+    if (refs.length < 2) continue;
+    // 保留当前对话正在用的别名，避免打断；没在用的留字典序最小的
+    const keeper = refs.find((r) => currentRefs.has(r)) || [...refs].sort()[0];
+    let changed = false;
+    for (const dup of refs) {
+      if (dup === keeper) continue;
+      const info = providerRefs.get(dup);
+      await postUpstream(`/api/config/map-key?path=${encodeURIComponent(`providers.models.${info.fam}`)}&key=${encodeURIComponent(info.alias)}`, headers, "", "DELETE").catch(() => {});
+      dupDeleted += 1;
+      changed = true;
+      // 密钥与勾选清单跟着迁到保留的别名，保证它功能等价
+      if (!getModelKey(keeper) && getModelKey(dup)) setModelKey(keeper, getModelKey(dup));
+      setModelKey(dup, "");
+
+      // 指向被删别名的 agent 切到保留的别名
+      for (const e of entries) {
+        if (e && e.populated && /^agents\.[^.]+\.model_provider$/.test(e.path) && String(e.value ?? "") === dup) {
+          await postUpstream("/api/config/prop", headers, JSON.stringify({ path: e.path, value: keeper }), "PUT").catch(() => {});
+        }
+      }
+    }
+    if (changed) {
+      const prefs = loadModelPrefs();
+      for (const agentName of Object.keys(prefs)) {
+        if (!Array.isArray(prefs[agentName])) continue;
+        prefs[agentName] = [...new Set(prefs[agentName].map((ref) => (refs.includes(ref) && ref !== keeper ? keeper : ref)))];
+      }
+      saveModelPrefs(prefs);
+    }
+  }
+  if (!writes.length && !dupDeleted) return 0;
   for (const w of writes) {
     if (w.delKey) {
       await postUpstream(`/api/config/map-key?path=${encodeURIComponent("peer_groups")}&key=${encodeURIComponent(w.delKey)}`, headers, "", "DELETE").catch(() => {});
@@ -330,7 +391,17 @@ async function sanitizeConfigForReload(headers) {
       await postUpstream("/api/config/prop", headers, JSON.stringify({ path: w.path, value: w.value }), "PUT").catch(() => {});
     }
   }
-  return writes.length;
+  return writes.length + dupDeleted;
+}
+
+// 设置页兜底自愈：不依赖写配置动作，打开设置页也会触发一次守卫清理（60 秒节流）。
+// 这样用户正常使用就能触发自动修复，不依赖手工干预。
+let lastGuardRunAt = 0;
+function maybeRunConfigGuard(headers) {
+  const now = Date.now();
+  if (now - lastGuardRunAt < 60_000) return;
+  lastGuardRunAt = now;
+  sanitizeConfigForReload(headers).catch(() => {});
 }
 
 function proxyHttp(req, res) {
@@ -1912,6 +1983,9 @@ async function handleModelsApi(req, res, action) {
   const headers = { authorization: `Bearer ${session.token}` };
   const url = new URL(req.url, "http://localhost");
   try {
+    if (action === "status" && req.method === "GET") {
+      maybeRunConfigGuard(headers);
+    }
     if (action === "status" && req.method === "GET") {
       const agentName = String(url.searchParams.get("agent") || "simple_agent");
       const propPath = (path) => `/api/config/prop?path=${encodeURIComponent(path)}`;

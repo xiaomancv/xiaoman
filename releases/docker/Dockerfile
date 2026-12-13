@@ -7,9 +7,9 @@ FROM debian:12-slim
 
 ARG UPDATES_URL=https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
 ARG RELEASE_TAG=20261211.1
-# 原生 QQ 内核（manifest 里 bin/zeroclaw 条目也会带同样的 url/sha，二者保持同源）
-ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/native-qq-kernel-20261212/zeroclaw-qq-native-musl
-ARG KERNEL_SHA256=e7b428ae707f95134f9683fc151d41de5f44e7ea375cfec34041daaf8df1cb24
+# 原生流式 QQ 内核（manifest 里 bin/zeroclaw 条目也会带同样的 url/sha，二者保持同源）
+ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/native-stream-kernel-20261213/zeroclaw-native-stream-qq-musl
+ARG KERNEL_SHA256=55135701957218888efafee8cd11dc4f604e5b77b797e2ce502d5981dda70639
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \

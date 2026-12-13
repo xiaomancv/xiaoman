@@ -3234,8 +3234,22 @@ async function renderPluginInstalled(box, data) {
   const setups = await loadPluginSetups();
   const fileNames = new Set(plugins.map((p) => String(p.file || p.name || p.alias || "")));
   const packagePlugins = Object.keys(setups).filter((name) => !fileNames.has(name));
-  box.innerHTML = `
+  const hasWasm = plugins.length > 0;
+  // 原生通道不需要 wasm 插件系统：没有真 wasm 插件时，隐藏插件系统统计、插件目录、加载问题。
+  const statsHtml = hasWasm ? `
     <div class="grid cards">
+      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
+      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
+      <div class="card"><div class="card-title">已安装插件</div><div class="card-value">${plugins.length + packagePlugins.length}</div></div>
+      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
+    </div>
+    <div class="card" style="margin-top:14px">
+      <div class="card-title">插件目录</div>
+      <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
+    </div>` : "";
+  box.innerHTML = `
+    ${statsHtml}
+    <div class="grid two" style="margin-top:14px">    <div class="grid cards">
       <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
       <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
       <div class="card"><div class="card-title">已安装插件</div><div class="card-value">${plugins.length + packagePlugins.length}</div></div>
@@ -3261,7 +3275,7 @@ async function renderPluginInstalled(box, data) {
               <span class="tag">${escapeHtml(plugin.version || plugin.kind || "已加载")}</span>
             </div>
             ${setup ? `<div data-plugin-settings-panel="${escapeHtml(name)}" hidden>${renderSetupCards({ [name]: setup })}</div>` : ""}`;
-          }).join("") || `<div class="empty">还没有安装插件</div>`}
+          }).join("") || (packagePlugins.length ? "" : `<div class="empty">还没有安装插件</div>`)}
           ${packagePlugins.map((name) => `
             <div class="row">
               <span class="status-dot ok"></span>
@@ -3274,12 +3288,12 @@ async function renderPluginInstalled(box, data) {
           `).join("")}
         </div>
       </div>
-      <div class="card">
+      ${issues.length ? `<div class="card">
         <div class="card-title">加载问题</div>
         <div class="list">
-          ${issues.map((issue) => `<div class="row"><span class="status-dot err"></span><div class="grow">${escapeHtml(typeof issue === "string" ? issue : JSON.stringify(issue))}</div></div>`).join("") || `<div class="empty">没有加载问题</div>`}
+          ${issues.map((issue) => `<div class="row"><span class="status-dot err"></span><div class="grow">${escapeHtml(typeof issue === "string" ? issue : JSON.stringify(issue))}</div></div>`).join("")}
         </div>
-      </div>
+      </div>` : ""}
     </div>`;
   document.querySelectorAll("[data-plugin-settings]").forEach((button) => {
     button.onclick = () => {

@@ -21,8 +21,9 @@ ARG_URL="${1:-}"
 log() { echo "[xiaoman-update] $*"; }
 die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 [ -f "$CONF" ] && source "$CONF" || true
-# 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）
-XM_MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
+# 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）。
+# 用 ${VAR-default} 而非 :-：显式设成空串表示强制直连，不能回退到默认镜像（镜像缓存旧 manifest 的坑）。
+XM_MIRRORS="${XIAOMAN_MIRRORS-https://ghfast.top/ https://gh-proxy.com/}"
 [ -d "$APP_DIR" ] || die "程序目录不存在：$APP_DIR"
 command -v sha256sum >/dev/null || die "缺少 sha256sum"
 command -v node >/dev/null || die "缺少 node（网关已依赖）"

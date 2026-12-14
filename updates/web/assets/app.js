@@ -2303,7 +2303,19 @@ function renderInline(text) {
   return html;
 }
 
+// 模型偶尔把工具调用的原始 JSON / 安全策略报错复述进正文。
+// 只在渲染层剥掉这些内部过程，不动存储（复制按钮和历史同步仍用原文）。
+function stripInternalToolNoise(raw) {
+  let out = String(raw ?? "");
+  out = out.replace(/^[ \t]*\{[^\n]*\}[ \t]*$/gm, (line) =>
+    /tool_calls|reasoning_content|tool_call_id|call_[a-f0-9]{6,}|"arguments"|"function"/.test(line) ? "" : line);
+  out = out.replace(/^[ \t]*(?:Error:\s*)?(?:Path |Command )?(?:blocked|not allowed) by security policy[^\n]*$/gim, "");
+  out = out.replace(/^[ \t]*"(?:tool_calls|reasoning_content|tool_call_id|function|arguments)"[ \t]*:[^\n]*$/gm, "");
+  return out.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 function renderMessageContent(content, msgIndex) {
+  content = stripInternalToolNoise(content);
   content = parseQqFaces(content);
   const blocks = parseMessageContent(content);
   let html = "";

@@ -1,0 +1,64 @@
+diff --git a/crates/zeroclaw-providers/src/multimodal.rs b/crates/zeroclaw-providers/src/multimodal.rs
+index e33cccf..b9120a9 100644
+--- a/crates/zeroclaw-providers/src/multimodal.rs
++++ b/crates/zeroclaw-providers/src/multimodal.rs
+@@ -2875,6 +2875,37 @@ async fn normalize_remote_image(
+     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+ }
+ 
++/// Long-edge pixel ceiling for images inlined into provider requests. Camera
++/// originals routinely exceed 4000px on the long edge, which base64-encodes to
++/// several megabytes of payload and tokenizes into millions of tokens — a
++/// single photo can overflow the model's context window. Downscaling to this
++/// bound preserves screenshot text legibility for vision models while keeping
++/// per-image payloads in the tens-of-KB range.
++const VISION_INLINE_MAX_EDGE_PX: u32 = 1280;
++
++/// Re-encode an image whose long edge exceeds [`VISION_INLINE_MAX_EDGE_PX`] to
++/// a JPEG at that bound. Returns `None` for images already within the bound or
++/// payloads that fail to decode (callers fall back to the original bytes, and
++/// downstream decoders surface their own corruption error).
++fn downscale_image_for_vision(mime: &str, bytes: &[u8]) -> Option<(String, Vec<u8>)> {
++    let format = image_format_for_mime("", mime).ok()?;
++    let decoded = image::load_from_memory_with_format(bytes, format).ok()?;
++    let (width, height) = (decoded.width(), decoded.height());
++    let long_edge = width.max(height);
++    if long_edge <= VISION_INLINE_MAX_EDGE_PX {
++        return None;
++    }
++    let scale = f32::from(VISION_INLINE_MAX_EDGE_PX) / long_edge as f32;
++    let new_width = ((width as f32 * scale).round() as u32).max(1);
++    let new_height = ((height as f32 * scale).round() as u32).max(1);
++    let resized = decoded.resize_exact(new_width, new_height, image::imageops::FilterType::Lanczos3);
++    let mut out = std::io::Cursor::new(Vec::with_capacity(256 * 1024));
++    resized
++        .write_to(&mut out, image::ImageFormat::Jpeg)
++        .ok()?;
++    Some(("image/jpeg".to_string(), out.into_inner()))
++}
++
+ async fn normalize_local_image(
+     source: &str,
+     max_bytes: usize,
+@@ -2921,6 +2952,10 @@ async fn normalize_local_image(
+ 
+     validate_within_budget(source, &mime, &bytes, remaining_budget).await?;
+ 
++    let (mime, bytes) = downscale_image_for_vision(&mime, &bytes)
++        .map(|(m, b)| (m, Cow::Owned(b)))
++        .unwrap_or_else(|| (mime.to_string(), Cow::Owned(bytes)));
++
+     Ok(format!("data:{mime};base64,{}", STANDARD.encode(bytes)))
+ }
+ 
+@@ -2995,6 +3030,10 @@ async fn normalize_local_image_cached(
+ 
+     validate_within_budget(source, &mime, &bytes, remaining_budget).await?;
+ 
++    let (mime, bytes) = downscale_image_for_vision(&mime, &bytes)
++        .map(|(m, b)| (m, Cow::Owned(b)))
++        .unwrap_or_else(|| (mime.to_string(), Cow::Owned(bytes)));
++
+     let data_uri = format!("data:{mime};base64,{}", STANDARD.encode(&bytes));
+     cache.insert(source.to_string(), cache_len, mtime, data_uri.clone());
+     Ok(data_uri)

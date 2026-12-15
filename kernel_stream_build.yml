@@ -4,11 +4,6 @@ on:
   push:
     branches: [build/native-stream-kernel]
   workflow_dispatch:
-    inputs:
-      dummy:
-        description: "Build trigger"
-        required: false
-        default: "1"
 
 permissions:
   contents: read
@@ -36,6 +31,10 @@ jobs:
       - name: Apply native stream patch
         working-directory: kernel
         run: git apply --check ../assets/kernel-stream.patch && git apply ../assets/kernel-stream.patch
+
+      - name: Apply vision downscale patch
+        working-directory: kernel
+        run: git apply --check ../assets/kernel-downscale.patch && git apply ../assets/kernel-downscale.patch
 
       - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
         with:

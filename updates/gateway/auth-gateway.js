@@ -2732,6 +2732,142 @@ const server = http.createServer(async (req, res) => {
   if (url.pathname === "/auth/dashboard/model") {
     return handleDashboardModel(req, res, url.searchParams.get("agent"));
   }
+// ===== 团队 / 后台任务 API（随发行仓库同步，非本地补丁） =====
+const TEAM_CONTROL_DB = process.env.XIAOMAN_TEAM_DB || path.join(ZC_HOME_DIR, "data/cron/jobs.db");
+const TEAM_CONFIG_FILE = process.env.XIAOMAN_TEAM_CONFIG || path.join(ZC_HOME_DIR, "config.toml");
+const TEAM_AGENT_RULES = process.env.XIAOMAN_TEAM_RULES || path.join(ZC_HOME_DIR, "agents/complex_agent/workspace/AGENTS.md");
+const TEAM_CANCEL_DIR = process.env.XIAOMAN_TEAM_CANCEL_DIR || path.join(ZC_HOME_DIR, "data/delegate-cancel");
+
+function teamTaskDb() {
+  // 后台委派任务和控制面都在 ZeroClaw 的 state.sqlite / control_plane.db。
+  // 优先 control_plane.db（新内核），找不到再试 state.sqlite（旧布局）。
+  const candidates = [
+    process.env.XIAOMAN_TEAM_TASKS_DB || path.join(ZC_HOME_DIR, "data/control_plane.db"),
+    path.join(ZC_HOME_DIR, "data/state.sqlite"),
+    path.join(ZC_HOME_DIR, "state/state.sqlite"),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) || candidates[0];
+}
+function teamRunPython(code) {
+  return new Promise((resolve) => {
+    execFile("python3", ["-c", code], { encoding: "utf8", timeout: 20000 }, (err, stdout, stderr) => {
+      if (err && !stdout) return resolve({ ok: false, error: String(stderr || err.message || err).slice(0, 300) });
+      resolve(stdout && stdout.trim() ? { ok: true, out: stdout.trim() } : { ok: false, error: String(stderr || "无输出").slice(0, 300) });
+    });
+    return;
+  });
+}
+async function teamListTasks() {
+  const db = teamTaskDb();
+  if (!fs.existsSync(db)) return { ok: true, tasks: [], db };
+  const r = await teamRunPython(`
+import sqlite3, json
+c=sqlite3.connect("file:${db.replace(/'/g, "''")}?mode=ro", uri=True); c.row_factory=sqlite3.Row
+rows=[]
+for x in c.execute("select id,kind,agent,status,started_at,finished_at,progress,error from tasks order by started_at desc limit 100"):
+    d=dict(x); d["progress"]=(d.get("progress") or "")[:400]; d["error"]=(d.get("error") or "")[:300]
+    rows.append(d)
+print(json.dumps(rows,ensure_ascii=False))
+`);
+  if (!r.ok) return { ok: false, error: r.error };
+  try { return { ok: true, tasks: JSON.parse(r.out), db }; }
+  catch { return { ok: false, error: "任务数据解析失败" }; }
+}
+function teamConfigView() {
+  const txt = fs.existsSync(TEAM_CONFIG_FILE) ? fs.readFileSync(TEAM_CONFIG_FILE, "utf8") : "";
+  const delegates = [];
+  const re = /\[\[agents\.([A-Za-z0-9_.-]+)\.delegates\]\]\s*\n([\s\S]*?)(?=\n\[\[|\n\[|$)/g;
+  let m;
+  while ((m = re.exec(txt))) {
+    const agent = (m[2].match(/^\s*agent\s*=\s*"([^"]+)"/m) || [])[1] || "";
+    const mode = (m[2].match(/^\s*mode\s*=\s*"([^"]+)"/m) || [])[1] || "";
+    if (agent) delegates.push({ owner: m[1], agent, mode });
+  }
+  const rules = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "";
+  const i = rules.indexOf("## 团队工作规则");
+  return {
+    delegates,
+    enabled: delegates.some((d) => d.owner === "complex_agent"),
+    announce: /delegate_announce/.test(txt),
+    rulePreview: i >= 0 ? rules.slice(i, i + 700) : "",
+    ruleFile: TEAM_AGENT_RULES,
+  };
+}
+
+const TEAM_RULE_TEXT = "## 团队工作规则（后台任务）\n\n- 用户要求查看后台任务进度时，用 `delegate` 的 `list_results` / `check_result` 查，不要猜。\n- 用户要求改任务/插话（新目标、换方向、停掉）时，按 `list_results` → `cancel_task` → 重新 `delegate` 执行；旧任务不要再本地重复做。\n- 只有用户明说「你自己做/别派」时才本地做；用户没说时按默认。\n";
+function teamWriteRules() {
+  const original = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "# AGENTS.md\n";
+  const i = original.indexOf("## 团队工作规则");
+  let next;
+  if (i >= 0) {
+    const j = original.indexOf("\n## ", i + 3);
+    next = j >= 0
+      ? original.slice(0, i) + TEAM_RULE_TEXT + original.slice(j + 1)
+      : original.slice(0, i) + TEAM_RULE_TEXT;
+  } else {
+    next = original.trimEnd() + "\n\n" + TEAM_RULE_TEXT;
+  }
+  if (next !== original) {
+    const bak = TEAM_AGENT_RULES + ".bak-before-team-rules";
+    if (!fs.existsSync(bak)) fs.writeFileSync(bak, original);
+    fs.mkdirSync(path.dirname(TEAM_AGENT_RULES), { recursive: true });
+    fs.writeFileSync(TEAM_AGENT_RULES, next);
+  }
+  return { changed: next !== original, file: TEAM_AGENT_RULES };
+}
+
+async function handleTeamApi(req, res, action) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "团队接口只支持 POST" });
+  let params = {};
+  try { params = await readJson(req); } catch {}
+  if (action === "tasks") {
+    const r = await teamListTasks();
+    return sendJson(res, r.ok ? 200 : 400, r);
+  }
+  if (action === "config") return sendJson(res, 200, teamConfigView());
+  if (action === "config_set") {
+    const enabled = Boolean(params.enabled);
+    let txt = fs.existsSync(TEAM_CONFIG_FILE) ? fs.readFileSync(TEAM_CONFIG_FILE, "utf8") : "";
+    const bak = TEAM_CONFIG_FILE + ".bak-before-team-ui";
+    if (!fs.existsSync(bak)) fs.copyFileSync(TEAM_CONFIG_FILE, bak);
+    let next = txt;
+    if (enabled && !/\[\[agents\.complex_agent\.delegates\]\]/.test(txt)) {
+      next = txt.replace(/(\[agents\.complex_agent\]\n)/,
+        "$1\n[[agents.complex_agent.delegates]]\nagent = \"simple_agent\"\nmode = \"independent\"\n");
+    } else if (!enabled) {
+      next = txt.replace(/\[\[agents\.complex_agent\.delegates\]\]\n\s*agent\s*=\s*"simple_agent"\n\s*mode\s*=\s*"independent"\n?/g, "");
+    }
+    if (next !== txt) fs.writeFileSync(TEAM_CONFIG_FILE, next);
+    const rules = enabled ? teamWriteRules() : { changed: false, file: TEAM_AGENT_RULES };
+    return sendJson(res, 200, { ok: true, enabled, configChanged: next !== txt, rulesWritten: rules.changed, note: "重启内核后生效" });
+  }
+  if (action === "rules_set") {
+    const r = teamWriteRules();
+    return sendJson(res, 200, { ok: true, ...r });
+  }
+  if (action === "cancel") {
+    const id = String(params.task_id || "");
+    if (!/^[A-Za-z0-9_-]{6,80}$/.test(id)) return sendJson(res, 400, { error: "task_id 不合法" });
+    const db = teamTaskDb();
+    const r = await teamRunPython(`
+import sqlite3
+c=sqlite3.connect(${JSON.stringify(db)})
+cur=c.execute("update tasks set status='Cancelled',finished_at=datetime('now'),error=coalesce(error,'')||' cancelled by console' where id=? and status='Running'",(${JSON.stringify(id)},))
+c.commit(); print(cur.rowcount)
+`);
+    fs.mkdirSync(TEAM_CANCEL_DIR, { recursive: true });
+    fs.writeFileSync(path.join(TEAM_CANCEL_DIR, id + ".json"), JSON.stringify({ task_id: id, at: new Date().toISOString(), source: "team-console" }));
+    return sendJson(res, 200, { ok: true, marked: r.ok && Number(r.out) > 0, task_id: id, note: "已标记取消；worker 由内核监督周期收敛" });
+  }
+  return sendJson(res, 404, { error: "未知团队动作" });
+}
+
+
+  if (url.pathname.startsWith("/auth/team/")) {
+    return handleTeamApi(req, res, url.pathname.slice("/auth/team/".length));
+  }
   if (url.pathname.startsWith("/auth/market/")) {
     return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));
   }

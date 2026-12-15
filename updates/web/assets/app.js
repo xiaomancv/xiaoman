@@ -1330,7 +1330,118 @@ const state = {
 
 const app = document.getElementById("app");
 const pages = ["conversation", "dashboard", "plugins"];
-const settingPages = ["config", "backup", "magpie", "models", "about"];
+// ===== 团队 / 子代理面板（随发行仓库同步） =====
+let teamPanelEl = null;
+let teamPollTimer = null;
+
+function teamApi(action, params) {
+  return api(`/auth/team/${encodeURIComponent(action)}`, {
+    method: "POST", body: JSON.stringify(params || {}),
+  });
+}
+function teamStatusLabel(s) {
+  return ({ Running: "运行中", Completed: "已完成", Failed: "失败", Cancelled: "已取消", Lost: "失联", TimedOut: "超时", Paused: "暂停" })[s] || s || "未知";
+}
+function teamTaskHtml(t) {
+  const running = t.status === "Running";
+  const when = t.finished_at || t.started_at || "";
+  return `<div class="card" style="padding:10px;margin-bottom:8px">
+    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+      <strong>${escapeHtml(String(t.id || t.task_id || "").slice(0, 18))}</strong>
+      <span style="font-size:12px;color:${running ? "#b8860b" : "#666"}">${escapeHtml(teamStatusLabel(t.status))}</span>
+    </div>
+    <div class="muted" style="font-size:12px;margin-top:4px">代理 ${escapeHtml(t.agent || "-")} · ${escapeHtml(String(when).slice(0, 19))}</div>
+    ${t.error ? `<div style="font-size:12px;color:#b00;margin-top:4px">${escapeHtml(String(t.error).slice(0, 160))}</div>` : ""}
+    ${running ? `<button class="btn danger mini" style="margin-top:6px" data-team-cancel="${escapeHtml(t.id || t.task_id)}">取消任务</button>` : ""}
+  </div>`;
+}
+async function teamRefreshTasks() {
+  const box = document.getElementById("team-task-list");
+  const badge = document.getElementById("team-badge");
+  if (!box) return;
+  try {
+    const data = await teamApi("tasks");
+    const tasks = (data.tasks || []).filter((t) => t.kind === "delegate" || !t.kind);
+    box.innerHTML = tasks.map(teamTaskHtml).join("") || `<div class="muted">暂无后台任务</div>`;
+    const running = tasks.filter((t) => t.status === "Running").length;
+    if (badge) badge.textContent = running ? String(running) : "";
+    box.querySelectorAll("[data-team-cancel]").forEach((b) => {
+      b.onclick = async () => {
+        if (!confirm("取消这个后台任务？取消后让小满按新要求重派即可。")) return;
+        b.disabled = true; b.textContent = "取消中…";
+        try { await teamApi("cancel", { task_id: b.dataset.teamCancel }); await teamRefreshTasks(); }
+        catch (e) { alert("取消失败：" + (e.message || e)); b.disabled = false; b.textContent = "取消任务"; }
+      };
+    });
+  } catch (e) {
+    box.innerHTML = `<div class="muted">读取失败：${escapeHtml(e.message || String(e))}</div>`;
+  }
+}
+function teamClosePanel() {
+  if (teamPollTimer) { clearInterval(teamPollTimer); teamPollTimer = null; }
+  if (teamPanelEl) { teamPanelEl.remove(); teamPanelEl = null; }
+}
+async function teamOpenPanel() {
+  teamClosePanel();
+  const el = document.createElement("div");
+  el.style.cssText = "position:fixed;top:52px;right:18px;width:min(420px,92vw);max-height:78vh;overflow:auto;background:#fff;border:1px solid #ddd;border-radius:12px;box-shadow:0 12px 40px #0003;z-index:9999;padding:14px";
+  el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <strong>团队 / 后台任务</strong>
+      <div><button class="btn mini" id="team-open-setting">设置</button> <button class="btn mini" id="team-close">关闭</button></div>
+    </div>
+    <div class="muted" style="font-size:12px;margin-bottom:8px">这里显示小满派给子代理的任务。取消后让小满按新要求重派即可。</div>
+    <div id="team-task-list"><div class="muted">加载中…</div></div>`;
+  document.body.appendChild(el);
+  teamPanelEl = el;
+  el.querySelector("#team-close").onclick = teamClosePanel;
+  el.querySelector("#team-open-setting").onclick = async () => {
+    teamClosePanel(); state.page = "settings"; state.setting = "team"; await renderApp();
+  };
+  await teamRefreshTasks();
+  teamPollTimer = setInterval(teamRefreshTasks, 5000);
+}
+
+async function renderTeamTab() {
+  const box = document.getElementById("setting-content");
+  if (!box) return;
+  let cfg;
+  try { cfg = await teamApi("config"); } catch (e) { cfg = { delegates: [], rulePreview: e.message || String(e) }; }
+  const members = (cfg.delegates || []).map((d) => `${escapeHtml(d.owner)} → ${escapeHtml(d.agent)}（${escapeHtml(d.mode || "default")}）`).join("<br>") || "未配置";
+  box.innerHTML = `<div class="card">
+    <div class="card-title">团队 / 子代理</div>
+    <div class="muted">开启后，小满可以把耗时任务交给后台成员，自己继续跟你回话；结果会自动回投 QQ。</div>
+    <div class="field" style="margin-top:12px"><label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="team-enabled" ${cfg.enabled ? "checked" : ""}>启用后台委派</label></div>
+    <div class="field"><label>当前成员</label><div>${members}</div></div>
+    <div class="field"><label>任务进展</label><div class="muted">对话页顶部「团队」按钮可查看/取消后台任务。</div></div>
+    <div id="team-msg" class="muted" style="margin-top:8px"></div>
+    <button class="btn primary" id="team-save">保存设置</button> <button class="btn" id="team-rules-reset">重新写入团队规则</button>
+  </div>
+  <div class="card">
+    <div class="card-title">规则（写在人设里，给小满看）</div>
+    <div class="muted">规则文件：complex_agent 的 AGENTS.md。开关团队不会删规则；界面只展示，改文字请直接编辑该文件。</div>
+    <pre style="white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto;background:#fafafa;border:1px solid #eee;padding:8px;border-radius:6px">${escapeHtml(cfg.rulePreview || "（未写入规则）")}</pre>
+  </div>`;
+  const save = document.getElementById("team-save");
+  if (save) save.onclick = async () => {
+    save.disabled = true; save.textContent = "保存中…";
+    try {
+      const r = await teamApi("config_set", { enabled: document.getElementById("team-enabled").checked });
+      document.getElementById("team-msg").textContent = r.enabled ? "已保存，重启后生效" : "已关闭";
+    } catch (e) { alert("保存失败：" + (e.message || e)); }
+    save.disabled = false; save.textContent = "保存设置";
+  };
+  const reset = document.getElementById("team-rules-reset");
+  if (reset) reset.onclick = async () => {
+    reset.disabled = true; reset.textContent = "写入中…";
+    try {
+      const r = await teamApi("rules_set");
+      document.getElementById("team-msg").textContent = r.changed ? "团队规则已写入人设" : "规则已是最新，无需改动";
+    } catch (e) { alert("写入失败：" + (e.message || e)); }
+    reset.disabled = false; reset.textContent = "重新写入团队规则";
+  };
+}
+
+const settingPages = ["config", "backup", "magpie", "models", "team", "about"];
 const CONFIG_TABS = ["overview", "memory", "logs", "raw"];
 
 function escapeHtml(value) {
@@ -1626,7 +1737,7 @@ function pageLabel(page) {
 
 function settingLabel(page) {
   return {
-    config: "配置", backup: "备份", magpie: "magpie", models: "模型", about: "关于",
+    config: "配置", backup: "备份", magpie: "magpie", models: "模型", team: "团队", about: "关于",
   }[page] || page;
 }
 
@@ -2063,7 +2174,7 @@ function renderConversation() {
         <div class="chat-toolbar">
           <button class="session-toggle inline" id="session-toggle" aria-label="切换会话列表">${state.sessionDrawerOpen ? "»" : "«"}</button>
           <div class="title">${escapeHtml(activeLabel)}</div>
-          <div class="conn"><span class="status-dot" id="conn-dot"></span><span id="conn-text">未连接</span></div>
+          <div class="conn" id="team-btn" title="团队 / 后台任务" style="cursor:pointer"><span class="status-dot" id="conn-dot"></span><span id="conn-text">未连接</span> · 团队<span id="team-badge"></span></div>
         </div>
         <div class="messages" id="messages"></div>
         <div class="composer">
@@ -2750,6 +2861,8 @@ function setConnection(connected, text) {
   const label = document.getElementById("conn-text");
   if (dot) dot.className = `status-dot ${connected ? "ok" : "err"}`;
   if (label) label.textContent = text;
+  const teamBtn = document.getElementById("team-btn");
+  if (teamBtn) teamBtn.onclick = teamOpenPanel;
 }
 
 function scheduleReconnect(reason, immediate = false) {
@@ -3680,6 +3793,8 @@ async function renderSettingContent() {
           if (!popup) window.location.href = "/magpie-web/";
         });
       }
+    } else if (state.setting === "team") {
+      await renderTeamTab();
     } else if (state.setting === "about") {
       await renderAboutTab(box);
     }

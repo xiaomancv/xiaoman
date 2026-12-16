@@ -2773,6 +2773,51 @@ print(json.dumps(rows,ensure_ascii=False))
   try { return { ok: true, tasks: JSON.parse(r.out), db }; }
   catch { return { ok: false, error: "任务数据解析失败" }; }
 }
+function teamSection(txt, header) {
+  const esc = header.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const m = txt.match(new RegExp("\\[" + esc + "\\]\\s*\\n([\\s\\S]*?)(?=\\n\\[\\[|\\n\\[|$)"));
+  return m ? m[1] : "";
+}
+function teamField(section, key) {
+  const m = section.match(new RegExp("^\\s*" + key + "\\s*=\\s*\"([^\"]+)\"","m"));
+  return m ? m[1] : "";
+}
+function teamModelLabel(txt, agent) {
+  const agentSec = teamSection(txt, "agents." + agent);
+  const provider = teamField(agentSec, "model_provider");
+  if (!provider) return "";
+  const pSec = teamSection(txt, "providers.models." + provider);
+  const model = teamField(pSec, "model");
+  const name = teamField(pSec, "name");
+  const uri = teamField(pSec, "uri");
+  if (model) {
+    const tag = model.length > 34 ? model.slice(0, 34) + "…" : model;
+    const isLocal = /^https?:\/\/(127\.|localhost|192\.168\.|10\.|172\.)/.test(uri) || name === "ollama";
+    if (isLocal) return "本地 · " + tag;
+    let vendor = "";
+    const mu = uri.match(/^https?:\/\/([^/]+)/);
+    if (mu) {
+      const h = mu[1].toLowerCase();
+      if (/anthropic/.test(h)) vendor = "Anthropic";
+      else if (/openai/.test(h)) vendor = "OpenAI";
+      else if (/azure|openai\.azure/.test(h)) vendor = "Azure";
+      else if (/deepseek/.test(h)) vendor = "DeepSeek";
+      else if (/dashscope|aliyun/.test(h)) vendor = "通义";
+      else if (/moonshot/.test(h)) vendor = "Moonshot";
+      else vendor = h.split(":")[0];
+    }
+    return (vendor || name || "云端") + " · " + tag;
+  }
+  return name || provider;
+}
+function teamRulesBody() {
+  const rules = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "";
+  const i = rules.indexOf("## 团队工作规则");
+  if (i < 0) return "";
+  const j = rules.indexOf("\n## ", i + 3);
+  const section = j >= 0 ? rules.slice(i, j) : rules.slice(i);
+  return section.replace(/^## 团队工作规则[^\n]*\n?/, "").trim();
+}
 function teamConfigView() {
   const txt = fs.existsSync(TEAM_CONFIG_FILE) ? fs.readFileSync(TEAM_CONFIG_FILE, "utf8") : "";
   const delegates = [];
@@ -2781,15 +2826,13 @@ function teamConfigView() {
   while ((m = re.exec(txt))) {
     const agent = (m[2].match(/^\s*agent\s*=\s*"([^"]+)"/m) || [])[1] || "";
     const mode = (m[2].match(/^\s*mode\s*=\s*"([^"]+)"/m) || [])[1] || "";
-    if (agent) delegates.push({ owner: m[1], agent, mode });
+    if (agent) delegates.push({ owner: m[1], agent, mode, model: teamModelLabel(txt, agent) });
   }
-  const rules = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "";
-  const i = rules.indexOf("## 团队工作规则");
   return {
     delegates,
     enabled: delegates.some((d) => d.owner === "complex_agent"),
     announce: /delegate_announce/.test(txt),
-    rulePreview: i >= 0 ? rules.slice(i, i + 700) : "",
+    ruleContent: teamRulesBody(),
     ruleFile: TEAM_AGENT_RULES,
   };
 }
@@ -2843,9 +2886,30 @@ async function handleTeamApi(req, res, action) {
     const rules = enabled ? teamWriteRules() : { changed: false, file: TEAM_AGENT_RULES };
     return sendJson(res, 200, { ok: true, enabled, configChanged: next !== txt, rulesWritten: rules.changed, note: "重启内核后生效" });
   }
+  if (action === "rules_save") {
+    const body = typeof params.rules === "string" ? params.rules.trim() : "";
+    if (!body) return sendJson(res, 400, { error: "规则内容不能为空" });
+    const original = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "# AGENTS.md\n";
+    const section = "## 团队工作规则（后台任务）\n\n" + body + "\n";
+    const i = original.indexOf("## 团队工作规则");
+    let next;
+    if (i >= 0) {
+      const j = original.indexOf("\n## ", i + 3);
+      next = j >= 0 ? original.slice(0, i) + section + original.slice(j + 1) : original.slice(0, i) + section;
+    } else {
+      next = original.trimEnd() + "\n\n" + section;
+    }
+    const bak = TEAM_AGENT_RULES + ".bak-before-team-rules";
+    if (!fs.existsSync(bak)) fs.writeFileSync(bak, original);
+    if (next !== original) {
+      fs.mkdirSync(path.dirname(TEAM_AGENT_RULES), { recursive: true });
+      fs.writeFileSync(TEAM_AGENT_RULES, next);
+    }
+    return sendJson(res, 200, { ok: true, changed: next !== original, file: TEAM_AGENT_RULES });
+  }
   if (action === "rules_set") {
     const r = teamWriteRules();
-    return sendJson(res, 200, { ok: true, ...r });
+    return sendJson(res, 200, { ok: true, ...r, content: teamRulesBody() });
   }
   if (action === "cancel") {
     const id = String(params.task_id || "");

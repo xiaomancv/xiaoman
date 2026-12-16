@@ -1406,7 +1406,11 @@ async function renderTeamTab() {
   if (!box) return;
   let cfg;
   try { cfg = await teamApi("config"); } catch (e) { cfg = { delegates: [], rulePreview: e.message || String(e) }; }
-  const members = (cfg.delegates || []).map((d) => `${escapeHtml(d.owner)} → ${escapeHtml(d.agent)}（${escapeHtml(d.mode || "default")}）`).join("<br>") || "未配置";
+  const ownerName = (o) => o === "complex_agent" ? "小满" : (o || "未知");
+  const modeName = (m) => ({ independent: "独立模式", supervised: "监督模式", default: "默认模式" })[m] || m || "默认模式";
+  const members = (cfg.delegates || []).map((d) =>
+    `${escapeHtml(ownerName(d.owner))} → ${escapeHtml(d.model || d.agent)}（${escapeHtml(modeName(d.mode))}）`
+  ).join("<br>") || "未配置";
   box.innerHTML = `<div class="card">
     <div class="card-title">团队 / 子代理</div>
     <div class="muted">开启后，小满可以把耗时任务交给后台成员，自己继续跟你回话；结果会自动回投 QQ。</div>
@@ -1414,30 +1418,45 @@ async function renderTeamTab() {
     <div class="field"><label>当前成员</label><div>${members}</div></div>
     <div class="field"><label>任务进展</label><div class="muted">对话页顶部「团队」按钮可查看/取消后台任务。</div></div>
     <div id="team-msg" class="muted" style="margin-top:8px"></div>
-    <button class="btn primary" id="team-save">保存设置</button> <button class="btn" id="team-rules-reset">重新写入团队规则</button>
+    <button class="btn primary" id="team-save">保存设置</button>
   </div>
   <div class="card">
     <div class="card-title">规则（写在人设里，给小满看）</div>
-    <div class="muted">规则文件：complex_agent 的 AGENTS.md。开关团队不会删规则；界面只展示，改文字请直接编辑该文件。</div>
-    <pre style="white-space:pre-wrap;font-size:12px;max-height:260px;overflow:auto;background:#fafafa;border:1px solid #eee;padding:8px;border-radius:6px">${escapeHtml(cfg.rulePreview || "（未写入规则）")}</pre>
+    <div class="muted">这里可以自己改写规则，保存后立即生效，无需重启。小满会按这里的规则决定什么时候派活、怎么改任务。</div>
+    <textarea id="team-rules-text" style="width:100%;min-height:200px;box-sizing:border-box;font-size:12px;line-height:1.6;padding:8px;border:1px solid #ddd;border-radius:6px">${escapeHtml(cfg.ruleContent || "")}</textarea>
+    <div style="margin-top:8px">
+      <button class="btn primary" id="team-rules-save">保存规则</button>
+      <button class="btn" id="team-rules-reset">重置为默认规则</button>
+    </div>
   </div>`;
   const save = document.getElementById("team-save");
   if (save) save.onclick = async () => {
     save.disabled = true; save.textContent = "保存中…";
     try {
       const r = await teamApi("config_set", { enabled: document.getElementById("team-enabled").checked });
-      document.getElementById("team-msg").textContent = r.enabled ? "已保存，重启后生效" : "已关闭";
+      document.getElementById("team-msg").textContent = r.enabled ? "已保存，重启内核后生效" : "已关闭";
     } catch (e) { alert("保存失败：" + (e.message || e)); }
     save.disabled = false; save.textContent = "保存设置";
   };
+  const saveRules = document.getElementById("team-rules-save");
+  if (saveRules) saveRules.onclick = async () => {
+    saveRules.disabled = true; saveRules.textContent = "保存中…";
+    try {
+      const r = await teamApi("rules_save", { rules: document.getElementById("team-rules-text").value });
+      document.getElementById("team-msg").textContent = r.changed ? "规则已保存" : "规则没有改动";
+    } catch (e) { alert("保存失败：" + (e.message || e)); }
+    saveRules.disabled = false; saveRules.textContent = "保存规则";
+  };
   const reset = document.getElementById("team-rules-reset");
   if (reset) reset.onclick = async () => {
+    if (!confirm("重置会覆盖你改过的规则，恢复成默认内容。继续？")) return;
     reset.disabled = true; reset.textContent = "写入中…";
     try {
       const r = await teamApi("rules_set");
-      document.getElementById("team-msg").textContent = r.changed ? "团队规则已写入人设" : "规则已是最新，无需改动";
-    } catch (e) { alert("写入失败：" + (e.message || e)); }
-    reset.disabled = false; reset.textContent = "重新写入团队规则";
+      document.getElementById("team-rules-text").value = r.content || "";
+      document.getElementById("team-msg").textContent = r.changed ? "已重置为默认规则" : "规则已是默认，无需改动";
+    } catch (e) { alert("重置失败：" + (e.message || e)); }
+    reset.disabled = false; reset.textContent = "重置为默认规则";
   };
 }
 

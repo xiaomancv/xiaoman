@@ -17,6 +17,43 @@ PID_FILE="$DATA_ROOT/daemon.pid"
 LOG="$DATA_ROOT/logs"
 mkdir -p "$LOG"
 
+# setsid 会立刻 fork 并让原进程退出，`$!` 记下的是 setsid 的进程号，不是真正的
+# daemon。写进 pid 文件后，stop_daemon 按它 kill 会 kill 不到真进程 → 旧 daemon
+# 不死 → 新 daemon 报 "another ZeroClaw process owns the config state" 起不来。
+# 这里直接扫 /proc/<pid>/cmdline，按固定子串精确匹配真进程号。
+# 必须排除 shell 包装进程（cmdline 首段是 bash/sh/dash/zsh/ash）：否则调用方
+# 的命令行里只要出现同样的字符串，就会匹配到自己，把自己 kill 掉。
+_proc_matches() {
+  local pid="$1" needle="$2" first
+  first="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -1)"
+  case "$first" in
+    bash|sh|dash|zsh|ash|setsid|nohup|env|timeout|"") return 1;;
+  esac
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$needle"
+}
+
+capture_pid() {
+  local pid_file="$1" needle="$2" pid="" p
+  for _ in $(seq 1 30); do
+    for p in /proc/[0-9]*; do
+      [ -r "$p/cmdline" ] || continue
+      if _proc_matches "${p#/proc/}" "$needle"; then
+        pid="${p#/proc/}"; break
+      fi
+    done
+    [ -n "$pid" ] && break
+    sleep 0.5
+  done
+  if [ -n "$pid" ]; then
+    echo "$pid" > "$pid_file"
+    echo "[restart-kernel] 真进程 pid=$pid 已写入 $pid_file"
+  else
+    echo "[restart-kernel] 警告：未匹配到真进程（$needle）" >&2
+    return 1
+  fi
+  return 0
+}
+
 stop_daemon() {
   local pid=""
   [ -f "$PID_FILE" ] && pid="$(tr -dc '0-9' < "$PID_FILE")"
@@ -55,8 +92,9 @@ ZC_PORT="${ZEROCLAW_PORT:-42617}"
 cd "$APP_DIR" || exit 1
 HOME="${HOME:-$DATA_ROOT}" setsid nohup ./bin/zeroclaw --config-dir "$ZC_HOME" daemon --port "$ZC_PORT" --host 127.0.0.1 \
   > "$LOG/daemon.out" 2>&1 < /dev/null &
-echo $! > "$PID_FILE"
-echo "[restart-kernel] daemon 已重启 pid=$(cat "$PID_FILE") port=$ZC_PORT"
+# setsid 的 $! 不是真 daemon 进程号，按 cmdline 重新抓
+capture_pid "$PID_FILE" "daemon --port"
+echo "[restart-kernel] daemon 已重启 pid=$(cat "$PID_FILE" 2>/dev/null) port=$ZC_PORT"
 
 # 等内核重新监听，最多 30 秒
 for _ in $(seq 1 30); do

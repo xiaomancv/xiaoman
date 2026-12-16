@@ -186,18 +186,52 @@ LOG="$DATA_ROOT/logs"; mkdir -p "\$LOG"
 APP="$APP_DIR"
 cd "\$APP"
 
+# setsid 会立刻 fork 并让原进程退出，\$! 记下的是 setsid 的进程号，不是真进程。
+# pid 文件记错会让热更 apply 的 stop_service 杀不掉旧进程，新进程因抢不到
+# config state 锁起不来（"another ZeroClaw process owns the config state"）。
+# 所以按 /proc/<pid>/cmdline 精确抓真进程号。
+# 必须排除 shell 包装进程（cmdline 首段是 bash/sh/dash/zsh/ash）：否则调用方
+# 的命令行里只要出现同样的字符串，就会匹配到自己，把自己 kill 掉。
+_proc_matches() {
+  local pid="\$1" needle="\$2" first
+  first="\$(tr '\\\\0' '\\\\n' < "/proc/\$pid/cmdline" 2>/dev/null | head -1)"
+  case "\$first" in
+    bash|sh|dash|zsh|ash|setsid|nohup|env|timeout|"") return 1;;
+  esac
+  tr '\\\\0' ' ' < "/proc/\$pid/cmdline" 2>/dev/null | grep -qF -- "\$needle"
+}
+
+capture_pid() {
+  local pid_file="\$1" needle="\$2" pid="" p
+  for _ in \$(seq 1 30); do
+    for p in /proc/[0-9]*; do
+      [ -r "\$p/cmdline" ] || continue
+      if _proc_matches "\${p#/proc/}" "\$needle"; then
+        pid="\${p#/proc/}"; break
+      fi
+    done
+    [ -n "\$pid" ] && break
+    sleep 0.5
+  done
+  if [ -n "\$pid" ]; then
+    echo "\$pid" > "\$pid_file"
+  else
+    echo "[xiaoman] 警告：未匹配到真进程（\$needle）" >&2
+  fi
+}
+
 HOME="\$HOME" setsid nohup ./bin/zeroclaw --config-dir "$ZC_HOME" daemon --port "\$ZEROCLAW_PORT" --host 127.0.0.1 > "\$LOG/daemon.out" 2>&1 < /dev/null &
-echo \$! > "$DATA_ROOT/daemon.pid"
+capture_pid "$DATA_ROOT/daemon.pid" "daemon --port"
 sleep 3
 HOME="\$HOME" MAGPIE_WEB_KEY="\$MAGPIE_WEB_KEY" nohup ./bin/magpie web --no-open --addr "127.0.0.1:\$MAGPIE_PORT" > "\$LOG/magpie.out" 2>&1 < /dev/null &
-echo \$! > "$DATA_ROOT/magpie.pid"
+capture_pid "$DATA_ROOT/magpie.pid" "magpie web"
 sleep 2
 HOME="\$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="\$MAGPIE_PORT" MAGPIE_PASSTHROUGH=1 \\
   AUTH_GATEWAY_PORT="\$AUTH_GATEWAY_PORT" ZEROCLAW_HOST=127.0.0.1 ZEROCLAW_PORT="\$ZEROCLAW_PORT" \\
   AUTH_GATEWAY_DATA="$DATA_ROOT/auth-gateway" ZC_HOME="$ZC_HOME" \\
   MAGPIE_CLI="\$APP/bin/magpie" MAGPIE_CONFIG_DIR="\$HOME/.config/magpie" \\
   setsid nohup node gateway/auth-gateway.js > "\$LOG/gateway.out" 2>&1 < /dev/null &
-echo \$! > "$DATA_ROOT/gateway.pid"
+capture_pid "$DATA_ROOT/gateway.pid" "auth-gateway.js"
 echo "[xiaoman] started: kernel=\$ZEROCLAW_PORT magpie=\$MAGPIE_PORT gateway=\$AUTH_GATEWAY_PORT"
 EOF
 chmod +x "$START"

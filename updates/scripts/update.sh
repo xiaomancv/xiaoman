@@ -87,6 +87,44 @@ fetch() {
   return 1
 }
 
+# setsid 会立刻 fork 并让原进程退出，`$!` 记下的是 setsid 的进程号，不是真正的
+# daemon。按 pid 文件 kill 会 kill 不到真进程 → 旧 daemon 不死 → 新 daemon 报
+# "another ZeroClaw process owns the config state" 起不来（热更后网页打不开根因之一）。
+# 这里直接扫 /proc/<pid>/cmdline，按固定子串精确匹配真进程号。
+#
+# 关键：必须排除 shell 包装进程（cmdline 以 bash/sh/dash -c 开头）。否则调用方
+# 的命令行里只要出现同样的字符串（比如脚本正文里写着 "magpie web"），
+# 扫描会匹配到调用方自己，把自己 kill 掉——这在 stop_service 里尤其致命。
+# 用法：capture_pid <pid_file> <cmdline 必须包含的固定子串>
+_proc_matches() {
+  local pid="$1" needle="$2" first
+  first="$(tr '\0' '\n' < "/proc/$pid/cmdline" 2>/dev/null | head -1)"
+  case "$first" in
+    bash|sh|dash|zsh|ash|setsid|nohup|env|timeout|"") return 1;;
+  esac
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF -- "$needle"
+}
+
+capture_pid() {
+  local pid_file="$1" needle="$2" pid="" p
+  for _ in $(seq 1 30); do
+    for p in /proc/[0-9]*; do
+      [ -r "$p/cmdline" ] || continue
+      if _proc_matches "${p#/proc/}" "$needle"; then
+        pid="${p#/proc/}"; break
+      fi
+    done
+    [ -n "$pid" ] && break
+    sleep 0.5
+  done
+  if [ -n "$pid" ]; then
+    echo "$pid" > "$pid_file"
+    echo "[xiaoman-update] 真进程 pid=$pid 已写入 $pid_file"
+  else
+    echo "[xiaoman-update] 警告：未匹配到真进程（$needle），$pid_file 保持原值" >&2
+  fi
+}
+
 # 停服：systemd 服务优先，否则按 pid 文件
 stop_service() {
   if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet xiaoman.service 2>/dev/null; then
@@ -94,6 +132,15 @@ stop_service() {
   else
     for p in daemon magpie gateway; do
       [ -f "$DATA_ROOT/$p.pid" ] && kill "$(cat "$DATA_ROOT/$p.pid")" 2>/dev/null || true
+    done
+    # pid 文件可能记的是已退出的 setsid 包装进程号，杀不掉真进程。
+    # 兜底按命令行固定片段清残留，确保新进程能拿到 config state 锁。
+    local p pid needle
+    for needle in "daemon --port" "magpie web" "auth-gateway.js"; do
+      for pid in /proc/[0-9]*; do
+        [ -r "$pid/cmdline" ] || continue
+        _proc_matches "${pid#/proc/}" "$needle" && kill "${pid#/proc/}" 2>/dev/null || true
+      done
     done
   fi
   sleep 1

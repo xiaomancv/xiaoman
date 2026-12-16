@@ -2069,7 +2069,7 @@ function estimateSessionTokens() {
 }
 
 function contextNumbers() {
-  const windowTokens = state.contextWindow || state.contextModelWindow || 32000;
+  const windowTokens = guessModelContextWindow(state.modelProvider || "") || state.contextWindow || state.contextModelWindow || 32000;
   const used = Math.min(Number(state.contextUsed || estimateSessionTokens()), windowTokens);
   const percent = Math.max(1, Math.min(100, Math.round((used / windowTokens) * 100)));
   return { windowTokens, used, percent };

@@ -30,10 +30,10 @@ command -v node >/dev/null || die "缺少 node（网关已依赖）"
 
 OLD_VER="$(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
 write_state() {
-  # $1=pending|idle  $2=new_version  $3=message
-  XM_STATE="$STATE" XM_OLD_VER="$OLD_VER" XM_STATUS="$1" XM_PENDING="$2" XM_MSG="$3" node -e '
+  # $1=pending|idle  $2=new_version  $3=message  $4=可选当前版本（apply 成功后写新版本，缺省用 OLD_VER）
+  XM_STATE="$STATE" XM_OLD_VER="$OLD_VER" XM_STATUS="$1" XM_PENDING="$2" XM_MSG="$3" XM_CURRENT="${4:-$OLD_VER}" node -e '
     const fs=require("fs");
-    const o={current:process.env.XM_OLD_VER,status:process.env.XM_STATUS,pending:process.env.XM_PENDING||"",message:process.env.XM_MSG||"",updated_at:new Date().toISOString()};
+    const o={current:process.env.XM_CURRENT,status:process.env.XM_STATUS,pending:process.env.XM_PENDING||"",message:process.env.XM_MSG||"",updated_at:new Date().toISOString()};
     fs.writeFileSync(process.env.XM_STATE,JSON.stringify(o,null,2));
   ' 2>/dev/null || true
 }
@@ -245,7 +245,7 @@ case "$ACTION" in
     start_service
     if health_ok; then
       rm -rf "$STAGE"
-      write_state idle "" "已更新到 $NEW_VER"
+      write_state idle "" "已更新到 $NEW_VER" "$NEW_VER"
       log "更新成功：$OLD_VER -> $NEW_VER"
     else
       rollback

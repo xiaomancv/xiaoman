@@ -1286,6 +1286,8 @@ const state = {
   // 送达守望：发送后等内核首帧的计时器与待确认原文
   deliveryTimer: null,
   pendingSendText: null,
+  pendingSendAt: 0,
+  pendingSendMode: "",
   lastKernelFrameAt: 0,
   messages: [],
   connected: false,
@@ -2972,8 +2974,7 @@ function connectChat(options = {}) {
     // 重连成功说明之前那条多半没到，立刻判定未送达，别再干等 10 秒。
     if (state.pendingSendText) {
       const lost = state.pendingSendText;
-      state.pendingSendText = null;
-      if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
+      clearDeliveryWatch();
       appendMessage("system", "连接刚才断过，上一条消息可能没有送达，已放回输入框，点击发送重试。");
       const inputEl = document.getElementById("message-input");
       if (inputEl && !inputEl.value) { inputEl.value = lost; inputEl.focus(); }
@@ -2997,10 +2998,7 @@ function connectChat(options = {}) {
     try { data = JSON.parse(event.data); } catch { return; }
     const type = data.type || "";
     // 任何内核帧都算送达凭证；收到即撤守望。
-    if (state.pendingSendText) {
-      state.pendingSendText = null;
-      if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
-    }
+    if (state.pendingSendText) clearDeliveryWatch();
     state.lastKernelFrameAt = Date.now();
     if (["compacting", "compact", "context_compact", "history_trimmed", "history_compacted", "compression"].includes(type)) {
       state.contextCompacting = true;
@@ -3085,8 +3083,7 @@ function disconnect() {
     state.ws = null;
   }
   settlePendingApproval("stale");
-  state.pendingSendText = null;
-  if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
+  clearDeliveryWatch();
   if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
   if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
   state.syncTicks = 0;
@@ -3119,20 +3116,16 @@ function sendMessage() {
   state.ws.send(JSON.stringify({ type: "message", content: text }));
   input.value = "";
   // 送达守望：内核收到消息必有下文（运行中→chunk/ack，空闲→新回合的 agent_start/
-  // thinking/done）。半开连接 ws.send() 会静默成功但内核永远收不到，10 秒无任何
-  // 内核帧就判定未送达——留原文在输入框并提示，刷新后不丢字。
+  // thinking/done）。半开连接 ws.send() 会静默成功但内核永远收不到。
+  // 判据不能只看时间：大上下文 prefill 一两分钟内核也不发帧，所以先用「会话
+  // 状态变 running」当送达凭证（内核一开始回合就置 running，不等模型），超时
+  // 后再按落库核对。
   state.lastKernelFrameAt = Date.now();
   if (state.deliveryTimer) clearInterval(state.deliveryTimer);
   state.pendingSendText = text;
-  state.deliveryTimer = setInterval(() => {
-    if (Date.now() - state.lastKernelFrameAt < 10000) return;
-    clearInterval(state.deliveryTimer);
-    state.deliveryTimer = null;
-    state.pendingSendText = null;
-    appendMessage("system", "这条消息可能没有送达（10 秒无响应），已放回输入框，点击发送重试。");
-    if (input && !input.value) { input.value = text; input.focus(); }
-    try { state.ws?.close(); } catch {}
-  }, 2000);
+  state.pendingSendAt = Date.now();
+  state.pendingSendMode = state.busy ? "steering" : "newturn";
+  state.deliveryTimer = setInterval(() => checkDelivery(text), 3000);
   if (!state.busy) {
     setBusy(true);
     state.syncTicks = 0;
@@ -3140,6 +3133,45 @@ function sendMessage() {
     state.syncTimer = setInterval(() => syncMissedReply().catch(() => {}), 3000);
     setThinking(true);
   }
+}
+
+// 送达核对：内核收到消息会立刻把会话状态置 running（不等模型），这是「到了内核」
+// 的可靠凭证；回合正常结束后消息才会落库，落库是最终凭证。两条都查不到才判定
+// 未送达——半开连接时 send() 静默成功，内核永远收不到。
+async function checkDelivery(text) {
+  if (state.pendingSendText !== text) return;
+  const elapsed = Date.now() - (state.pendingSendAt || 0);
+  // 给内核一点时间接收这帧（毫秒级就到 running，但别在 3 秒内下结论）。
+  if (elapsed < 12000) return;
+  const key = (state.sessions.find((s) => s.id === state.sessionId) || {}).apiKey || state.sessionId;
+  let running = false;
+  try {
+    const st = await api(`/api/sessions/${encodeURIComponent(key)}/state`);
+    running = String(st?.state || "").toLowerCase() === "running";
+  } catch {}
+  if (running) {
+    // 新起回合：状态变 running 就证明内核收到了这条。
+    if (state.pendingSendMode !== "steering") { clearDeliveryWatch(); return; }
+    // 插话：内容要回合结束才落库，回合还在跑就继续等。
+    return;
+  }
+  // 回合不在跑 → 查库：落库了就是送达，没落库就是没送达。
+  try {
+    const list = await loadSessionMessages(state.sessionId);
+    const probe = text.slice(-40);
+    const hit = list.some((m) => m.role === "user" && (!probe || String(m.content || "").includes(probe)));
+    if (hit) { clearDeliveryWatch(); return; }
+  } catch {}
+  clearDeliveryWatch();
+  appendMessage("system", "这条消息没有送达内核（连接可能是半开状态），已放回输入框，点击发送重试。");
+  const input = document.getElementById("message-input");
+  if (input && !input.value) { input.value = text; input.focus(); }
+  try { state.ws?.close(); } catch {}
+}
+
+function clearDeliveryWatch() {
+  state.pendingSendText = null;
+  if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
 }
 
 function currentSpeedText() {

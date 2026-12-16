@@ -1612,6 +1612,64 @@ function validFamily(value) {
   return ["openai", "anthropic", "ollama"].includes(value);
 }
 
+// 删除供应商前先把所有 agent.model_provider 硬引用改到已存在的默认模型。
+// 内核的 map-key DELETE 对 model_provider 硬引用是 RefuseOnHard，没有 force 参数，
+// 所以必须在网关层先清引用，删除失败再把原值写回。
+async function collectProviderHardRefs(headers, family, alias) {
+  const target = `${family}.${alias}`;
+  const agentPathRe = /^agents\.([^.]+)\.model_provider$/;
+  const refs = [];
+  const planPath = `/api/config/delete-plan?path=${encodeURIComponent(`providers.models.${family}`)}&key=${encodeURIComponent(alias)}`;
+  const plan = await postUpstream(planPath, headers, "", "GET").catch(() => null);
+  if (plan && plan.status >= 200 && plan.status < 300 && Array.isArray(plan.data && plan.data.blockers)) {
+    for (const blocker of plan.data.blockers) {
+      const m = blocker && String(blocker.path || "").match(agentPathRe);
+      if (m && !refs.some((ref) => ref.path === blocker.path)) {
+        refs.push({ path: blocker.path, agent: m[1], oldValue: String(blocker.raw_value || target) });
+      }
+    }
+  }
+  if (!refs.length) {
+    const list = await postUpstream("/api/config/list?prefix=agents", headers, "", "GET").catch(() => null);
+    const entries = (list && list.data && list.data.entries) || [];
+    for (const entry of entries) {
+      const m = entry && entry.populated && String(entry.path || "").match(agentPathRe);
+      if (m && String(entry.value ?? "") === target) {
+        refs.push({ path: entry.path, agent: m[1], oldValue: target });
+      }
+    }
+  }
+  return refs;
+}
+
+function pickReplacementProvider(entries, requested, target) {
+  const modelRefRe = /^providers\.models\.([^.]+)\.([^.]+)\.model$/;
+  const uriRefRe = /^providers\.models\.([^.]+)\.([^.]+)\.uri$/;
+  const populated = new Map();
+  for (const entry of entries || []) {
+    if (!entry || !entry.populated) continue;
+    populated.set(entry.path, String(entry.value ?? ""));
+  }
+  const exists = (ref) => {
+    if (typeof ref !== "string" || !/^[a-z]+\.[A-Za-z0-9_]+$/.test(ref) || ref === target) return false;
+    const [family, alias] = ref.split(".");
+    const model = populated.get(`providers.models.${family}.${alias}.model`);
+    const uri = populated.get(`providers.models.${family}.${alias}.uri`);
+    if (!model || !uri) return false;
+    if (alias === "default") return family === "openai" || family === "anthropic" || family === "ollama";
+    return true;
+  };
+  if (exists(requested)) return requested;
+  if (exists("openai.default")) return "openai.default";
+  for (const path of populated.keys()) {
+    const m = path.match(modelRefRe);
+    if (!m || m[2] !== "default") continue;
+    const ref = `${m[1]}.${m[2]}`;
+    if (exists(ref)) return ref;
+  }
+  return "";
+}
+
 const CHAT_SETTING_PATHS = [
   /^agents\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/,
   /^runtime_profiles\.[A-Za-z0-9_]+\.thinking\.default_level$/,
@@ -2171,21 +2229,48 @@ async function handleModelsApi(req, res, action) {
       const match = value.match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
       if (!match || !validFamily(match[1]) || !validAlias(match[2])) return sendJson(res, 400, { error: "无效的模型引用" });
       const fallback = String(body.fallback || "").trim();
-      if (fallback && fallback !== value) {
-        if (!/^[a-z]+\.[A-Za-z0-9_]+$/.test(fallback)) return sendJson(res, 400, { error: "无效的回退模型引用" });
-        const select = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${body.agent || "simple_agent"}.model_provider`, value: fallback }), "PUT");
-        if (select.status < 200 || select.status >= 300) return sendJson(res, select.status, select.data || { error: "切换回退模型失败" });
+      const requested = fallback || "openai.default";
+      if (fallback && !/^[a-z]+\.[A-Za-z0-9_]+$/.test(fallback)) return sendJson(res, 400, { error: "无效的回退模型引用" });
+
+      // 先收集所有指向待删供应商的 agent.model_provider，统一切到已存在的默认模型。
+      // delete-plan 是只读预览；老内核没这个接口时用 /api/config/list 兜底。
+      const refs = await collectProviderHardRefs(headers, match[1], match[2]);
+      const configList = await postUpstream("/api/config/list", headers, "", "GET").catch(() => null);
+      const entries = (configList && configList.data && configList.data.entries) || [];
+      const replacement = refs.length ? pickReplacementProvider(entries, requested, value) : "";
+      if (refs.length && !replacement) {
+        return sendJson(res, 400, { error: "删除失败：没有可用的默认模型，请先配置一个默认供应商" });
       }
+      const changed = [];
+      for (const ref of refs) {
+        const select = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: ref.path, value: replacement }), "PUT");
+        if (select.status < 200 || select.status >= 300) {
+          for (const prior of changed.reverse()) {
+            await postUpstream("/api/config/prop", headers, JSON.stringify({ path: prior.path, value: prior.oldValue }), "PUT").catch(() => {});
+          }
+          return sendJson(res, select.status, select.data || { error: "切换引用到默认模型失败" });
+        }
+        changed.push(ref);
+      }
+
       const result = await postUpstream(`/api/config/map-key?path=${encodeURIComponent("providers.models." + match[1])}&key=${encodeURIComponent(match[2])}`, headers, "", "DELETE");
       if (result.status < 200 || result.status >= 300) {
+        for (const prior of changed.reverse()) {
+          await postUpstream("/api/config/prop", headers, JSON.stringify({ path: prior.path, value: prior.oldValue }), "PUT").catch(() => {});
+        }
         const reason = result.data?.message ? `（${result.data.message}）` : "";
         return sendJson(res, result.status, { error: `删除失败${reason}` });
       }
       setModelKey(value, "");
+      const prefs = loadModelPrefs();
+      for (const agentName of Object.keys(prefs)) {
+        if (Array.isArray(prefs[agentName])) prefs[agentName] = [...new Set(prefs[agentName].map((ref) => (ref === value ? replacement || ref : ref)))];
+      }
+      saveModelPrefs(prefs);
       await sanitizeConfigForReload(headers);
       const reload = await postUpstream("/admin/reload", headers, "");
       if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true });
+      return sendJson(res, 200, { ok: true, moved: changed.map((ref) => ref.path), fallback: replacement || null });
     }
     if (action === "group" && req.method === "POST") {
       const body = await readJson(req);

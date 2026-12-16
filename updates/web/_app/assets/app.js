@@ -4461,8 +4461,8 @@ async function renderModelsTab() {
       const value = button.dataset.removeModel;
       const isCurrent = value === state.modelProvider;
       const message = isCurrent
-        ? `删除自定义模型 ${value}？它正在被当前对话使用，会先切回默认模型。`
-        : `删除自定义模型 ${value}？`;
+        ? `删除自定义模型 ${value}？它正在被当前对话使用，所有引用它的成员会自动切到系统默认模型。`
+        : `删除自定义模型 ${value}？如果后台成员正在使用它，也会自动切到系统默认模型。`;
       if (!confirm(message)) return;
       try {
         await api("/auth/models/custom", { method: "DELETE", body: JSON.stringify({

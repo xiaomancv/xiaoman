@@ -1290,6 +1290,9 @@ const state = {
   pendingSendMode: "",
   lastKernelFrameAt: 0,
   messages: [],
+  // 还没写进内核库的用户消息：内核只在回合正常结束时落库，
+  // 回合进行中刷新页面，这条消息库里没有，只能靠本地副本撑住界面。
+  unconfirmedUser: [],
   connected: false,
   sessionDrawerOpen: false,
   modelOptions: [],
@@ -1644,10 +1647,65 @@ async function loadSessionMessages(sessionId) {
       new Set(list.map((m) => m.created_at)).size > 1;
     if (withTime) list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
   } catch {}
-  // 会话不缓存：DB 是唯一权威，旧消息/压缩标记一律以库为准。
-  // 压缩会物理删除库里的老消息，缓存里的副本永远匹配不上，合并回来就是重复气泡。
-  savePending(sessionId, null);
+  // DB 是唯一权威：旧消息、压缩标记一律以库为准。
+  // 压缩会物理删除库里的老消息，本地副本合并回来就是重复气泡，
+  // 所以本地只留「内核还没写库」的那几条 user 消息（见 restoreUnsentMessages）。
   return list;
+}
+
+// 内核只在回合正常结束时把对话写库，回合进行中刷新页面，那条 user 消息库里没有。
+// 判定某条本地 user 消息是否已落库：按内容尾部 40 字在库里找（内核会给 user 消息
+// 加 [CURRENT DATE & TIME: ...] 前缀，整串比不中）。
+function filterConfirmedUsers(dbList) {
+  const list = state.unconfirmedUser || [];
+  const keep = list.filter((content) => {
+    const probe = String(content || "").trim().slice(-40);
+    return !dbList.some((m) => m.role === "user" && (!probe || String(m.content || "").includes(probe)));
+  });
+  state.unconfirmedUser = keep;
+  return keep;
+}
+
+// 刷新/切会话后重建界面：库里的历史 + 内核还没落库的 user 消息。
+// 库里没有的那条要补回，否则回合进行中一刷新，用户刚发的消息就凭空消失。
+// 补回前先按内容核对库：内核已经写库的（回合已结束）不再重复补。
+function restoreUnsentMessages(sessionId, dbList) {
+  const pending = loadPending()[sessionId] || {};
+  let unsent = Array.isArray(pending.unconfirmed) ? pending.unconfirmed : [];
+  if (!unsent.length && Array.isArray(pending.messages)) {
+    // 兼容旧版 pending 结构：旧版存的是全部消息，取最后一条 user 当作未落库副本。
+    const legacyUser = pending.messages.filter((m) => m && m.role === "user");
+    const lastUser = legacyUser[legacyUser.length - 1];
+    if (lastUser) unsent = [{ role: "user", content: String(lastUser.content || "") }];
+  }
+  state.unconfirmedUser = unsent.map((m) => String(m.content || "")).filter(Boolean);
+  const keep = filterConfirmedUsers(dbList);
+  const merged = dbList.slice();
+  for (const content of keep) merged.push({ role: "user", content });
+  // startedAt 留着：回合还在跑时刷新，恢复「回合进行中」要看它判断超时。
+  savePending(sessionId, {
+    startedAt: Number(pending.startedAt || 0) || 0,
+    unconfirmed: keep.map((content) => ({ role: "user", content })),
+  });
+  return merged;
+}
+
+async function loadSessionView(sessionId) {
+  const list = await loadSessionMessages(sessionId);
+  return restoreUnsentMessages(sessionId, list);
+}
+
+// 回合结束后核对一次：内核写库可能比 done 帧晚几十毫秒，没写进去的继续留在本地。
+async function confirmPersistedUsers() {
+  if (!state.sessionId) return;
+  if (!(state.unconfirmedUser || []).length) { savePending(state.sessionId, null); return; }
+  try {
+    const list = await loadSessionMessages(state.sessionId);
+    const keep = filterConfirmedUsers(list);
+    savePending(state.sessionId, keep.length
+      ? { startedAt: state.turnStartedAt || 0, unconfirmed: keep.map((content) => ({ role: "user", content })) }
+      : null);
+  } catch {}
 }
 
 async function ensureReady() {
@@ -1671,7 +1729,7 @@ async function ensureReady() {
   if (!state.sessions.some((session) => session.id === state.sessionId)) {
     state.sessionId = state.sessions[0]?.id || "";
   }
-  state.messages = await loadSessionMessages(state.sessionId);
+  state.messages = await loadSessionView(state.sessionId);
 }
 
 function updateBannerHtml() {
@@ -2062,10 +2120,15 @@ function estimateSessionTokens() {
   // 人格、工具定义等常驻提示词约占 3800 token，随会话消息增长累加。
   // 压缩标记之前的消息已被内核丢弃，估算必须从标记处截断，否则压完仍是虚高满格。
   const resident = 3800;
-  const marker = "[earlier turns omitted";
+  // 标记必须整条精确匹配：内核落库的标记是独立的一条 user 消息，内容恰好等于
+  // 这句。子串匹配会命中助手正文里提到这句的地方（用户问过压缩机制时回答里
+  // 会复述），一命中就从回答处截断，把水位估成个位数百分比。
+  // role 也不做限定：内核落库的标记 role 就是 user，加 role !== "user" 反而
+  // 让真标记永远识别不到。
+  const marker = "[earlier turns omitted to fit the context window]";
   let msgs = state.messages;
   for (let i = 0; i < msgs.length; i++) {
-    if (msgs[i].role !== "user" && String(msgs[i].content || "").includes(marker)) { msgs = msgs.slice(i); break; }
+    if (String(msgs[i].content || "").trim() === marker) { msgs = msgs.slice(i); break; }
   }
   const messages = msgs.reduce((sum, m) => sum + estimateTextTokens(m.content) + 4, 0);
   return resident + messages;
@@ -2141,7 +2204,12 @@ function loadPending() {
 function savePending(sessionId, pending) {
   try {
     const all = loadPending();
-    if (pending && pending.messages && pending.messages.length) all[sessionId] = pending;
+    const hasBody = pending && (
+      (pending.unconfirmed && pending.unconfirmed.length) ||
+      (pending.messages && pending.messages.length) ||
+      (pending.startedAt && pending.startedAt > 0)
+    );
+    if (hasBody) all[sessionId] = pending;
     else delete all[sessionId];
     localStorage.setItem(PENDING_KEY, JSON.stringify(all));
   } catch {}
@@ -2281,7 +2349,7 @@ function renderConversation() {
       localStorage.setItem(SESSION_KEY, state.sessionId);
       document.querySelectorAll(".session-item").forEach((el) => el.classList.toggle("active", el.dataset.session === state.sessionId));
       applyDrawerState();
-      state.messages = await loadSessionMessages(state.sessionId);
+      state.messages = await loadSessionView(state.sessionId);
       renderMessages();
       disconnect();
       connectChat();
@@ -2312,7 +2380,7 @@ function renderConversation() {
         }
         button.closest(".session-item")?.remove();
         applyDrawerState();
-        state.messages = await loadSessionMessages(state.sessionId);
+        state.messages = await loadSessionView(state.sessionId);
         renderMessages();
         disconnect();
         connectChat();
@@ -2325,7 +2393,7 @@ function renderConversation() {
     localStorage.setItem(SESSION_KEY, state.sessionId);
     document.querySelectorAll(".session-item").forEach((el) => el.classList.remove("active"));
     applyDrawerState();
-    state.messages = await loadSessionMessages(state.sessionId);
+    state.messages = await loadSessionView(state.sessionId);
     renderMessages();
     disconnect();
     connectChat();
@@ -2868,18 +2936,23 @@ function tickThinking() {
   if (label) label.textContent = thinkingText();
 }
 
+// 只持久化「内核还没落库」的那几条 user 消息。
+// 不再存整段历史：压缩会物理删库里的老消息，本地副本合并回来就是重复气泡。
 function savePendingMessages() {
   if (!state.sessionId) return;
-  const messages = state.messages
-    .filter((m) => m.role === "user" || m.role === "assistant")
-    .map((m) => ({ role: m.role, content: m.content }));
-  savePending(state.sessionId, { messages, startedAt: state.turnStartedAt || 0 });
+  const unconfirmed = (state.unconfirmedUser || []).map((content) => ({ role: "user", content }));
+  savePending(state.sessionId, { startedAt: state.turnStartedAt || 0, unconfirmed });
 }
 
 function appendMessage(role, content) {
   state.thinking = false;
   finishTyping();
   state.messages.push({ role, content });
+  if (role === "user") {
+    // 这条还没写进内核库：内核只在回合正常结束时落库，回合进行中刷新页面
+    // 这条消息库里没有，不留副本就凭空消失。
+    state.unconfirmedUser = [...(state.unconfirmedUser || []), String(content || "")];
+  }
   if (role === "user" || role === "assistant") savePendingMessages();
   renderMessages();
 }
@@ -2914,6 +2987,8 @@ async function syncMissedReply() {
   if (askedIndexInDb < 0) return;
   const reply = list.slice(askedIndexInDb + 1).find((m) => m.role === "assistant");
   if (!reply || !reply.content) return;
+  // 这条提问已经落库（回复在它后面），本地副本可以撤了。
+  state.unconfirmedUser = (state.unconfirmedUser || []).filter((c) => String(c || "").trim() !== askedText);
   appendTypedMessage(reply.content);
   setThinking(false);
   clearInterval(state.syncTimer);
@@ -3010,8 +3085,9 @@ function connectChat(options = {}) {
       const outTok = typeof data.output_tokens === "number" ? data.output_tokens : 0;
       if (state.sessionId && inTok) saveSessionContextUsage(state.sessionId, inTok);
       if (outTok) state.turnOutputTokens = outTok;
-      // 回复已经落库，刷新时能从库里读回，撤掉本地未落库缓存。
-      if (type === "done") savePending(state.sessionId, null);
+      // 回复落库后核对一次：库里已经有了就撤掉本地未落库副本，
+      // 内核写库比 done 帧晚一点时先留着，下次刷新再核（自愈）。
+      if (type === "done" || type === "aborted") confirmPersistedUsers();
       if (type === "done") {
         // token 数从 done 帧取，与计时无关：即使页面在后台被挂起、startedAt 丢失，
         // 输入/输出 token 也要记下来。
@@ -3160,9 +3236,17 @@ async function checkDelivery(text) {
     const list = await loadSessionMessages(state.sessionId);
     const probe = text.slice(-40);
     const hit = list.some((m) => m.role === "user" && (!probe || String(m.content || "").includes(probe)));
-    if (hit) { clearDeliveryWatch(); return; }
+    if (hit) {
+      state.unconfirmedUser = (state.unconfirmedUser || []).filter((c) => String(c || "").trim() !== text.trim());
+      savePendingMessages();
+      clearDeliveryWatch();
+      return;
+    }
   } catch {}
   clearDeliveryWatch();
+  // 没送达内核：这条不算已发出，从本地未落库副本里撤掉（内容已放回输入框）。
+  state.unconfirmedUser = (state.unconfirmedUser || []).filter((c) => String(c || "").trim() !== text.trim());
+  savePendingMessages();
   appendMessage("system", "这条消息没有送达内核（连接可能是半开状态），已放回输入框，点击发送重试。");
   const input = document.getElementById("message-input");
   if (input && !input.value) { input.value = text; input.focus(); }

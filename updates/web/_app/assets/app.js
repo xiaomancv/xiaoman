@@ -1623,9 +1623,12 @@ function normalizeHistoryMessages(messages) {
 
 async function loadSessionMessages(sessionId) {
   if (!sessionId) return [];
+  // REST 读历史用完整 session_key：展示 id 可能与其他通道的会话撞名。
+  const session = state.sessions.find((s) => s.id === sessionId);
+  const apiKey = session?.apiKey || sessionId;
   let list = [];
   try {
-    const data = await api(`/api/sessions/${encodeURIComponent(sessionId)}/messages`);
+    const data = await api(`/api/sessions/${encodeURIComponent(apiKey)}/messages`);
     list = normalizeHistoryMessages(data).map((message) => ({
       role: String(message.role || "assistant"),
       content: String(message.content ?? ""),
@@ -1669,6 +1672,10 @@ async function ensureReady() {
   state.sessions = (sessionsResult.sessions || []).map((session) => ({
     ...session,
     id: session.id || session.session_id,
+    // session_key 是内核里的完整 DB key，REST 读历史必须用它：不同通道的会话可能
+    // 撞同一个展示 id（gw_qq_default_user_xxx 与 qq_default_user_xxx），按 id 查会
+    // 命中另一个会话的消息；WS 连接仍传展示 id（内核自己拼 gw_ 前缀）。
+    apiKey: session.session_key || session.id || session.session_id,
   }));
   if (!state.sessions.some((session) => session.id === state.sessionId)) {
     state.sessionId = state.sessions[0]?.id || "";
@@ -2276,8 +2283,10 @@ function renderConversation() {
       event.stopPropagation();
       if (!confirm("删除这个会话？")) return;
       const id = button.dataset.deleteSession;
+      // 删除也必须用完整 session_key（同 loadSessionMessages 的撞名问题）
+      const delKey = (state.sessions.find((s) => s.id === id) || {}).apiKey || id;
       try {
-        await api(`/api/sessions/${encodeURIComponent(id)}`, { method: "DELETE" });
+        await api(`/api/sessions/${encodeURIComponent(delKey)}`, { method: "DELETE" });
         const index = state.sessions.findIndex((session) => session.id === id);
         if (index >= 0) state.sessions.splice(index, 1);
         if (state.sessionId === id) {
@@ -2405,7 +2414,7 @@ async function resumeInFlightTurn() {
   if (Date.now() - startedAt > 30 * 60 * 1000) return;
   let running = true;
   try {
-    const st = await api(`/api/sessions/${encodeURIComponent(state.sessionId)}/state`);
+    const st = await api(`/api/sessions/${encodeURIComponent((state.sessions.find((s) => s.id === state.sessionId) || {}).apiKey || state.sessionId)}/state`);
     running = String(st?.state || "").toLowerCase() === "running";
   } catch { running = true; }
   if (state.syncTimer) return;

@@ -210,7 +210,14 @@ case "$ACTION" in
     if [ -z "${XIAOMAN_APPLY_REEXEC:-}" ]; then
       [ -d "$STAGE" ] || die "没有待应用的新版，请先下载"
       SELF_COPY="$(mktemp /tmp/xiaoman-apply.XXXXXX.sh)"
-      cp -f "$0" "$SELF_COPY"
+      # 本次 apply 必须执行「新版」脚本：覆盖后 $0 会被换成新版，若从 $0 复制
+      # 拿到的是旧脚本，update.sh 自身的修复永远滞后一版（写 state.current 等）。
+      # 暂存区里的 scripts/update.sh 才是这次要装的新逻辑，优先用它。
+      if [ -f "$STAGE/scripts/update.sh" ]; then
+        cp -f "$STAGE/scripts/update.sh" "$SELF_COPY"
+      else
+        cp -f "$0" "$SELF_COPY"
+      fi
       export XIAOMAN_APPLY_REEXEC=1
       if command -v systemd-run >/dev/null 2>&1 && systemctl is-active --quiet xiaoman.service 2>/dev/null; then
         log "检测到 systemd 托管，apply 交给独立单元执行"

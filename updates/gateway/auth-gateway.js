@@ -865,11 +865,19 @@ const XIAOMAN_UPDATE_SCRIPT = path.join(XIAOMAN_APP_DIR, "scripts/update.sh");
 const XIAOMAN_UPDATE_STATE = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "update-state.json");
 
 function readUpdateState() {
+  let st;
   try {
-    return JSON.parse(fs.readFileSync(XIAOMAN_UPDATE_STATE, "utf8"));
+    st = JSON.parse(fs.readFileSync(XIAOMAN_UPDATE_STATE, "utf8"));
   } catch {
-    return { current: "", status: "idle", pending: "", message: "" };
+    st = { current: "", status: "idle", pending: "", message: "" };
   }
+  // update-state.json 的 current 曾因 apply 自覆盖旧脚本而滞后一版。
+  // 已安装的真实版本以 app/VERSION 为准，状态文件写错时也显示实际版本。
+  try {
+    const installed = fs.readFileSync(path.join(XIAOMAN_APP_DIR, "VERSION"), "utf8").trim();
+    if (installed && st.current !== installed) st.current = installed;
+  } catch {}
+  return st;
 }
 function runUpdater(action, extraArg) {
   const args = [XIAOMAN_UPDATE_SCRIPT, action];

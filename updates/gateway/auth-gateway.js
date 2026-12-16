@@ -276,6 +276,30 @@ async function postUpstream(requestPath, headers, body, method = "POST") {
   throw lastError;
 }
 
+// 保存类操作后的「让配置生效」统一入口。
+// 内核 /admin/reload 会做整份配置校验，任何一处历史遗留（通道凭据空、peer_group 悬空、
+// 旧内核对新增字段更严）都会整份拒掉并返回 4xx/5xx。配置此时已经写进 config.toml，
+// 丢的是「通知内核重读」这一步，不是保存本身——把保存判成失败会让客户以为模型没加上，
+// 实际磁盘上已经有了，下次重启就生效。
+// 所以：reload 失败不再算错误，改用 restart-kernel.sh 让内核完整重启重读磁盘（裸机与容器
+// 都有监督拉起），仍然不行也返回成功并注明「下次重启后生效」。
+async function applyConfigOrRecover(headers) {
+  let reload = null;
+  try {
+    reload = await postUpstream("/admin/reload", headers, "");
+  } catch (error) {
+    reload = { status: 599, data: { error: String(error.message || error) } };
+  }
+  if (reload && reload.status >= 200 && reload.status < 300) return { ok: true, via: "reload" };
+  const kernelError = String((reload && reload.data && (reload.data.error || reload.data.message)) || "").slice(0, 300);
+  try {
+    await activateKernelConfig();
+    return { ok: true, via: "restart", reload_error: kernelError };
+  } catch (error) {
+    return { ok: true, via: "disk", reload_error: kernelError, restart_error: String(error.message || error).slice(0, 300) };
+  }
+}
+
 // 模板遗留会让内核拒绝 reload：①通道 enabled=true 但 token/secret 全空（reload 校验
 // 报 value is required）；②peer_group 指向被禁用/不存在的通道（报 invalid setting in
 // peer_groups）。写配置触发 reload 前先清这两类残留，新机器开箱即用。
@@ -2063,9 +2087,8 @@ async function handleChatSetting(req, res) {
     const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
     if (put.status < 200 || put.status >= 300) return sendJson(res, put.status, put.data || { error: "写入失败" });
     await sanitizeConfigForReload(headers);
-    const reload = await postUpstream("/admin/reload", headers, "");
-    if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请稍后再试" });
-    return sendJson(res, 200, { ok: true });
+    const applied = await applyConfigOrRecover(headers);
+    return sendJson(res, 200, { ok: true, applied: applied.via, detail: applied.reload_error || "" });
   } catch (error) {
     return sendJson(res, 500, { error: error.message || "设置失败" });
   }
@@ -2255,9 +2278,8 @@ async function handleModelsApi(req, res, action) {
         }
       }
       await sanitizeConfigForReload(headers);
-      const reload = await postUpstream("/admin/reload", headers, "");
-      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions", stream_adapted: streamAdapted });
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions", stream_adapted: streamAdapted, applied: applied.via, detail: applied.reload_error || "" });
     }
     if (action === "custom" && req.method === "DELETE") {
       const body = await readJson(req);
@@ -2304,9 +2326,8 @@ async function handleModelsApi(req, res, action) {
       }
       saveModelPrefs(prefs);
       await sanitizeConfigForReload(headers);
-      const reload = await postUpstream("/admin/reload", headers, "");
-      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, moved: changed.map((ref) => ref.path), fallback: replacement || null });
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, moved: changed.map((ref) => ref.path), fallback: replacement || null, applied: applied.via, detail: applied.reload_error || "" });
     }
     if (action === "group" && req.method === "POST") {
       const body = await readJson(req);
@@ -2367,9 +2388,8 @@ async function handleModelsApi(req, res, action) {
       const remove = await postUpstream(`/api/config/map-key?path=${encodeURIComponent("providers.models.openai")}&key=${encodeURIComponent(`magpie_${id}`)}`, headers, "", "DELETE");
       if (remove.status >= 300 && remove.status !== 404) return sendJson(res, remove.status, { error: "magpie 组已删，但清理 ZeroClaw provider 失败" });
       await sanitizeConfigForReload(headers);
-      const reload = await postUpstream("/admin/reload", headers, "");
-      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已删除但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true });
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, applied: applied.via, detail: applied.reload_error || "" });
     }
     if ((action === "probe" || action === "probe-model") && req.method === "POST") {
       // probe：探已保存模型当前配置；probe-model：弹窗里按指定模型名探（获取列表后逐个测）。
@@ -2433,13 +2453,18 @@ async function handleModelsApi(req, res, action) {
       if (!validFamily(srcFamily) || !validAlias(srcAlias)) return sendJson(res, 400, { error: "无效的源模型" });
       const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
       if (list.status >= 300) return sendJson(res, list.status, list.data || { error: "读取配置失败" });
-      const fields = { uri: "", wireApi: "", streamExtra: "" };
+      const fields = { uri: "", wireApi: "", streamExtra: "", streamExtraObj: null };
       const srcPrefix = `providers.models.${srcFamily}.${srcAlias}.`;
       for (const entry of (list.data && list.data.entries) || []) {
         if (!entry || !entry.populated) continue;
         if (entry.path === `${srcPrefix}uri`) fields.uri = String(entry.value || "");
         if (entry.path === `${srcPrefix}wire_api`) fields.wireApi = String(entry.value || "");
-        if (entry.path === `${srcPrefix}provider_extra`) fields.streamExtra = String(entry.value || "");
+        if (entry.path === `${srcPrefix}provider_extra`) {
+          fields.streamExtra = String(entry.value || "");
+          // 内核该字段是 JSON 对象（不是字符串）。list 回读的是序列化后的文本，
+          // 直接当字符串写回去会让内核 reload 校验整份失败，必须还原成对象。
+          try { fields.streamExtraObj = JSON.parse(fields.streamExtra); } catch { fields.streamExtraObj = null; }
+        }
       }
       if (!/^https?:\/\//i.test(fields.uri)) return sendJson(res, 400, { error: "源模型没有有效的接口地址" });
       const srcKey = getModelKey(`${srcFamily}.${srcAlias}`);
@@ -2476,7 +2501,13 @@ async function handleModelsApi(req, res, action) {
           [`${prefix}.uri`, fields.uri],
         ];
         if (fields.wireApi) writes.push([`${prefix}.wire_api`, fields.wireApi]);
-        if (fields.streamExtra) writes.push([`${prefix}.provider_extra`, fields.streamExtra]);
+        if (srcKey) writes.push([`${prefix}.api_key`, srcKey]);
+        if (fields.streamExtraObj && typeof fields.streamExtraObj === "object") {
+          writes.push([`${prefix}.provider_extra`, fields.streamExtraObj]);
+        } else if (fields.streamExtra) {
+          // 源是纯文本形态：内核要求对象，字符串写回会被拒绝，宁可不复制。
+          console.warn(`[models] 跳过复制 ${prefix}.provider_extra：源不是 JSON 对象`);
+        }
         let bad = false;
         for (const [path, value] of writes) {
           const r = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
@@ -2506,9 +2537,8 @@ async function handleModelsApi(req, res, action) {
         if (select.status < 200 || select.status >= 300) return sendJson(res, select.status, select.data || { error: "切换当前模型失败" });
       }
       await sanitizeConfigForReload(headers);
-      const reload = await postUpstream("/admin/reload", headers, "");
-      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, mode: "multi", saved, selected: currentHasConfig ? currentProvider : saved[0] });
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, mode: "multi", saved, selected: currentHasConfig ? currentProvider : saved[0], applied: applied.via, detail: applied.reload_error || "" });
     }
     if (action === "list-remote" && req.method === "POST") {
       // 拉服务商的模型列表（GET /v1/models），供弹窗「获取模型」。
@@ -2605,9 +2635,8 @@ async function handleModelsApi(req, res, action) {
       const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: selected }), "PUT");
       if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: "切换模型失败" });
       await sanitizeConfigForReload(headers);
-      const reload = await postUpstream("/admin/reload", headers, "");
-      if (reload.status >= 300) return sendJson(res, reload.status, { error: "已保存但重载失败，请检查配置" });
-      return sendJson(res, 200, { ok: true, value: selected });
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, value: selected, applied: applied.via, detail: applied.reload_error || "" });
     }
     return sendJson(res, 404, { error: "未知模型接口" });
   } catch (error) {

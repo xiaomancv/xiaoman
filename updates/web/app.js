@@ -1634,7 +1634,6 @@ async function loadSessionMessages(sessionId) {
     const withTime = list.length > 1 && list.every((m) => m.created_at) &&
       new Set(list.map((m) => m.created_at)).size > 1;
     if (withTime) list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
-    if (list.length > 1 && list[0].role === "assistant" && list[list.length - 1].role === "user") list.reverse();
   } catch {}
   const dbList = list.slice();
   const pending = (loadPending()[sessionId] || {}).messages || [];

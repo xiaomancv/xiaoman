@@ -1638,24 +1638,9 @@ async function loadSessionMessages(sessionId) {
       new Set(list.map((m) => m.created_at)).size > 1;
     if (withTime) list.sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
   } catch {}
-  const dbList = list.slice();
-  const pending = (loadPending()[sessionId] || {}).messages || [];
-  for (const m of pending) {
-    if (!m.content) continue;
-    if (!list.some((x) => x.role === m.role && String(x.content || "").includes(String(m.content)))) {
-      list.push({ role: m.role, content: m.content, created_at: "" });
-    }
-  }
-  const allPending = loadPending();
-  const pend = allPending[sessionId];
-  if (pend && Array.isArray(pend.messages) && pend.messages.length) {
-    // 只有「pending 里已含 assistant 回复且这些消息都已落库」才算回合完成，可以清。
-    // 若 pending 末尾还是 user（回复没来），必须保留，否则刷新后丢掉回合状态。
-    const hasAssistant = pend.messages.some((m) => m.role === "assistant");
-    const allInDb = pend.messages.every((m) =>
-      dbList.some((x) => x.role === m.role && String(x.content || "").includes(String(m.content))));
-    if (hasAssistant && allInDb) savePending(sessionId, null);
-  }
+  // 会话不缓存：DB 是唯一权威，旧消息/压缩标记一律以库为准。
+  // 压缩会物理删除库里的老消息，缓存里的副本永远匹配不上，合并回来就是重复气泡。
+  savePending(sessionId, null);
   return list;
 }
 
@@ -2069,8 +2054,14 @@ function estimateTextTokens(text) {
 
 function estimateSessionTokens() {
   // 人格、工具定义等常驻提示词约占 3800 token，随会话消息增长累加。
+  // 压缩标记之前的消息已被内核丢弃，估算必须从标记处截断，否则压完仍是虚高满格。
   const resident = 3800;
-  const messages = state.messages.reduce((sum, m) => sum + estimateTextTokens(m.content) + 4, 0);
+  const marker = "[earlier turns omitted";
+  let msgs = state.messages;
+  for (let i = 0; i < msgs.length; i++) {
+    if (msgs[i].role !== "user" && String(msgs[i].content || "").includes(marker)) { msgs = msgs.slice(i); break; }
+  }
+  const messages = msgs.reduce((sum, m) => sum + estimateTextTokens(m.content) + 4, 0);
   return resident + messages;
 }
 
@@ -2080,7 +2071,10 @@ function contextNumbers() {
   const nativeWindow = guessModelContextWindow(state.modelProvider || "") || state.contextModelWindow || 0;
   const compactionLine = state.contextWindow || 200000;
   const windowTokens = nativeWindow || compactionLine;
-  const used = Math.min(Number(state.contextUsed || estimateSessionTokens()), windowTokens);
+  const estimated = estimateSessionTokens();
+  const realUsed = Number(state.contextUsed) || 0;
+  // 优先内核 done 帧报的真实 input_tokens；没有真实值才用估算，且估算也压不到真实值以下冒充满格。
+  const used = Math.min(realUsed > 0 ? realUsed : Math.max(estimated, realUsed), windowTokens);
   const percentBase = compactionLine || windowTokens;
   const percent = Math.max(1, Math.min(100, Math.round((used / percentBase) * 100)));
   return { windowTokens, used, percent, compactionLine: percentBase, nativeWindow };

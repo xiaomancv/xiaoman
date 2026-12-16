@@ -1,8 +1,8 @@
 {
-  "version": "20261216.12",
-  "generated": "2026-12-16T06:20:52Z",
+  "version": "20261216.13",
+  "generated": "2026-12-16T07:33:28Z",
   "files": [
-    {"path":"VERSION","sha256":"cd9fa08309f66860d7e62dad3b2b102e2af7a0e36472881badc84d65ccb9677c","size":12},
+    {"path":"VERSION","sha256":"95607669b5cc9f9e4bf73c75e0352ae69eb1a4e67bfc56485b3a38abab05733a","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
     {"path":"gateway/auth-gateway.js","sha256":"0bd273d9f3591694cbf57f9eeb1c74848a6787c4321a078fd0530146e7b1bfce","size":157245},
     {"path":"scripts/docker-entrypoint.sh","sha256":"d3051a652a6dcc8f5cd1f445201058ec746069b50249d15f654b670ea36d12cb","size":4397},
@@ -10,14 +10,14 @@
     {"path":"scripts/make-manifest.sh","sha256":"7e1b0995dd1a0c67e8ea7c29175e094665aa6e0345dc6447863f5f8112831129","size":3507},
     {"path":"scripts/restart-kernel.sh","sha256":"fff5398b5271d24361192b78783500099b5426cb6362267997bb1d1fd0ac2ac1","size":2771},
     {"path":"scripts/update.sh","sha256":"d025eea09f5e17236fa1bc453f3cb8fb2b893c142b0ab75c3834a354f31b973e","size":13085},
-    {"path":"web/_app/assets/app.js","sha256":"23f53285ff2499eafb816ecc9f0550ffe1027f113dbc950a95fe0de75d87db03","size":191926},
+    {"path":"web/_app/assets/app.js","sha256":"b30a2682608c7b09e37154a9ad481acffccbebd966d81c8d0bca910360c14e24","size":191746},
     {"path":"web/_app/assets/styles.css","sha256":"d3f10a9f7869a185810c0017d67eb779ec5a763501df3f0074257d914d1ec1f8","size":25070},
-    {"path":"web/_app/index.html","sha256":"7d9d857c43b1ca7d7d00ab5999f86db348b70494b1dbf25e86e0419e7d80dd1b","size":385},
-    {"path":"web/app.js","sha256":"23f53285ff2499eafb816ecc9f0550ffe1027f113dbc950a95fe0de75d87db03","size":191926},
-    {"path":"web/assets/app.js","sha256":"23f53285ff2499eafb816ecc9f0550ffe1027f113dbc950a95fe0de75d87db03","size":191926},
-    {"path":"web/assets/index.html","sha256":"7d9d857c43b1ca7d7d00ab5999f86db348b70494b1dbf25e86e0419e7d80dd1b","size":385},
+    {"path":"web/_app/index.html","sha256":"a02e97ba3eb453f4882f18cf949fc8c791ed8c6149606ff7c416e9beb1b2550a","size":387},
+    {"path":"web/app.js","sha256":"b30a2682608c7b09e37154a9ad481acffccbebd966d81c8d0bca910360c14e24","size":191746},
+    {"path":"web/assets/app.js","sha256":"b30a2682608c7b09e37154a9ad481acffccbebd966d81c8d0bca910360c14e24","size":191746},
+    {"path":"web/assets/index.html","sha256":"a02e97ba3eb453f4882f18cf949fc8c791ed8c6149606ff7c416e9beb1b2550a","size":387},
     {"path":"web/assets/styles.css","sha256":"d3f10a9f7869a185810c0017d67eb779ec5a763501df3f0074257d914d1ec1f8","size":25070},
-    {"path":"web/index.html","sha256":"7d9d857c43b1ca7d7d00ab5999f86db348b70494b1dbf25e86e0419e7d80dd1b","size":385},
+    {"path":"web/index.html","sha256":"a02e97ba3eb453f4882f18cf949fc8c791ed8c6149606ff7c416e9beb1b2550a","size":387},
     {"path":"web/styles.css","sha256":"d3f10a9f7869a185810c0017d67eb779ec5a763501df3f0074257d914d1ec1f8","size":25070},
     {"path":"bin/zeroclaw","sha256":"e7b428ae707f95134f9683fc151d41de5f44e7ea375cfec34041daaf8df1cb24","size":52936944,"url":"https://github.com/xiaomancv/xiaoman/releases/download/native-qq-kernel-20261212/zeroclaw-qq-native-musl"}
   ]

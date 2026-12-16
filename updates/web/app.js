@@ -1283,6 +1283,10 @@ const state = {
   sessions: [],
   sessionId: localStorage.getItem(SESSION_KEY) || "",
   ws: null,
+  // 送达守望：发送后等内核首帧的计时器与待确认原文
+  deliveryTimer: null,
+  pendingSendText: null,
+  lastKernelFrameAt: 0,
   messages: [],
   connected: false,
   sessionDrawerOpen: false,
@@ -2965,6 +2969,15 @@ function connectChat(options = {}) {
   state.ws.onopen = () => {
     state.reconnectAttempt = 0;
     setConnection(true, "已连接");
+    // 重连成功说明之前那条多半没到，立刻判定未送达，别再干等 10 秒。
+    if (state.pendingSendText) {
+      const lost = state.pendingSendText;
+      state.pendingSendText = null;
+      if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
+      appendMessage("system", "连接刚才断过，上一条消息可能没有送达，已放回输入框，点击发送重试。");
+      const inputEl = document.getElementById("message-input");
+      if (inputEl && !inputEl.value) { inputEl.value = lost; inputEl.focus(); }
+    }
   };
   state.ws.onclose = (event) => {
     state.ws = null;
@@ -2983,6 +2996,12 @@ function connectChat(options = {}) {
     let data;
     try { data = JSON.parse(event.data); } catch { return; }
     const type = data.type || "";
+    // 任何内核帧都算送达凭证；收到即撤守望。
+    if (state.pendingSendText) {
+      state.pendingSendText = null;
+      if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
+    }
+    state.lastKernelFrameAt = Date.now();
     if (["compacting", "compact", "context_compact", "history_trimmed", "history_compacted", "compression"].includes(type)) {
       state.contextCompacting = true;
       updateSpeedChip();
@@ -3066,6 +3085,8 @@ function disconnect() {
     state.ws = null;
   }
   settlePendingApproval("stale");
+  state.pendingSendText = null;
+  if (state.deliveryTimer) { clearInterval(state.deliveryTimer); state.deliveryTimer = null; }
   if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
   if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }
   state.syncTicks = 0;
@@ -3097,6 +3118,21 @@ function sendMessage() {
   appendMessage("user", text);
   state.ws.send(JSON.stringify({ type: "message", content: text }));
   input.value = "";
+  // 送达守望：内核收到消息必有下文（运行中→chunk/ack，空闲→新回合的 agent_start/
+  // thinking/done）。半开连接 ws.send() 会静默成功但内核永远收不到，10 秒无任何
+  // 内核帧就判定未送达——留原文在输入框并提示，刷新后不丢字。
+  state.lastKernelFrameAt = Date.now();
+  if (state.deliveryTimer) clearInterval(state.deliveryTimer);
+  state.pendingSendText = text;
+  state.deliveryTimer = setInterval(() => {
+    if (Date.now() - state.lastKernelFrameAt < 10000) return;
+    clearInterval(state.deliveryTimer);
+    state.deliveryTimer = null;
+    state.pendingSendText = null;
+    appendMessage("system", "这条消息可能没有送达（10 秒无响应），已放回输入框，点击发送重试。");
+    if (input && !input.value) { input.value = text; input.focus(); }
+    try { state.ws?.close(); } catch {}
+  }, 2000);
   if (!state.busy) {
     setBusy(true);
     state.syncTicks = 0;

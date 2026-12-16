@@ -891,13 +891,20 @@ async function handleUpdateApi(req, res, action) {
       const st = readUpdateState();
       let remote = "";
       let filesAvailable = false;
+      // check 脚本探测 manifest 大文件时若某个不可达，末尾 `[ MISSING -eq 0 ]` 会返回 1，
+      // execFile 非零退出就 reject；但 stdout 里 UPDATE_AVAILABLE 行已经输出。
+      // 必须在 reject 分支也读 error.stdout，否则会把「有更新」误判成「已是最新」。
+      let checkOut = "";
       try {
         const r = await runUpdater("check");
-        const out = String(r.stdout || "").trim().split("\n").map((x) => x.trim());
-        const line = out.find((x) => x.startsWith("UPDATE_AVAILABLE")) || "";
-        if (line) remote = line.split(/\s+/)[2] || "";
-        filesAvailable = out.includes("FILES_AVAILABLE");
-      } catch {}
+        checkOut = String(r.stdout || "");
+      } catch (e) {
+        checkOut = String((e && e.stdout) || "");
+      }
+      const out = checkOut.trim().split("\n").map((x) => x.trim());
+      const line = out.find((x) => x.startsWith("UPDATE_AVAILABLE")) || "";
+      if (line) remote = line.split(/\s+/)[2] || "";
+      filesAvailable = out.includes("FILES_AVAILABLE");
       return sendJson(res, 200, {
         available: true,
         current: st.current || "",

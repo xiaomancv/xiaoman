@@ -2075,10 +2075,15 @@ function estimateSessionTokens() {
 }
 
 function contextNumbers() {
-  const windowTokens = guessModelContextWindow(state.modelProvider || "") || state.contextWindow || state.contextModelWindow || 32000;
+  // 窗口优先显示模型原生上限（如 35B 的 262144），其次内核上报的压缩线；
+  // 「剩余」按原生窗口显示，「百分比」才按压缩线（触顶会压缩）算。
+  const nativeWindow = guessModelContextWindow(state.modelProvider || "") || state.contextModelWindow || 0;
+  const compactionLine = state.contextWindow || 200000;
+  const windowTokens = nativeWindow || compactionLine;
   const used = Math.min(Number(state.contextUsed || estimateSessionTokens()), windowTokens);
-  const percent = Math.max(1, Math.min(100, Math.round((used / windowTokens) * 100)));
-  return { windowTokens, used, percent };
+  const percentBase = compactionLine || windowTokens;
+  const percent = Math.max(1, Math.min(100, Math.round((used / percentBase) * 100)));
+  return { windowTokens, used, percent, compactionLine: percentBase, nativeWindow };
 }
 
 function loadSessionContextUsage(sessionId) {
@@ -2143,7 +2148,11 @@ function savePending(sessionId, pending) {
 }
 
 function contextSheet() {
-  const { windowTokens, used, percent } = contextNumbers();
+  const { windowTokens, used, percent, compactionLine, nativeWindow } = contextNumbers();
+  // 百分比按压缩线算（到线内核自动压缩）；窗口显示模型原生上限。
+  const windowTitle = nativeWindow && compactionLine && nativeWindow !== compactionLine
+    ? `模型原生上限 ${formatTokensCompact(nativeWindow)}；到 ${formatTokensCompact(compactionLine)} 内核自动压缩历史`
+    : "模型固定上下文上限，换个模型才会变；聊久了会满，满了内核自动压缩";
   return `
     <div class="context-backdrop show" id="context-backdrop"></div>
     <div class="context-sheet" id="context-sheet">
@@ -2156,8 +2165,8 @@ function contextSheet() {
         <div class="context-percent">${percent}%</div>
         <div class="context-summary">
           <div><span>已使用</span><strong>${formatTokensCompact(used)}</strong></div>
-          <div><span>剩余</span><strong>${formatTokensCompact(windowTokens - used)}</strong></div>
-          <div title="模型固定上下文上限，换个模型才会变；聊久了会满，满了内核自动压缩"><span>窗口</span><strong>${formatTokensCompact(windowTokens)}</strong></div>
+          <div><span>剩余</span><strong>${formatTokensCompact(Math.max(0, compactionLine - used))}</strong></div>
+          <div title="${escapeHtml(windowTitle)}"><span>窗口</span><strong>${formatTokensCompact(windowTokens)}</strong></div>
         </div>
         <div class="context-bar"><i style="width:${percent}%"></i></div>
         <div class="context-speed-row"><span>本轮总耗时</span><strong id="context-wait">${(state.lastTurnWaitMs > 0 ? (state.lastTurnWaitMs / 1000).toFixed(1) + " 秒" : "--")}</strong></div>

@@ -1690,10 +1690,25 @@ async function applyUpdateWithConfirm() {
   const buttons = document.querySelectorAll("#update-apply-top, #about-apply");
   buttons.forEach((button) => { button.disabled = true; button.textContent = "正在重启…"; });
   state.updateMessage = "正在重启并应用新版，页面会短暂断开，请稍后刷新。";
+  let refused = null;
   try {
-    await api("/auth/update/apply", { method: "POST" });
+    const r = await api("/auth/update/apply", { method: "POST" });
+    if (r && r.ok === false) refused = r.error || "新版本暂不可应用";
   } catch (error) {
-    // apply 会停掉网关自身，前端捕获到网络错误属于预期。
+    // 409/400 是网关明确拒绝（如没有待应用新版）；网络错误才是 apply 停服的预期现象。
+    const status = Number(error && error.status || 0);
+    if (status === 409 || status === 400) {
+      refused = String(error.message || "").replace(/^\d+\s*/, "") || "新版本暂不可应用";
+    }
+  }
+  if (refused) {
+    state.updateBusy = false;
+    state.updateMessage = "应用失败：" + refused;
+    buttons.forEach((button) => { button.disabled = false; button.textContent = "重启生效"; });
+    const msgEl = document.getElementById("about-update-msg");
+    if (msgEl) msgEl.textContent = state.updateMessage;
+    alert("应用失败：" + refused);
+    return;
   }
   setTimeout(() => { location.reload(); }, 4500);
 }

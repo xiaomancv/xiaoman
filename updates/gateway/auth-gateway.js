@@ -924,9 +924,21 @@ async function handleUpdateApi(req, res, action) {
       return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
     }
     if (action === "apply" && req.method === "POST") {
-      // 停服会先关掉网关自己，所以让子进程延迟执行，先给前端回包
+      const state = readUpdateState();
+      const stageDir = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "update-staged");
+      if (state.status !== "pending" || !state.pending || !fs.existsSync(stageDir)) {
+        return sendJson(res, 409, {
+          ok: false,
+          error: "没有待应用的新版，请先在「关于」页下载更新再重启",
+          state,
+        });
+      }
+      // 停服会先关掉网关自己，所以让子进程延迟执行，先给前端回包。
+      // runUpdater 返回 Promise，必须链 catch，否则子进程失败会变成未处理 rejection 把网关带崩。
       setTimeout(() => {
-        try { runUpdater("apply"); } catch (e) { console.error("update apply:", e.message); }
+        Promise.resolve()
+          .then(() => runUpdater("apply"))
+          .catch((e) => console.error("update apply:", e.stderr || e.message || e));
       }, 400);
       return sendJson(res, 200, { ok: true, message: "正在重启并应用新版，页面 shortly 会断开，请稍后刷新" });
     }

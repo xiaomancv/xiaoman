@@ -2024,6 +2024,12 @@ async function loadChatSettings() {
   state.thinkingLevel = THINKING_LEVELS.some(([value]) => value === thinkingLevel) ? thinkingLevel : "medium";
   state.riskProfile = String(chat.risk_profile || "default");
   state.autonomyLevel = AUTONOMY_LEVELS.some(([value]) => value === autonomyLevel) ? autonomyLevel : "supervised";
+  // 打开页面就带上真实窗口，避免一直落在 32000 兜底
+  const maxCtx = Number(chat.max_context_tokens || 0);
+  if (maxCtx > 0) state.contextWindow = maxCtx;
+  const guessed = guessModelContextWindow(chat.model || currentProvider || "");
+  if (guessed > 0) state.contextModelWindow = guessed;
+  updateContextChip();
 }
 
 async function writeChatSetting(path, value) {
@@ -2031,6 +2037,18 @@ async function writeChatSetting(path, value) {
     method: "POST",
     body: JSON.stringify({ path, value }),
   });
+}
+
+// 按模型名猜原生上下文上限；认不出就返回 0，绝不编造
+function guessModelContextWindow(modelName) {
+  const m = String(modelName || "").toLowerCase();
+  if (!m) return 0;
+  if (m.includes("qwen4") || m.includes("qwen-4") || /qwen.*35b|qwen.*27b/.test(m)) return 262144;
+  if (m.includes("qwen")) return 131072;
+  if (m.includes("gpt-4o") || m.includes("gpt-4.1") || m.includes("gpt-4-turbo")) return 128000;
+  if (m.includes("gpt-4") || m.includes("gpt-3.5")) return 128000;
+  if (m.includes("claude-3") || m.includes("claude-sonnet") || m.includes("claude-opus") || m.includes("claude-haiku")) return 200000;
+  return 0;
 }
 
 function estimateTextTokens(text) {

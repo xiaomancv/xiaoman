@@ -2127,13 +2127,22 @@ async function handleModelsApi(req, res, action) {
       };
       const runtimeProfile = pickProp(runtimeResult.data) || "default";
       const riskProfile = pickProp(riskResult.data) || "default";
+      const currentRef = pickProp(currentResult.data);
+      let currentModel = "";
+      if (currentRef && currentRef.includes(".")) {
+        const [cf, ca] = currentRef.split(".");
+        currentModel = pickList(list.data, `providers.models.${cf}.${ca}.model`) || "";
+      }
+      const maxCtx = Number(pickList(runtimeList.data, `runtime_profiles.${runtimeProfile}.max_context_tokens`));
       const chat = {
-        provider: pickProp(currentResult.data),
+        provider: currentRef,
         runtime_profile: runtimeProfile,
         thinking_level: pickList(runtimeList.data, `runtime_profiles.${runtimeProfile}.thinking.default_level`),
         risk_profile: riskProfile,
         autonomy_level: pickList(riskList.data, `risk_profiles.${riskProfile}.level`),
         autonomy_agent: pickList(agentResult.data, `agents.${agentName}.autonomy`),
+        max_context_tokens: Number.isFinite(maxCtx) && maxCtx > 0 ? maxCtx : null,
+        model: currentModel,
       };
       const fields = new Map();
       for (const entry of list.data?.entries || []) {

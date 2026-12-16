@@ -43,7 +43,9 @@ write_state() {
 fetch_url() {
   local u="$1" dst="$2"
   if [[ "$u" =~ ^https?:// ]]; then
-    curl -fsSL --retry 2 --connect-timeout 15 --max-time 1800 -o "$dst" "$u"
+    # 停滞检测：连上但不传数据时（raw.githubusercontent 偶发卡死）20 秒无 1KB/s 就放弃，
+    # 否则 --max-time 1800 会让整轮下载挂 30 分钟。
+    curl -fsSL --retry 1 --connect-timeout 15 --speed-limit 1024 --speed-time 20 --max-time 600 -o "$dst" "$u"
   else
     [ -f "$u" ] || return 1
     cp -f "$u" "$dst"

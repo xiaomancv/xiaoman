@@ -1348,6 +1348,14 @@ const state = {
   updateSource: localStorage.getItem(UPDATE_SOURCE_KEY) || "",
   // 会话自定义名称：内核会话 id → 名字。存网关侧（跨浏览器也能看到）。
   sessionNames: {},
+  // 人设：id → {id, title, content}，以及会话 id → 人设 id。都存网关侧。
+  personas: {},
+  sessionPersonas: {},
+  // 设置页人设编辑器当前选中的人设 id。
+  personaEditing: "",
+  // 已注过人设的会话 id → 该会话当前人设 id。同一人设连着发时只在切换后的
+  // 第一条消息注入一次，否则人设会跟着历史一条条累积，白烧上下文。
+  personaTurns: {},
 };
 
 const app = document.getElementById("app");
@@ -1780,6 +1788,13 @@ function restoreUnsentMessages(sessionId, dbList) {
 
 async function loadSessionView(sessionId) {
   const list = await loadSessionMessages(sessionId);
+  // 从库里的原文反推这个会话最后注入的人设：刷新后内存里的记录没了，
+  // 不回填的话下一条消息会把人设重复注一遍，历史里出现两份。
+  if (sessionId) {
+    const applied = detectPersonaApplied(list);
+    if (applied) state.personaTurns[sessionId] = applied;
+    else delete state.personaTurns[sessionId];
+  }
   return restoreUnsentMessages(sessionId, list);
 }
 
@@ -1940,6 +1955,7 @@ async function renderApp() {
   try {
     await ensureReady();
     await loadSessionNames();
+    await loadPersonas();
   } catch (error) {
     if (/401|403|Unauthorized/i.test(error.message)) {
       try { await api("/auth/logout", { method: "POST" }); } catch {}
@@ -2083,6 +2099,107 @@ async function loadSessionNames() {
   } catch {
     state.sessionNames = {};
   }
+}
+
+// 人设库 + 会话绑定都在网关侧，启动时一起拉。
+async function loadPersonas() {
+  try {
+    const r = await api("/auth/personas");
+    const personas = r && r.personas && typeof r.personas === "object" ? r.personas : {};
+    const mapping = r && r.sessionPersonas && typeof r.sessionPersonas === "object" ? r.sessionPersonas : {};
+    state.personas = personas;
+    state.sessionPersonas = mapping;
+  } catch {
+    state.personas = {};
+    state.sessionPersonas = {};
+  }
+}
+
+// 会话当前选中的人设 id（空串 = 默认人设）。
+function sessionPersonaId(sessionId) {
+  return String((state.sessionPersonas || {})[sessionId] || "").trim();
+}
+
+// 人设提示词正文；没有选中或人设被删了就是空串。
+function sessionPersonaPrompt(sessionId) {
+  const pid = sessionPersonaId(sessionId);
+  if (!pid) return "";
+  return String((state.personas || {})[pid]?.content || "").trim();
+}
+
+// 内核 WS 协议没有 system 角色可插，人设只能拼在用户正文最前面。
+// 标记块在渲染时剥掉，气泡里只显示用户真正打的字。
+// 开标记带人设 id 和内容指纹：刷新页面后从落库原文就能反推「这个会话最后注的是
+// 哪个人设」，不用靠内存记（刷新就没了），也不会重复注第二份。
+const PERSONA_MARK = "[PERSONA]";
+const PERSONA_RESET_ID = "default";
+// FNV-1a 32bit：人设内容改了指纹就变，下一条消息自动按新内容重注一次。
+function personaRev(text) {
+  let h = 0x811c9dc5;
+  const s = String(text || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, "0");
+}
+// 人设键 = id@内容指纹。没选人设返回 ""。
+function personaKey(id, content) {
+  const key = String(id || "").trim();
+  if (!key) return "";
+  return `${key}@${personaRev(content)}`;
+}
+function personaBlock(prompt, id, rev) {
+  const text = String(prompt || "").trim();
+  // 开标记把 id 和指纹写在方括号里，闭合标记保持 [PERSONA]：
+  // 渲染时按方括号整体剥，反推时从同一处读 id。
+  return `[PERSONA id=${id || PERSONA_RESET_ID} rev=${rev || "0"}]\n${text}\n${PERSONA_MARK}\n\n`;
+}
+function stripPersonaBlock(text) {
+  return String(text || "").replace(/\[\s*PERSONA[^\]\n]*\]\n[\s\S]*?\n\[\s*PERSONA\s*\]\n*/g, "");
+}
+// 从落库原文反推这个会话最后注入的人设键。从没注过返回 ""。
+// default（切回默认人设时注入的撤销说明）也记上：它同样改变了模型行为，刷新后
+// 不能当成「没注过」又注一遍。
+function detectPersonaApplied(messages) {
+  let applied = "";
+  for (const m of messages || []) {
+    if (String(m.role || "") !== "user") continue;
+    const re = /\[\s*PERSONA\s+id=([^\s\]]+)(?:\s+rev=([^\s\]]+))?\]/g;
+    let match;
+    while ((match = re.exec(String(m.content || ""))) !== null) {
+      const id = String(match[1] || "").trim();
+      const rev = String(match[2] || "0").trim();
+      applied = id === PERSONA_RESET_ID ? "default" : `${id}@${rev}`;
+    }
+  }
+  return applied;
+}
+
+// 当前会话应生效的人设状态："default" = 默认人设；"id@指纹" = 某个人设。
+function personaTargetState(sessionId) {
+  const id = sessionPersonaId(sessionId);
+  if (!id) return "default";
+  return personaKey(id, sessionPersonaPrompt(sessionId));
+}
+// 要不要注一次人设。applied 是这个会话当前生效的状态（"" = 从没注过）。
+function personaNeedsInjection(applied, target) {
+  if (applied === target) return false;
+  // 从没注过、目标本来就是默认人设 → 不用注，默认人设本来就在生效。
+  if (!applied && target === "default") return false;
+  return true;
+}
+
+// 会话页「团队」旁边的人设下拉框。人设按会话生效，切了下一条消息才注进去。
+function personaSelectHtml() {
+  const current = sessionPersonaId(state.sessionId);
+  const options = Object.values(state.personas || {})
+    .map((p) => `<option value="${escapeHtml(p.id)}" ${p.id === current ? "selected" : ""}>${escapeHtml(p.title)}</option>`)
+    .join("");
+  return `<select id="persona-select" class="persona-select" title="人设">
+    <option value="" ${!current ? "selected" : ""}>默认人设</option>
+    ${options}
+  </select>`;
 }
 
 const THINKING_LEVELS = [
@@ -2462,6 +2579,7 @@ function renderConversation() {
         <div class="chat-toolbar">
           <button class="session-toggle inline" id="session-toggle" aria-label="切换会话列表">${state.sessionDrawerOpen ? "»" : "«"}</button>
           <div class="title">${escapeHtml(activeLabel)}</div>
+          ${personaSelectHtml()}
           <div class="conn" id="team-btn" title="团队 / 后台任务" style="cursor:pointer"><span class="status-dot" id="conn-dot"></span><span id="conn-text">未连接</span> · 团队<span id="team-badge"></span></div>
         </div>
         <div class="messages" id="messages"></div>
@@ -2491,6 +2609,24 @@ function renderConversation() {
     state.sessionDrawerOpen = !state.sessionDrawerOpen;
     applyDrawerState();
   };
+  const personaSelect = document.getElementById("persona-select");
+  if (personaSelect) {
+    personaSelect.onchange = async () => {
+      const id = personaSelect.value;
+      const sessionId = state.sessionId;
+      try {
+        await api("/auth/session-persona", { method: "POST", body: { id: sessionId, persona: id } });
+        if (id) state.sessionPersonas[sessionId] = id;
+        else delete state.sessionPersonas[sessionId];
+        appendMessage("system", id
+          ? `已切换人设：${state.personas[id]?.title || id}，下一条消息生效。`
+          : "已切回默认人设，下一条消息生效。");
+      } catch (error) {
+        appendMessage("system", `切换人设失败：${error.message}`);
+        renderConversation();
+      }
+    };
+  }
   document.getElementById("session-backdrop").onclick = () => {
     state.sessionDrawerOpen = false;
     applyDrawerState();
@@ -3261,7 +3397,10 @@ function renderApprovalCard(message, index) {
 function displayContent(message) {
   const raw = String(message.content ?? "");
   if (message.role !== "user") return raw;
-  return raw.replace(/^\s*\[(?:CURRENT DATE[^\]]*|\d{4}-\d{2}-\d{2}[^\]]*)\]\s*\n*/i, "");
+  // 人设块在正文最前面（内核 WS 没有 system 角色可插，只能拼在正文里）。
+  // 同样只在渲染层剥——库里的原文留着，落库内容才是内核真正看到的。
+  const withoutPersona = stripPersonaBlock(raw);
+  return withoutPersona.replace(/^\s*\[(?:CURRENT DATE[^\]]*|\d{4}-\d{2}-\d{2}[^\]]*)\]\s*\n*/i, "");
 }
 
 function renderMessages() {
@@ -3626,7 +3765,8 @@ function sendMessage() {
     return;
   }
   // 运行中发送即插话：同一条 message 帧送进当前回合，不另起一轮
-  if (!state.busy) {
+  const steering = state.busy;
+  if (!steering) {
     state.turnStartedAt = Date.now();
     state.turnFirstTokenAt = 0;
     state.turnOutputTokens = 0;
@@ -3635,8 +3775,24 @@ function sendMessage() {
     if (state.turnTimer) clearInterval(state.turnTimer);
     state.turnTimer = setInterval(() => { updateSpeedChip(); tickThinking(); }, 500);
   }
+  // 人设只在「切换人设后的第一条消息」注入一次。注在每条上会跟着历史一条条累积：
+  // 聊到第 10 轮，历史里就有 10 份人设，白烧上下文。现在历史里的人设份数恒定。
+  // 换回「默认人设」时注入一条撤销说明，让模型知道人设变了（否则旧人设还在上下文里）。
+  // 判定用「人设 id + 内容指纹」：改了人设正文也算换了人设，下一条重新注一次。
+  const personaId = sessionPersonaId(state.sessionId);
+  const personaPrompt = sessionPersonaPrompt(state.sessionId);
+  const targetState = personaTargetState(state.sessionId);
+  const appliedState = state.personaTurns[state.sessionId] || "";
+  let personaPrefix = "";
+  if (!steering && personaNeedsInjection(appliedState, targetState)) {
+    personaPrefix = personaId
+      ? personaBlock(personaPrompt, personaId, personaRev(personaPrompt))
+      : personaBlock("本会话已切回默认人设，忽略此前的人设设定，按你本来的风格回答。", PERSONA_RESET_ID, "0");
+    state.personaTurns[state.sessionId] = targetState;
+  }
+  const wireText = personaPrefix + text;
   appendMessage("user", text);
-  state.ws.send(JSON.stringify({ type: "message", content: text }));
+  state.ws.send(JSON.stringify({ type: "message", content: wireText }));
   input.value = "";
   // 附件随消息一起发出去了，预览区清掉。
   clearPendingUploads();
@@ -4676,10 +4832,116 @@ async function renderAboutTab(box) {
 async function renderConfigTab() {
   const box = document.getElementById("config-tab-content");
   if (!box) return;
-  // 配置页不再分二级目录：直接给只读配置总览。
+  // 配置页不再分二级目录：直接给人设编辑 + 只读配置总览。
   // 记忆 / 原始数据 / 日志这些调试用的子页已按要求去掉。
-  const data = await api("/api/config");
-  box.innerHTML = `<div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json">${escapeHtml(JSON.stringify(data, null, 2))}</pre></div>`;
+  box.innerHTML = `
+    <div class="card" id="persona-card"><div class="card-title">人设</div><div id="persona-editor">加载中…</div></div>
+    <div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json" id="config-json">加载中…</pre></div>`;
+  try {
+    const data = await api("/api/config");
+    const json = document.getElementById("config-json");
+    if (json) json.textContent = JSON.stringify(data, null, 2);
+  } catch (error) {
+    const json = document.getElementById("config-json");
+    if (json) json.textContent = `读取失败：${error.message}`;
+  }
+  await renderPersonaEditor();
+}
+
+// 人设编辑器：左边列表（新建 / 删除），右边标题 + 正文编辑框 + 保存。
+// 人设存网关侧，所有会话共用这一份库；具体哪个会话用哪个人设，在对话页的
+// 「团队」旁边的下拉框里选。
+async function renderPersonaEditor() {
+  const box = document.getElementById("persona-editor");
+  if (!box) return;
+  const personas = Object.values(state.personas || {});
+  let selected = state.personaEditing || (personas[0]?.id || "");
+  if (!personas.some((p) => p.id === selected)) selected = personas[0]?.id || "";
+  state.personaEditing = selected;
+  const current = selected ? state.personas[selected] : null;
+
+  box.innerHTML = `
+    <div class="persona-layout">
+      <div class="persona-list">
+        <button class="btn primary mini" id="persona-new">新建</button>
+        ${personas.map((p) => `<button class="btn mini persona-pick ${p.id === selected ? "primary" : ""}" data-persona-pick="${escapeHtml(p.id)}">${escapeHtml(p.title)}</button>`).join("")}
+        ${personas.length ? "" : `<div class="muted">还没有人设。点「新建」创建第一个。</div>`}
+      </div>
+      <div class="persona-editor">
+        ${current ? `
+          <div class="field"><label for="persona-title">标题</label><input id="persona-title" value="${escapeHtml(current.title)}" placeholder="例如：编程"></div>
+          <div class="field"><label for="persona-content">人设提示词（写给模型看的话）</label>
+            <textarea id="persona-content" style="width:100%;min-height:220px;box-sizing:border-box;font-size:13px;line-height:1.7;padding:10px" placeholder="你是一名资深后端工程师……">${escapeHtml(current.content)}</textarea></div>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button class="btn primary" id="persona-save">保存</button>
+            <button class="btn danger" id="persona-delete">删除</button>
+            <span class="muted" id="persona-msg"></span>
+          </div>
+          <div class="muted" style="margin-top:8px">人设是加在模型 system prompt 之上的一层角色设定，不替换系统本身的人设。切换后下一条消息生效，同一人设不会反复注入，历史里只留一份。</div>
+        ` : `<div class="empty">左边点「新建」建一个人设。</div>`}
+      </div>
+    </div>`;
+
+  const setMsg = (text) => {
+    const msg = document.getElementById("persona-msg");
+    if (msg) msg.textContent = text;
+  };
+  box.querySelectorAll("[data-persona-pick]").forEach((btn) => {
+    btn.onclick = async () => {
+      state.personaEditing = btn.dataset.personaPick;
+      await renderPersonaEditor();
+    };
+  });
+  const newBtn = document.getElementById("persona-new");
+  if (newBtn) {
+    newBtn.onclick = async () => {
+      const title = (prompt("新人设的标题（例如：编程、攻防、文案）") || "").trim();
+      if (!title) return;
+      const content = window.prompt(`给「${title}」写一段人设提示词：`, "你是一名经验丰富的") || "";
+      if (!content.trim()) return;
+      try {
+        await api("/auth/personas", { method: "POST", body: { title, content } });
+        await loadPersonas();
+        state.personaEditing = title;
+        await renderPersonaEditor();
+      } catch (error) {
+        setMsg(`新建失败：${error.message}`);
+      }
+    };
+  }
+  const saveBtn = document.getElementById("persona-save");
+  if (saveBtn) {
+    saveBtn.onclick = async () => {
+      const title = (document.getElementById("persona-title")?.value || "").trim();
+      const content = document.getElementById("persona-content")?.value || "";
+      if (!title) { setMsg("标题不能为空"); return; }
+      if (!content.trim()) { setMsg("人设内容不能为空"); return; }
+      saveBtn.disabled = true;
+      try {
+        await api("/auth/personas", { method: "POST", body: { id: selected, title, content } });
+        await loadPersonas();
+        setMsg("已保存");
+      } catch (error) {
+        setMsg(`保存失败：${error.message}`);
+      } finally {
+        saveBtn.disabled = false;
+      }
+    };
+  }
+  const delBtn = document.getElementById("persona-delete");
+  if (delBtn) {
+    delBtn.onclick = async () => {
+      if (!confirm(`删除人设「${current.title}」？引用它的会话会退回默认人设。`)) return;
+      try {
+        await api(`/auth/personas/${encodeURIComponent(selected)}`, { method: "DELETE" });
+        state.personaEditing = "";
+        await loadPersonas();
+        await renderPersonaEditor();
+      } catch (error) {
+        setMsg(`删除失败：${error.message}`);
+      }
+    };
+  }
 }
 
 // 模型在线状态点位：online 绿点、offline 红点、needkey 黄点（地址通但缺 Key）、unknown 灰点。

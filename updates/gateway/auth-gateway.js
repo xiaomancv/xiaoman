@@ -1352,6 +1352,129 @@ async function handleSessionNames(req, res, action) {
   }
 }
 
+// 人设：给不同会话配不同的提示词风格（默认 / 编程 / 攻防…）。
+// 内核的 personality 文件是 agent 级的——同一 agent 的所有会话和 QQ 通道共享一份
+// SOUL.md，改它等于全局改。这里改走网关侧：人设库存网关，每个会话记自己选了哪个，
+// 前端在切换人设时把提示词拼进那一条消息（内核 WS 协议只有 message /
+// approval_response / ask_response，没有 system 角色可插）。
+// 只在切换时注一次，历史里的人设份数恒定，上下文压力不随轮次增长。
+const PERSONAS_FILE = path.join(XIAOMAN_DATA_ROOT, "personas.json");
+const SESSION_PERSONAS_FILE = path.join(XIAOMAN_DATA_ROOT, "session-personas.json");
+const PERSONA_MAX_CHARS = 8000;
+function readJsonFile(file, fallback) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : fallback;
+  } catch {
+    return fallback;
+  }
+}
+function writeJsonFile(file, value) {
+  try {
+    fs.writeFileSync(file, JSON.stringify(value, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+// 人设条目：{ id, title, content }。id 稳定，title 可改。
+function readPersonas() {
+  const raw = readJsonFile(PERSONAS_FILE, {});
+  const out = {};
+  for (const [id, item] of Object.entries(raw)) {
+    if (!item || typeof item !== "object") continue;
+    const key = String(id).trim();
+    if (!key) continue;
+    out[key] = {
+      id: key,
+      title: String(item.title || key).trim().slice(0, 40) || key,
+      content: String(item.content || "").slice(0, PERSONA_MAX_CHARS),
+    };
+  }
+  return out;
+}
+function readSessionPersonas() {
+  const raw = readJsonFile(SESSION_PERSONAS_FILE, {});
+  const out = {};
+  for (const [id, persona] of Object.entries(raw)) {
+    const key = String(id).trim();
+    const value = String(persona || "").trim();
+    if (key && value) out[key] = value;
+  }
+  return out;
+}
+// 人设库的增删查。
+async function handlePersonas(req, res, action) {
+  if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+  try {
+    if (action === "" && req.method === "GET") {
+      return sendJson(res, 200, {
+        personas: readPersonas(),
+        sessionPersonas: readSessionPersonas(),
+      });
+    }
+    // 新建 / 更新：id 缺省就按标题生成一个稳定的 id。
+    if (action === "" && req.method === "POST") {
+      const body = await readJson(req);
+      const title = String(body.title || "").trim().slice(0, 40);
+      const content = String(body.content || "").slice(0, PERSONA_MAX_CHARS);
+      const id = String(body.id || "").trim().slice(0, 40) || title;
+      if (!id) return sendJson(res, 400, { error: "缺少人设标题" });
+      if (!content.trim()) return sendJson(res, 400, { error: "人设内容不能为空" });
+      const personas = readPersonas();
+      personas[id] = { id, title: title || id, content };
+      if (!writeJsonFile(PERSONAS_FILE, personas)) {
+        return sendJson(res, 500, { error: "保存失败：目录不可写" });
+      }
+      return sendJson(res, 200, { ok: true, personas });
+    }
+    // 删除：同时清掉指向它的人设选择，否则会话会指向一个不存在的人设。
+    if (action.startsWith("/") && req.method === "DELETE") {
+      const id = decodeURIComponent(action.slice(1));
+      if (!id) return sendJson(res, 400, { error: "缺少人设 id" });
+      const personas = readPersonas();
+      delete personas[id];
+      if (!writeJsonFile(PERSONAS_FILE, personas)) {
+        return sendJson(res, 500, { error: "保存失败：目录不可写" });
+      }
+      const mapping = readSessionPersonas();
+      for (const [sid, pid] of Object.entries(mapping)) {
+        if (pid === id) delete mapping[sid];
+      }
+      writeJsonFile(SESSION_PERSONAS_FILE, mapping);
+      return sendJson(res, 200, { ok: true, personas, sessionPersonas: mapping });
+    }
+    return sendJson(res, 404, { error: "未知操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "操作失败" });
+  }
+}
+// 会话 → 人设 的绑定。空值表示用默认人设。
+async function handleSessionPersona(req, res, action) {
+  if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+  try {
+    if (action === "" && req.method === "GET") {
+      return sendJson(res, 200, { sessionPersonas: readSessionPersonas() });
+    }
+    if (action === "" && req.method === "POST") {
+      const body = await readJson(req);
+      const id = String(body.id || "").trim();
+      const persona = String(body.persona || "").trim();
+      if (!id) return sendJson(res, 400, { error: "缺少会话 id" });
+      const mapping = readSessionPersonas();
+      if (!persona) delete mapping[id];
+      else mapping[id] = persona;
+      if (!writeJsonFile(SESSION_PERSONAS_FILE, mapping)) {
+        return sendJson(res, 500, { error: "保存失败：目录不可写" });
+      }
+      return sendJson(res, 200, { ok: true, sessionPersonas: mapping });
+    }
+    return sendJson(res, 404, { error: "未知操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "操作失败" });
+  }
+}
+
 async function handleUpdateApi(req, res, action, url) {
   if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
   if (!fs.existsSync(XIAOMAN_UPDATE_SCRIPT)) {
@@ -3919,6 +4042,12 @@ c.commit(); print(cur.rowcount)
   }
   if (url.pathname.startsWith("/auth/session-names")) {
     return handleSessionNames(req, res, url.pathname.slice("/auth/session-names".length));
+  }
+  if (url.pathname.startsWith("/auth/session-persona")) {
+    return handleSessionPersona(req, res, url.pathname.slice("/auth/session-persona".length));
+  }
+  if (url.pathname.startsWith("/auth/personas")) {
+    return handlePersonas(req, res, url.pathname.slice("/auth/personas".length));
   }
   if (url.pathname.startsWith("/auth/market/")) {
     return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));

@@ -56,9 +56,9 @@ cd "$VER_DIR"
           extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
         fi
       elif [ "$rel" = "bin/magpie" ]; then
-        a_url="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.22/magpie-linux-arm64}"
-        a_sha="${XIAOMAN_MAGPIE_ARM64_SHA256:-fc6c983b757050f3d659daa6428b5c921c9d4b6b3b085d69fc161c6d67fada1e}"
-        a_size="${XIAOMAN_MAGPIE_ARM64_SIZE:-109497408}"
+        a_url="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.23/magpie-linux-arm64}"
+        a_sha="${XIAOMAN_MAGPIE_ARM64_SHA256:-54b8cb0f68b30cdfa1594c4c3049cae16044f8b35620a141ac0d30e5ce024f75}"
+        a_size="${XIAOMAN_MAGPIE_ARM64_SIZE:-109501984}"
         if [ -n "$a_url" ]; then
           extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
         fi
@@ -88,12 +88,12 @@ cd "$VER_DIR"
     first=0
   fi
   # bin/magpie：大二进制从 Release 下载
-  MAGPIE_URL="${XIAOMAN_MAGPIE_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.22/magpie-linux-amd64}"
-  MAGPIE_SHA="${XIAOMAN_MAGPIE_SHA256:-2b95629f5cd49242e71e7c54c6e58b0bfb840520c7bc61308b0edf95f3ab5e84}"
-  MAGPIE_SIZE="${XIAOMAN_MAGPIE_SIZE:-118925496}"
-  M_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.22/magpie-linux-arm64}"
-  M_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-fc6c983b757050f3d659daa6428b5c921c9d4b6b3b085d69fc161c6d67fada1e}"
-  M_ARM_SIZE="${XIAOMAN_MAGPIE_ARM64_SIZE:-109497408}"
+  MAGPIE_URL="${XIAOMAN_MAGPIE_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.23/magpie-linux-amd64}"
+  MAGPIE_SHA="${XIAOMAN_MAGPIE_SHA256:-961030a5f220e03a9e9639a3657a90a64d5d7fe385bc63e822beb6af648ce0a9}"
+  MAGPIE_SIZE="${XIAOMAN_MAGPIE_SIZE:-118934168}"
+  M_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.23/magpie-linux-arm64}"
+  M_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-54b8cb0f68b30cdfa1594c4c3049cae16044f8b35620a141ac0d30e5ce024f75}"
+  M_ARM_SIZE="${XIAOMAN_MAGPIE_ARM64_SIZE:-109501984}"
   if [ ! -f bin/magpie ] && [ -n "$MAGPIE_URL" ]; then
     [ "$first" -eq 1 ] || printf ',\n'
     mirrors_json=""

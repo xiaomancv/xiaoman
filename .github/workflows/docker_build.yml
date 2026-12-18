@@ -71,14 +71,30 @@ jobs:
           path: xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz
           retention-days: 30
 
-      # gh release upload 要在 git 仓库里跑：checkout 把仓库放在 repo/ 下，
-      # 这里的工作目录必须是它，否则报 "not a git repository"。
+      # 镜像一律发布到 docker-<版本> 这个 Release，与触发方式无关。
+      # 之前只在 tag 推送时上传，结果 Release 是先建后推 tag，挂到了 untagged-xxx 上，
+      # 下载链接变成 releases/download/untagged-.../，客户端按 docker-<版本> 拼 URL 必然 404。
+      # 现在固定：先确保 tag ref 存在（用 API 建，不 push，避免再触发本 workflow），
+      # 再确保 Release 存在，最后上传资产。
       - name: Publish release asset
-        if: startsWith(github.ref, 'refs/tags/')
         working-directory: repo
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: docker-${{ steps.tag.outputs.tag }}
+          ASSET: ../xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz
         run: |
-          gh release upload "${GITHUB_REF_NAME}" \
-            "../xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz" \
-            --clobber
+          set -euo pipefail
+          # tag ref 不存在就建一个（已存在时忽略错误）
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${RELEASE_TAG}" \
+            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+          # Release 不存在就建；建完再上传
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --target "${{ github.sha }}" \
+              --title "${RELEASE_TAG}" \
+              --notes "小满 Docker 镜像 ${{ steps.tag.outputs.tag }}"
+          fi
+          gh release upload "${RELEASE_TAG}" "${ASSET}" --clobber
+          gh release view "${RELEASE_TAG}" --json url,assets \
+            --jq '"发布完成: " + .url + " assets=" + (.assets|length|tostring)'

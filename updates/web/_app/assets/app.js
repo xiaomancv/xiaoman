@@ -1283,7 +1283,6 @@ const state = {
   token: "",
   page: "conversation",
   setting: "config",
-  configTab: "overview",
   agents: [],
   agent: "complex_agent",
   sessions: [],
@@ -1484,7 +1483,6 @@ async function renderTeamTab() {
 }
 
 const settingPages = ["config", "backup", "magpie", "models", "team", "about"];
-const CONFIG_TABS = ["overview", "memory", "logs", "raw"];
 
 function escapeHtml(value) {
   return String(value ?? "").replace(/[&<>"']/g, (ch) => ({
@@ -2065,9 +2063,12 @@ function newSessionId() {
 }
 
 function sessionLabel(session, index) {
-  // 用户自定义的名字优先——存在网关侧，换浏览器登录也还在。
+  // 用户自定义的名字优先——存在网关侧，换浏览器/换机器登录也还在。
   const custom = String((state.sessionNames || {})[session?.id] || "").trim();
   if (custom) return custom;
+  // 内核自动生成的标题（模型根据对话内容起名）排在自定义名之后。
+  const title = String(session?.title || "").trim();
+  if (title) return title;
   const raw = String(session?.name || "").trim();
   const looksLikeId = !raw || raw === session?.id || /^s-\d/.test(raw) || /^[0-9a-f-]{16,}$/i.test(raw);
   return looksLikeId ? `会话 ${index + 1}` : raw;
@@ -2091,10 +2092,6 @@ const THINKING_LEVELS = [
 const AUTONOMY_LEVELS = [
   ["readonly", "只读"], ["supervised", "监督"], ["full", "全权限"],
 ];
-
-function configTabLabel(tab) {
-  return { overview: "配置总览", memory: "记忆", logs: "日志", raw: "原始数据" }[tab] || tab;
-}
 
 function modelGroup(value) {
   const v = String(value || "");
@@ -4407,17 +4404,9 @@ async function renderSettingContent() {
   if (!box) return;
   try {
     if (state.setting === "config") {
+      // 配置不再分二级目录：直接列常用配置项。
       box.innerHTML = `
-        <div class="settings-tabs">
-          ${CONFIG_TABS.map((tab) => `<button class="btn ${tab === state.configTab ? "primary" : ""}" data-config-tab="${tab}">${configTabLabel(tab)}</button>`).join("")}
-        </div>
         <div id="config-tab-content">加载中…</div>`;
-      document.querySelectorAll("[data-config-tab]").forEach((button) => {
-        button.onclick = async () => {
-          state.configTab = button.dataset.configTab;
-          await renderSettingContent();
-        };
-      });
       await renderConfigTab();
     } else if (state.setting === "models") {
       await renderModelsTab();
@@ -4686,69 +4675,10 @@ async function renderAboutTab(box) {
 async function renderConfigTab() {
   const box = document.getElementById("config-tab-content");
   if (!box) return;
-  const tab = state.configTab;
-  if (tab === "overview") {
-    const data = await api("/api/config");
-    box.innerHTML = `<div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json">${escapeHtml(JSON.stringify(data, null, 2))}</pre></div>`;
-    return;
-  }
-  if (tab === "memory") {
-    const entries = (await api("/api/memory")).entries || [];
-    box.innerHTML = `
-      <div class="card">
-        <div class="card-title">当前 agent 的记忆条目</div>
-        <div class="list">
-          ${entries.map((entry) => `
-            <div class="row">
-              <div class="grow">
-                <div class="muted">${escapeHtml(entry.category || "default")} · ${escapeHtml(entry.agent || "shared")}</div>
-                <div>${escapeHtml(entry.content || entry.value || "")}</div>
-              </div>
-              <span class="tag">${escapeHtml(entry.key || "")}</span>
-            </div>
-          `).join("") || `<div class="empty">暂无记忆</div>`}
-        </div>
-      </div>`;
-    return;
-  }
-  if (tab === "logs") {
-    const events = (await api("/api/logs?limit=100")).events || [];
-    box.innerHTML = `
-      <div class="card">
-        <div class="card-title">最近网关事件</div>
-        <div class="list">
-          ${events.map((log) => `
-            <div class="row">
-              <span class="status-dot ${log.severity_text === "ERROR" ? "err" : "ok"}"></span>
-              <div class="grow"><div>${escapeHtml(log.message || "")}</div><div class="muted">${escapeHtml(log.event?.category || "")} · ${escapeHtml(log.event?.action || "")}</div></div>
-              <span class="muted">${escapeHtml(formatTime(log["@timestamp"]))}</span>
-            </div>
-          `).join("") || `<div class="empty">暂无日志</div>`}
-        </div>
-      </div>`;
-    return;
-  }
-  const paths = ["/api/status", "/api/sessions", "/api/memory", "/api/cost", "/api/agents/available", "/api/logs?limit=20", "/api/config", "/health"];
-  box.innerHTML = `
-    <div class="card">
-      <div class="card-title">便于排查接口返回</div>
-      <div class="field">
-        <label for="raw-path">接口路径</label>
-        <select id="raw-path">${paths.map((path) => `<option value="${escapeHtml(path)}">${escapeHtml(path)}</option>`).join("")}</select>
-      </div>
-      <button class="btn primary" id="raw-load">请求</button>
-      <pre class="json" id="raw-output" style="margin-top:14px">选择接口后点击请求</pre>
-    </div>`;
-  document.getElementById("raw-load").onclick = async () => {
-    const output = document.getElementById("raw-output");
-    output.textContent = "加载中…";
-    try {
-      const data = await api(document.getElementById("raw-path").value);
-      output.textContent = JSON.stringify(data, null, 2);
-    } catch (error) {
-      output.textContent = error.message;
-    }
-  };
+  // 配置页不再分二级目录：直接给只读配置总览。
+  // 记忆 / 原始数据 / 日志这些调试用的子页已按要求去掉。
+  const data = await api("/api/config");
+  box.innerHTML = `<div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json">${escapeHtml(JSON.stringify(data, null, 2))}</pre></div>`;
 }
 
 // 模型在线状态点位：online 绿点、offline 红点、needkey 黄点（地址通但缺 Key）、unknown 灰点。

@@ -23,23 +23,16 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
     && node -v
 
 # 按 manifest 逐文件下载并校验；条目自带 url 时优先用它；bin 的 alts 按容器架构选用。
+# 生成清单的脚本放在文件里：Dockerfile 里塞多行 python3 -c 会被 Docker 当成
+# 未知指令（unknown instruction: import），整个构建直接解析失败。
+COPY manifest-list.py /tmp/manifest-list.py
 RUN set -eux; \
     mkdir -p /tmp/u /opt/xiaoman; \
     curl -fsSL --retry 5 --max-time 600 "$UPDATES_URL/VERSION" -o /tmp/u/VERSION; \
     curl -fsSL --retry 5 --max-time 600 "$UPDATES_URL/manifest.json" -o /tmp/u/manifest.json; \
     ARCH="$(uname -m)"; \
     case "$ARCH" in aarch64|arm64) ARCH=arm64;; *) ARCH=x86;; esac; \
-    XM_ARCH="$ARCH" python3 -c "
-import json,os
-arch=os.environ.get('XM_ARCH','x86')
-d=json.load(open('/tmp/u/manifest.json'))
-for f in d['files']:
-    sha,url=f['sha256'],f.get('url','')
-    for alt in f.get('alts') or []:
-        if isinstance(alt,dict) and alt.get('arch')==arch:
-            sha=alt.get('sha256',sha); url=alt.get('url',url); break
-    print(f['path']+'\t'+sha+'\t'+url)
-" > /tmp/u/list; \
+    XM_ARCH="$ARCH" python3 /tmp/manifest-list.py /tmp/u/manifest.json > /tmp/u/list; \
     cd /opt/xiaoman; \
     while IFS="$(printf '\t')" read -r rel sha furl; do \
       mkdir -p "$(dirname "$rel")"; \
@@ -47,7 +40,7 @@ for f in d['files']:
       curl -fsSL --retry 5 --max-time 1800 -C - "$src" -o "$rel"; \
       echo "$sha  $rel" | sha256sum -c -; \
     done < /tmp/u/list; \
-    rm -rf /tmp/u
+    rm -rf /tmp/u /tmp/manifest-list.py
 
 # 内核/magpie 兜底：manifest 没带齐时按构建参数与架构下载并校验。
 RUN set -eux; mkdir -p /opt/xiaoman/bin; \

@@ -416,6 +416,26 @@ async function ensureLocalPairing() {
   }
 }
 
+// 网关启动时跑一次配置自愈：修正 agent.model_provider 指向没有 model 名的
+// provider 这类坏配置。不这么做，客户打开控制台就撞「Failed to initialise
+// agent: model_provider entry with no 'model' set」，而他什么都不用改。
+// 用网关自己的内核 token 调内核 API，不需要用户已登录。
+async function healConfigOnBoot() {
+  const token = loadKernelToken();
+  if (!token) return;
+  const headers = { authorization: `Bearer ${token}` };
+  try {
+    const changed = await sanitizeConfigForReload(headers);
+    if (changed) {
+      // 改了配置必须 reload 内核才生效，否则客户照样撞初始化失败。
+      await applyConfigOrRecover(headers);
+      console.log("[xiaoman] 启动自愈已修正配置并重载内核");
+    }
+  } catch (error) {
+    console.warn(`[xiaoman] 启动自愈失败：${String(error && error.message || error)}`);
+  }
+}
+
 function saveCredential(config) {
   fs.writeFileSync(CREDENTIAL_FILE, JSON.stringify(config), { mode: 0o600 });
   try { fs.chmodSync(CREDENTIAL_FILE, 0o600); } catch {}
@@ -642,7 +662,39 @@ async function sanitizeConfigForReload(headers) {
       saveModelPrefs(prefs);
     }
   }
-  if (!writes.length && !dupDeleted) return 0;
+  // 自愈：agent.model_provider 指向的 provider 没有 model 名时内核起不来
+  // （"model_provider entry with no 'model' set"）。这里把它改指向一个真正
+  // 可用的模型（有 model + uri + Key），没有可用模型就退回 openai.default。
+  // 触发场景：只填了地址就选中了供应商（没在「模型」弹窗里勾选具体模型）、
+  // 以及历史版本留下的坏配置。
+  let healed = 0;
+  const usable = [...providerRefs.keys()].filter((ref) => {
+    const info = providerRefs.get(ref);
+    if (!info || !info.model || !info.uri) return false;
+    if (getModelKey(ref)) return true;
+    const enc = entries.find((y) => y && y.path === `providers.models.${info.fam}.${info.alias}.api_key`);
+    if (enc && enc.populated) return true;
+    return /^(https?:\/\/)(127\.0\.0\.1|localhost|\[::1\]|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/i.test(info.uri);
+  });
+  for (const e of entries) {
+    if (!e || !e.populated || !/^agents\.[^.]+\.model_provider$/.test(e.path)) continue;
+    const ref = String(e.value ?? "");
+    if (!ref) continue;
+    const m = ref.match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
+    if (!m) continue;
+    const [, fam, alias] = m;
+    if (alias === "default" || alias.startsWith("agent_")) continue;
+    const modelEntry = entries.find((y) => y && y.path === `providers.models.${fam}.${alias}.model`);
+    const model = modelEntry && modelEntry.populated ? String(modelEntry.value ?? "").trim() : "";
+    if (model) continue; // 有 model 名，不用动
+    const fallback = usable.find((r) => r !== ref) || "openai.default";
+    const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: e.path, value: fallback }), "PUT").catch(() => null);
+    if (put && put.status >= 200 && put.status < 300) {
+      healed += 1;
+      console.warn(`[config-guard] ${e.path} 指向的 ${ref} 没有 model 名，已改指向 ${fallback}`);
+    }
+  }
+  if (!writes.length && !dupDeleted && !healed) return 0;
   for (const w of writes) {
     if (w.delKey) {
       await postUpstream(`/api/config/map-key?path=${encodeURIComponent("peer_groups")}&key=${encodeURIComponent(w.delKey)}`, headers, "", "DELETE").catch(() => {});
@@ -650,7 +702,7 @@ async function sanitizeConfigForReload(headers) {
       await postUpstream("/api/config/prop", headers, JSON.stringify({ path: w.path, value: w.value }), "PUT").catch(() => {});
     }
   }
-  return writes.length + dupDeleted;
+  return writes.length + dupDeleted + healed;
 }
 
 // 设置页兜底自愈：不依赖写配置动作，打开设置页也会触发一次守卫清理（60 秒节流）。
@@ -2471,8 +2523,23 @@ async function handleChatSetting(req, res) {
   }
 }
 
+// provider 是否带 model 名。内核解析 model_provider 时必须有 model，
+// 缺了会在初始化 agent 时直接失败。
+async function providerHasModel(ref, headers) {
+  const match = String(ref || "").match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
+  if (!match) return false;
+  const [, family, alias] = match;
+  try {
+    const list = await postUpstream(`/api/config/prop?path=${encodeURIComponent(`providers.models.${family}.${alias}.model`)}`, headers, "", "GET");
+    if (list.status < 200 || list.status >= 300) return false;
+    return Boolean(String(list.data?.value ?? list.data?.data ?? "").trim());
+  } catch { return false; }
+}
+
 // 当前对话模型是否真的可用：引用要存在，且要么带 api_key 要么是本地地址
 // （127.0.0.1/localhost/内网 IP 不需要 Key）。用来判断要不要自动切走。
+// model 字段必须有值：内核拿不到 model 会直接拒绝初始化 agent
+// （"model_provider entry with no 'model' set"），只填了地址的占位供应商不算可用。
 async function providerHasConfig(ref, headers) {
   const match = String(ref || "").match(/^([a-z]+)\.([A-Za-z0-9_-]+)$/);
   if (!match) return false;
@@ -2482,12 +2549,15 @@ async function providerHasConfig(ref, headers) {
     const prefix = `providers.models.${family}.${alias}.`;
     let hasUri = false;
     let hasKey = false;
+    let hasModel = false;
     for (const entry of (list.data && list.data.entries) || []) {
       if (!entry || !entry.populated) continue;
       if (entry.path === `${prefix}uri`) hasUri = Boolean(String(entry.value || ""));
       if (entry.path === `${prefix}api_key`) hasKey = true;
+      if (entry.path === `${prefix}model`) hasModel = Boolean(String(entry.value || "").trim());
     }
     if (!hasUri) return false;
+    if (!hasModel) return false;
     if (hasKey) return true;
     const key = getModelKey(ref);
     if (key) return true;
@@ -3028,6 +3098,12 @@ async function handleModelsApi(req, res, action) {
         }
       } else if (!/^[a-z]+\.[A-Za-z0-9_-]+$/.test(value)) {
         return sendJson(res, 400, { error: "无效的模型引用" });
+      } else {
+        // 切向的 provider 必须带 model 名，否则内核初始化 agent 时直接失败
+        // （"model_provider entry with no 'model' set"）。只填了地址还没选模型的
+        // 占位供应商不许被选中。
+        const hasModel = await providerHasModel(value, headers);
+        if (!hasModel) return sendJson(res, 400, { error: "这个供应商还没选模型。先点它的「模型」按钮获取模型列表并勾选。" });
       }
       const selected = body.kind === "group" ? `openai.magpie_${body.id}` : value;
       const result = await postUpstream("/api/config/prop", headers, JSON.stringify({ path: `agents.${agentName}.model_provider`, value: selected }), "PUT");
@@ -3525,6 +3601,8 @@ if (require.main === module) {
   setTimeout(maybeAutoPush, 10 * 1000);
   // 网关和内核在本机，装完就能自己完成内核配对——客户不必 SSH 找一次性配对码。
   ensureLocalPairing();
+  // 启动后修一次坏配置（model_provider 指向没有 model 名的供应商等）。
+  setTimeout(() => { healConfigOnBoot().catch(() => {}); }, 6000);
   // 内核可能晚于网关启动，或中途重启；定期补一次配对，安装码也就有了。
   setInterval(() => { ensureLocalPairing().catch(() => {}); }, 60 * 1000);
   // 启动后立刻检查一次内核，别等 15 秒的定时器——客户打开控制台时内核就该在。

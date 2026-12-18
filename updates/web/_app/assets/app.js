@@ -2137,7 +2137,12 @@ async function loadChatSettings() {
     .sort((a, b) => a[0].localeCompare(b[0]));
   const thinkingLevel = String(chat.thinking_level || "");
   const autonomyLevel = String(chat.autonomy_level || chat.autonomy_agent || "");
-  state.modelProvider = String(currentProvider || state.modelOptions[0]?.[0] || "");
+  // 后端返回的当前模型可能不在可选列表里：只填了地址没选具体模型的占位供应商、
+  // 或已被删除的模型。这时下拉框不能显示一个对不上的名字，按列表第一项显示。
+  const currentUsable = state.modelOptions.some(([value]) => value === currentProvider);
+  state.modelProvider = currentUsable
+    ? currentProvider
+    : String(state.modelOptions[0]?.[0] || currentProvider || "");
   state.runtimeProfile = String(chat.runtime_profile || "default");
   state.thinkingLevel = THINKING_LEVELS.some(([value]) => value === thinkingLevel) ? thinkingLevel : "medium";
   state.riskProfile = String(chat.risk_profile || "default");
@@ -4826,15 +4831,17 @@ async function renderModelsTab() {
       state.settingsLoaded = true;
       state.settingsAgent = state.agent;
       await renderModelsTab();
-      // 新供应商没有任何可用模型时自动把当前对话模型切过去，客户开箱不踩 openai.default 缺 Key
+      // 不切到刚建好的占位条目：它还没有模型名，model_provider 指过去内核会报
+      // "model_provider entry with no 'model' set"。等客户在「模型」弹窗里
+      // 勾选了具体模型，save-multi 会自动把当前对话模型切到那个可用模型上。
       const current = state.modelProvider;
-      if (current === "openai.default" || current === "anthropic.default" || !current) {
-        await api("/auth/models/select", { method: "POST", body: JSON.stringify({ value: result.value, agent: state.agent }) }).catch(() => {});
-        await loadChatSettings();
+      if (!current || current === "openai.default" || current === "anthropic.default") {
+        setStatus("cm-status", "供应商已添加。点它的「模型」按钮获取模型列表并勾选，勾完即可直接对话。");
+      } else {
+        setStatus("cm-status", result.stream_adapted
+          ? `已保存，并自动接入流式适配（${result.stream_detail || "只收流式的上游已自动处理"}）`
+          : "供应商已添加。点它的「模型」按钮获取模型列表并勾选。");
       }
-      setStatus("cm-status", result.stream_adapted
-        ? `已保存，并自动接入流式适配（${result.stream_detail || "只收流式的上游已自动处理"}）`
-        : "");
     } catch (error) { setStatus("cm-status", `失败：${error.message}`); }
   };
   document.getElementById("open-group-overlay").onclick = () => {

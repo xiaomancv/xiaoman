@@ -74,7 +74,12 @@ const BACKUP_SETTINGS_FILE = path.join(ZC_HOME_DIR, "state/backup-settings.json"
 const BACKUP_SECRETS_FILE = path.join(DATA_DIR, "backup-secrets.json");
 const BACKUP_MASTER_KEY_FILE = path.join(DATA_DIR, "backup-master.key");
 const BACKUP_DIR = path.join(ZC_HOME_DIR, "state/backups");
-const BACKUP_SCRIPT = path.join(ZC_HOME_DIR, "scripts/backup.sh");
+// 备份脚本跟程序走：热更新会把 APP_DIR 整体替换，脚本必须放在程序目录里；
+// 老版本装在 ZC_HOME/scripts 下的，这里也留着回退。
+const BACKUP_SCRIPT = [
+  path.join(process.env.XIAOMAN_APP_DIR || path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "app"), "scripts/backup.sh"),
+  path.join(ZC_HOME_DIR, "scripts/backup.sh"),
+].find((p) => fs.existsSync(p)) || path.join(ZC_HOME_DIR, "scripts/backup.sh");
 // 流式代理：只收流式的上游（openminds 类）必需。代理脚本装在 DATA_DIR 上一级
 // （小满标准部署是 /opt/xiaoman/stream_proxy.py），systemd 单元默认 disabled。
 // 客户在控制台保存这类模型时，网关自动探测出 stream_required 并启用代理、把

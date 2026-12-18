@@ -70,6 +70,14 @@ const BACKUP_SECRETS_FILE = path.join(DATA_DIR, "backup-secrets.json");
 const BACKUP_MASTER_KEY_FILE = path.join(DATA_DIR, "backup-master.key");
 const BACKUP_DIR = path.join(ZC_HOME_DIR, "state/backups");
 const BACKUP_SCRIPT = path.join(ZC_HOME_DIR, "scripts/backup.sh");
+// 流式代理：只收流式的上游（openminds 类）必需。代理脚本装在 DATA_DIR 上一级
+// （小满标准部署是 /opt/xiaoman/stream_proxy.py），systemd 单元默认 disabled。
+// 客户在控制台保存这类模型时，网关自动探测出 stream_required 并启用代理、把
+// provider 的 uri 指向它，不需要客户敲 systemctl。
+const XIAOMAN_DATA_ROOT = process.env.XIAOMAN_DATA_ROOT || path.dirname(DATA_DIR);
+const STREAM_PROXY_SCRIPT = path.join(XIAOMAN_DATA_ROOT, "stream_proxy.py");
+const STREAM_PROXY_UNIT = "xiaoman-stream-proxy.service";
+const STREAM_PROXY_PORT = Number(process.env.STREAM_PROXY_PORT || 9801);
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const SESSION_COOKIE = "zc_auth_session";
 const MAX_BODY = 64 * 1024;
@@ -655,7 +663,7 @@ async function handleSetup(req, res) {
   try { body = await readJson(req); } catch (error) { return sendJson(res, 400, { error: error.message }); }
   const password = String(body.password || "");
   const pairingCode = String(body.pairing_code || "").trim();
-  if (password.length < 10) return sendJson(res, 400, { error: "密码至少 10 位" });
+  if (password.length < 8) return sendJson(res, 400, { error: "密码至少 8 位" });
   if (!pairingCode) return sendJson(res, 400, { error: "请填写一次性配对码" });
   let paired;
   try {
@@ -663,13 +671,30 @@ async function handleSetup(req, res) {
       "X-Pairing-Code": pairingCode,
       "Content-Type": "application/json",
     }, JSON.stringify({ device_name: "密码网关", device_type: "browser" }));
-  } catch {
+  } catch (error) {
     recordFailure(key);
-    return sendJson(res, 502, { error: "无法连接 ZeroClaw 网关" });
+    // 连不上内核时不能只说「无法连接」——客户不知道下一步做什么。
+    // 这里给出可直接执行的自查命令。
+    return sendJson(res, 502, {
+      error: "连不上小满内核（ZeroClaw 网关未运行）",
+      hint: "在服务器执行：systemctl status xiaoman.service && bash /opt/xiaoman/app/scripts/xiaoman-doctor.sh",
+      detail: String(error && error.message || error),
+    });
   }
   if (paired.status < 200 || paired.status >= 300 || !paired.data?.token) {
     recordFailure(key);
-    return sendJson(res, 401, { error: paired.data?.error || "配对码无效或已过期" });
+    // 403 = 配对码无效或已过期。客户最容易踩的坑：页面填的是旧码，
+    // 而内核每次 get-paircode --new 都会作废旧码。必须说清怎么拿新的。
+    const upstreamMsg = String((paired.data && paired.data.error) || "");
+    if (paired.status === 403 || /pairing code/i.test(upstreamMsg)) {
+      return sendJson(res, 401, {
+        error: "配对码无效或已过期",
+        hint: "在服务器执行下面这行拿一个新的配对码，填进上面的输入框：",
+        command: "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new",
+        detail: upstreamMsg,
+      });
+    }
+    return sendJson(res, paired.status, { error: upstreamMsg || `配对失败（内核返回 ${paired.status}）` });
   }
   saveCredential(encryptToken(paired.data.token, password));
   setSession(res, paired.data.token, req);
@@ -1786,6 +1811,66 @@ function isStreamRequired(text) {
   return /stream[_ ]?required|只支持流式|set\s+"?stream"?\s*:\s*true|requires?\s+(a\s+)?stream(ing)?\s+request/i.test(String(text || ""));
 }
 
+// ---- 流式代理（只收流式的上游用） ----
+// 内核的 responses 协议路径不合并 provider_extra，真实 turn 发出的请求恒为
+// stream=false，于是被上游以 stream_required 拒绝。provider_extra 那条路走不通，
+// 只能用本机代理：代理注入 stream=true，并把 SSE 事件流聚合成完整 response JSON。
+//
+// 客户不该为这个敲 systemctl。网关探测出 stream_required 后自动：
+//   1) 启用 xiaoman-stream-proxy.service（默认 disabled，只在真需要时才起）
+//   2) 把该 provider 的 uri 改指向 http://127.0.0.1:<port>/v1，
+//      真实上游地址写在代理的 PROXY_UPSTREAM 环境变量里
+const STREAM_PROXY_LOCAL = `http://127.0.0.1:${STREAM_PROXY_PORT}`;
+
+function streamProxyAvailable() {
+  try { return fs.existsSync(STREAM_PROXY_SCRIPT); } catch { return false; }
+}
+
+// 启用代理服务并把上游指向真实地址。返回 {ok, detail}。
+async function enableStreamProxy(upstreamBase) {
+  if (!streamProxyAvailable()) {
+    return { ok: false, detail: "本机没有 stream_proxy.py，无法启用流式适配" };
+  }
+  const env = { PROXY_UPSTREAM: upstreamBase, PROXY_PORT: String(STREAM_PROXY_PORT) };
+  try {
+    // 改单元的 PROXY_UPSTREAM 要写 drop-in，否则多个模型指向不同上游时会打架。
+    // drop-in 文件必须有 [Service] 段头：没有段头 systemd 会把每一行当成
+    // "Assignment outside of section" 忽略掉，Environment 静默不生效。
+    const dropInDir = "/etc/systemd/system/xiaoman-stream-proxy.service.d";
+    await fs.promises.mkdir(dropInDir, { recursive: true });
+    const lines = Object.entries(env).map(([k, v]) => `Environment=${k}=${v}`);
+    await fs.promises.writeFile(path.join(dropInDir, "upstream.conf"), `[Service]\n${lines.join("\n")}\n`, "utf8");
+    await runFile("systemctl", ["daemon-reload"], { timeout: 15000 });
+    // 环境变量变了必须 restart，enable --now 对已在跑的进程不会重载。
+    await runFile("systemctl", ["enable", "--now", STREAM_PROXY_UNIT], { timeout: 30000 });
+    await runFile("systemctl", ["restart", STREAM_PROXY_UNIT], { timeout: 30000 });
+  } catch (error) {
+    // 没有 systemd（容器/沙盒）时退回直接起进程
+    try {
+      spawn("python3", [STREAM_PROXY_SCRIPT], {
+        env: { ...process.env, ...env },
+        detached: true, stdio: "ignore",
+      }).unref();
+    } catch (spawnError) {
+      return { ok: false, detail: `启动流式代理失败：${String(error && error.message || error)}` };
+    }
+  }
+  // 等代理端口起来
+  for (let i = 0; i < 20; i += 1) {
+    const up = await new Promise((resolve) => {
+      const req = http.request({ hostname: "127.0.0.1", port: STREAM_PROXY_PORT, path: "/", method: "GET", timeout: 1500 }, (r) => {
+        r.resume(); resolve(true);
+      });
+      req.on("error", () => resolve(false));
+      req.on("timeout", () => { req.destroy(); resolve(false); });
+      req.end();
+    });
+    if (up) return { ok: true, detail: "已自动启用流式适配" };
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  return { ok: false, detail: "流式代理启动了但端口没起来" };
+}
+
 // 前缀端点是否可用。判定标准是「按当前配置真能调通」，不是「端口开着」：
 //   1) GET /models 只用来判地址是否可达、没配 Key 时给 needkey；
 //   2) 真正决定绿/红点的是按 wire_api 发的一次最小调用（带配置里的模型名）；
@@ -2289,21 +2374,37 @@ async function handleModelsApi(req, res, action) {
         if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data || { error: `写入 ${path} 失败` });
       }
       if (apiKey) setModelKey(ref, apiKey);
-      // 保存后立刻用真实配置探测一次；站点只收流式请求时把 provider_extra
-      // 一起写进内核配置，用户不用手工处理（未配 Key 时跳过，探测本来就不准）。
+      // 保存后立刻用真实配置探测一次；站点只收流式请求时自动接入本机流式代理，
+      // 用户不用手工处理（未配 Key 时跳过，探测本来就不准）。
+      //
+      // provider_extra 那条路对 openminds 无效：内核的 responses 路径不合并它，
+      // 真实 turn 仍发 stream=false。所以真正要改的是 uri —— 指向本机代理，
+      // 真实上游地址写在代理的 PROXY_UPSTREAM 里，由代理注入 stream=true。
       let streamAdapted = false;
+      let streamDetail = "";
       if (!isProviderPlaceholder && effectiveKey && wireApi) {
         const probe = await probeEndpoint(baseUri, { apiKey: effectiveKey, model: isProviderPlaceholder ? "" : model, wireApi }).catch(() => null);
         if (probe && probe.streamRequired) {
-          const extra = await postUpstream("/api/config/prop", headers, JSON.stringify({
-            path: `${prefix}.provider_extra`, value: { stream: true },
-          }), "PUT");
-          if (extra.status >= 200 && extra.status < 300) streamAdapted = true;
+          const enabled = await enableStreamProxy(baseUri).catch((e) => ({ ok: false, detail: String(e && e.message || e) }));
+          if (enabled.ok) {
+            const proxyUri = `${STREAM_PROXY_LOCAL}/v1`;
+            const put = await postUpstream("/api/config/prop", headers, JSON.stringify({
+              path: `${prefix}.uri`, value: proxyUri,
+            }), "PUT");
+            if (put.status >= 200 && put.status < 300) {
+              streamAdapted = true;
+              streamDetail = `已自动接入本机流式代理（${proxyUri}），真实上游 ${baseUri}`;
+            } else {
+              streamDetail = `流式代理已启动，但写入代理地址失败：${(put.data && put.data.error) || put.status}`;
+            }
+          } else {
+            streamDetail = enabled.detail || "流式适配启用失败";
+          }
         }
       }
       await sanitizeConfigForReload(headers);
       const applied = await applyConfigOrRecover(headers);
-      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions", stream_adapted: streamAdapted, applied: applied.via, detail: applied.reload_error || "" });
+      return sendJson(res, 200, { ok: true, value: ref, wire_api: wireApi || "chat_completions", stream_adapted: streamAdapted, stream_detail: streamDetail, applied: applied.via, detail: applied.reload_error || "" });
     }
     if (action === "custom" && req.method === "DELETE") {
       const body = await readJson(req);

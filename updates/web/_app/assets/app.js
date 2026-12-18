@@ -1569,6 +1569,13 @@ async function api(path, options = {}) {
     const reason = data && typeof data === "object" ? (data.error || data.message || data.reason) : text;
     const error = new Error(`${response.status} ${reason || response.statusText}`);
     error.status = response.status;
+    // 服务端会把「下一步怎么做」放在 hint/command 里（如配对码过期时给出取新码的命令）。
+    // 丢掉它们客户就只能猜，所以原样带出去。
+    if (data && typeof data === "object") {
+      if (data.hint) error.hint = data.hint;
+      if (data.command) error.command = data.command;
+      if (data.detail) error.detail = data.detail;
+    }
     throw error;
   }
   return data;
@@ -1579,7 +1586,7 @@ function setError(message) {
   if (box) box.innerHTML = message ? `<div class="error">${escapeHtml(message)}</div>` : "";
 }
 
-async function loginView(message = "") {
+async function loginView(message = "", extra = null) {
   let status = { configured: false, available: true };
   try { status = await api("/auth/status"); } catch (error) {
     if (!/401/.test(String(error.status || ""))) {
@@ -1588,15 +1595,24 @@ async function loginView(message = "") {
     }
   }
   const code = pairCodeFromUrl();
+  // 服务端给的「下一步怎么做」：提示 + 可复制的命令。配对码过期时直接把取新码的命令摆出来。
+  const hint = extra && extra.hint ? `<p class="hint" style="margin-top:12px">${escapeHtml(extra.hint)}</p>` : "";
+  const cmd = extra && extra.command
+    ? `<div class="field"><label for="fix-command">在服务器执行</label>
+        <textarea id="fix-command" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(extra.command)}</textarea>
+        <button class="btn" id="copy-command" style="margin-top:8px">复制命令</button></div>`
+    : "";
   app.innerHTML = `
     <div class="login-wrap">
       <div class="login-card">
         <h1>小满控制台</h1>
         <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：设置密码并用配对码绑定。"}</p>
         ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
+        ${hint}
+        ${cmd}
         <div class="field">
           <label for="login-password">登录密码</label>
-          <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 10 位，之后在任意设备用" }">
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 8 位，之后在任意设备用" }">
         </div>
         ${status.configured ? "" : `
           <div class="field">
@@ -1609,6 +1625,16 @@ async function loginView(message = "") {
         </p>
       </div>
     </div>`;
+  const copyBtn = document.getElementById("copy-command");
+  if (copyBtn) {
+    copyBtn.onclick = async () => {
+      const box = document.getElementById("fix-command");
+      if (!box) return;
+      box.select();
+      try { await navigator.clipboard.writeText(box.value); copyBtn.textContent = "已复制"; }
+      catch { copyBtn.textContent = "请手动复制"; }
+    };
+  }
   document.getElementById("login-btn").onclick = async () => {
     const password = document.getElementById("login-password").value;
     if (!password) { loginView("请填写密码。"); return; }
@@ -1622,7 +1648,7 @@ async function loginView(message = "") {
       }
       await renderApp();
     } catch (error) {
-      loginView(error.message);
+      loginView(error.message, { hint: error.hint, command: error.command });
     }
   };
 }
@@ -4772,7 +4798,9 @@ async function renderModelsTab() {
         await api("/auth/models/select", { method: "POST", body: JSON.stringify({ value: result.value, agent: state.agent }) }).catch(() => {});
         await loadChatSettings();
       }
-      setStatus("cm-status", "");
+      setStatus("cm-status", result.stream_adapted
+        ? `已保存，并自动接入流式适配（${result.stream_detail || "只收流式的上游已自动处理"}）`
+        : "");
     } catch (error) { setStatus("cm-status", `失败：${error.message}`); }
   };
   document.getElementById("open-group-overlay").onclick = () => {

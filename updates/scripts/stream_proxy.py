@@ -14,6 +14,7 @@ ZeroClaw 内核的 responses 协议路径不会合并 provider_extra，真实 tu
 
 import json
 import os
+import re
 import sys
 import urllib.error
 import urllib.request
@@ -27,6 +28,25 @@ UA = os.environ.get(
     "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
 )
 TIMEOUT = int(os.environ.get("PROXY_TIMEOUT", "600"))
+
+# 上游基址可能自带版本段（https://x/v1），而内核请求路径也带版本段
+# （/v1/responses）。直接拼接会变成 /v1/v1/responses —— 上游 404。
+# 所以拆成「根地址 + 版本段」，转发时用上游自己的版本段（没有才用请求里的）。
+VERSION_RE = re.compile(r"^(.*?)(/v\d+[a-z0-9]*)?$", re.IGNORECASE)
+
+
+def split_upstream(base):
+    """把上游基址拆成 (根地址, 版本段)。版本段带前导斜杠，没有则为空串。"""
+    root, version = VERSION_RE.match(base).groups()
+    return root, version or ""
+
+
+def split_path(path):
+    """把请求路径拆成 (版本段, 端点)。端点一定带前导斜杠。"""
+    clean = path.split("?", 1)[0]
+    m = re.match(r"^(/v\d+[a-z0-9]*)?(.*)$", clean, re.IGNORECASE)
+    version, endpoint = m.group(1) or "", m.group(2) or "/"
+    return version, endpoint
 
 
 def read_json_body(handler):
@@ -111,7 +131,13 @@ def build_response(completed, text, model):
 
 
 def proxy_upstream(path, body, headers):
-    url = f"{UPSTREAM}{path}"
+    # 上游基址可能自带版本段，请求路径也可能带 —— 只保留一份，
+    # 否则会拼出 /v1/v1/responses 这种上游不认的路径。
+    # 上游没带版本段时沿用请求里的（openminds 就是这种：基址 https://openminds.one，
+    # 端点却在 /v1/responses）。
+    root, base_version = split_upstream(UPSTREAM)
+    request_version, endpoint = split_path(path)
+    url = f"{root}{base_version or request_version}{endpoint}"
     payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")

@@ -112,3 +112,99 @@ jobs:
           gh release upload "${RELEASE_TAG}" ../zeroclaw-native-stream-musl --repo "${GITHUB_REPOSITORY}" --clobber
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \
             --jq '"发布完成: " + .url'
+
+  # arm64 内核：之前是手工在本机编的，用的是 dist 选集，不带 channel-qq，
+  # 所以 arm64 机器上的小满 QQ 渠道是坏的。这里用同样的 dist-broad 交叉编译，
+  # 产物发到 multiarch-assets Release 的固定 URL 名（客户端按固定 URL 下载）。
+  build-arm64:
+    name: Build musl arm64
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: 0
+    steps:
+      - name: Checkout official zeroclaw
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          repository: zeroclaw-labs/zeroclaw
+          ref: 6c78ba59bce6a3d5079cf0c0310488770e264ad4
+          path: kernel
+
+      - name: Checkout build assets
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: assets
+
+      - name: Apply native stream patch
+        working-directory: kernel
+        run: git apply --check ../assets/kernel-stream.patch && git apply ../assets/kernel-stream.patch
+
+      - name: Apply vision downscale patch
+        working-directory: kernel
+        run: git apply --check ../assets/kernel-downscale.patch && git apply ../assets/kernel-downscale.patch
+
+      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7 # stable
+        with:
+          toolchain: 1.98.0
+          targets: aarch64-unknown-linux-musl
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          workspaces: kernel
+          prefix-key: xiaoman-native-stream-arm64
+          cache-targets: false
+
+      - name: Build web dashboard
+        working-directory: kernel
+        run: cargo web build
+
+      - name: Install cross
+        working-directory: kernel
+        run: bash scripts/ci/install_release_tool.sh cross
+
+      - name: Build release
+        working-directory: kernel
+        shell: bash
+        run: |
+          FEATURES="$(cargo run --quiet -p xtask --bin generate -- features --selection dist-broad --target aarch64-unknown-linux-musl)"
+          echo "Resolved features: $FEATURES"
+          case ",$FEATURES," in
+            *,channel-qq,*) ;;
+            *) echo "::error::解析出的 features 里没有 channel-qq，QQ 通道会被编掉"; exit 1;;
+          esac
+          cross build --release --locked --no-default-features --features "$FEATURES" --target aarch64-unknown-linux-musl
+          binary="target/aarch64-unknown-linux-musl/release/zeroclaw"
+          cp "$binary" ../zeroclaw-aarch64-musl
+          bytes="$(wc -c < "$binary" | tr -d ' ')"
+          sha256="$(sha256sum "$binary" | cut -d ' ' -f 1)"
+          {
+            echo "### Native stream build (arm64)"
+            echo
+            echo "- Binary bytes: $bytes"
+            echo "- SHA-256: $sha256"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: zeroclaw-aarch64-musl
+          path: zeroclaw-aarch64-musl
+          if-no-files-found: error
+          retention-days: 7
+
+      # 挂到 multiarch-assets 这个固定 Release 上：install.sh 与 manifest 的 arm64
+      # 内核 URL 都指向 releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl。
+      # 用 --clobber 覆盖同名资产，URL 不变，客户不用改配置就能拿到带 QQ 的新内核。
+      - name: Publish arm64 kernel asset
+        if: github.ref == 'refs/heads/build/native-stream-kernel'
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: multiarch-assets-20261218
+        run: |
+          set -euo pipefail
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || {
+            echo "::error::Release ${RELEASE_TAG} 不存在，先手工建好"; exit 1;
+          }
+          gh release upload "${RELEASE_TAG}" ../zeroclaw-aarch64-musl --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \
+            --jq '"arm64 内核已发布: " + .url'

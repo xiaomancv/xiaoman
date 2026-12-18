@@ -28,7 +28,29 @@ die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 # 镜像时不时抽风，所以池子里放多个，下载前测速重排、下载中慢速自动换下一个。
 # ghfast.top 已于 2026-12-18 停止解析（DNS 无记录，curl rc=6），从池子里去掉，
 # 换成 gh-proxy.net 作备胎。池子里的每个都在当天实测过：能传满 256KB 的才算活。
-XM_MIRRORS="${XIAOMAN_MIRRORS-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://gh-proxy.net/}"
+XM_DEFAULT_MIRRORS="https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://gh-proxy.net/"
+XM_MIRRORS="${XIAOMAN_MIRRORS-$XM_DEFAULT_MIRRORS}"
+# 已确认下线的镜像前缀（DNS 已无记录）。老机器的 update.conf 里还留着它们，
+# 热更不会覆盖 update.conf（配置归客户），所以这里每次启动都从池子里剔掉，
+# 再把当前默认池子补进末尾——老机器不用重装也能用上新镜像。
+# 池子为空（客户显式设 XIAOMAN_MIRRORS="" 表示强制直连）时整段跳过，
+# 否则补位会把默认镜像加回来，把「强制直连」这个逃生口堵死。
+if [ -n "$XM_MIRRORS" ]; then
+  XM_MIRROR_OFFLINE="https://ghfast.top/"
+  for _dead in $XM_MIRROR_OFFLINE; do
+    case " $XM_MIRRORS " in
+      *" $_dead "*)
+        XM_MIRRORS="$(printf '%s' "$XM_MIRRORS" | sed "s|${_dead}||g" | tr -s ' ')"
+        ;;
+    esac
+  done
+  for _live in $XM_DEFAULT_MIRRORS; do
+    case " $XM_MIRRORS " in
+      *" $_live "*) ;;
+      *) XM_MIRRORS="${XM_MIRRORS}${XM_MIRRORS:+ }${_live}" ;;
+    esac
+  done
+fi
 # 本轮已确认不通的镜像前缀（空格分隔），避免每个文件都白等一次超时
 XM_MIRROR_DEAD=""
 # 测速后的候选顺序（含 direct）。空值表示沿用 XM_MIRRORS 原序。

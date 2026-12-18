@@ -215,7 +215,8 @@ if [ ! -s "$DATA_ROOT/update.conf" ]; then
 XIAOMAN_UPDATE_URL="${UPDATE_URL%/}/"
 # 大文件（内核/magpie）从 GitHub Releases 下载慢时，按顺序尝试这些镜像前缀（空格分隔）
 # 镜像会时不时抽风：热更新时脚本会先测速重排这批前缀，慢的自动踢掉。
-XIAOMAN_MIRRORS="https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://ghfast.top/"
+# ghfast.top 已停止解析（2026-12-18），换成 gh-proxy.net。
+XIAOMAN_MIRRORS="https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://gh-proxy.net/"
 EOF
   chmod 600 "$DATA_ROOT/update.conf"
   log "热更新源：${UPDATE_URL%/}/"

@@ -1,6 +1,6 @@
 {
   "version": "20261218.11",
-  "generated": "2026-12-18T13:39:34Z",
+  "generated": "2026-12-18T14:05:31Z",
   "files": [
     {"path":"VERSION","sha256":"e2edbaa30317e43d5d9c7e77120d009f252cc82639560b4d8b713351607058ea","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
@@ -12,15 +12,15 @@
     {"path":"scripts/stream_proxy.py","sha256":"5e8a6e2ad2c185ec4ae17f9a8c6f7b04524a8d1f6c2613c44124a85220b32f17","size":7547},
     {"path":"scripts/update.sh","sha256":"8b826f02a06177de69cf1e03c0b9dcca4762157150f2f371264c96e5653b1835","size":23624},
     {"path":"scripts/xiaoman-doctor.sh","sha256":"a0ad09f2d9dc8ce70fe9755721954e592b4b6da8fd13d6a7e3328753b8c4d739","size":11244},
-    {"path":"web/_app/assets/app.js","sha256":"cc73af180ccced4853e9595fb2020d0ca1d6e720cd30cd06603152108e737b71","size":227174},
-    {"path":"web/_app/assets/styles.css","sha256":"bbb6043ec96d1454d82515e556d919825a06d8e4696a32dfb7c7817a61bfdb71","size":27457},
+    {"path":"web/_app/assets/app.js","sha256":"dde8620f52e540bc997ba4b7e1914412a9f3fb46f05f78f435ef161425d7225f","size":227261},
+    {"path":"web/_app/assets/styles.css","sha256":"6ebeee86757300f65c91111e044f2afedf00107c6b9dcdb55b9c1b6c6f8bace7","size":27611},
     {"path":"web/_app/index.html","sha256":"453cd1fac7a524355ce7c3ae127d225a32cbbc11ef5cd2c6b1d8fca91924bd82","size":379},
-    {"path":"web/app.js","sha256":"cc73af180ccced4853e9595fb2020d0ca1d6e720cd30cd06603152108e737b71","size":227174},
-    {"path":"web/assets/app.js","sha256":"cc73af180ccced4853e9595fb2020d0ca1d6e720cd30cd06603152108e737b71","size":227174},
+    {"path":"web/app.js","sha256":"dde8620f52e540bc997ba4b7e1914412a9f3fb46f05f78f435ef161425d7225f","size":227261},
+    {"path":"web/assets/app.js","sha256":"dde8620f52e540bc997ba4b7e1914412a9f3fb46f05f78f435ef161425d7225f","size":227261},
     {"path":"web/assets/index.html","sha256":"453cd1fac7a524355ce7c3ae127d225a32cbbc11ef5cd2c6b1d8fca91924bd82","size":379},
-    {"path":"web/assets/styles.css","sha256":"bbb6043ec96d1454d82515e556d919825a06d8e4696a32dfb7c7817a61bfdb71","size":27457},
+    {"path":"web/assets/styles.css","sha256":"6ebeee86757300f65c91111e044f2afedf00107c6b9dcdb55b9c1b6c6f8bace7","size":27611},
     {"path":"web/index.html","sha256":"453cd1fac7a524355ce7c3ae127d225a32cbbc11ef5cd2c6b1d8fca91924bd82","size":379},
-    {"path":"web/styles.css","sha256":"bbb6043ec96d1454d82515e556d919825a06d8e4696a32dfb7c7817a61bfdb71","size":27457},
+    {"path":"web/styles.css","sha256":"6ebeee86757300f65c91111e044f2afedf00107c6b9dcdb55b9c1b6c6f8bace7","size":27611},
     {"path":"bin/zeroclaw","sha256":"dad3ef07b1c8a1aef4bde5edef1237247af9339bee6051570171917f184c52df","size":49783616,"url":"https://github.com/xiaomancv/xiaoman/releases/download/native-qq-vision-kernel-20261217/zeroclaw-qq-vision-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a","size":55053840,"url":"https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl"}]},
     {"path":"bin/magpie","sha256":"0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731","size":70243000,"url":"https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89","size":94437538,"url":"https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64"}]}
   ]

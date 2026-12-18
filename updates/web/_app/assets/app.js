@@ -2450,10 +2450,9 @@ function renderConversation() {
         </div>
         ${sessions.map((session, index) => `
           <div class="session-item ${session.id === activeId ? "active" : ""}" data-session="${escapeHtml(session.id)}">
-            <div class="name">${escapeHtml(sessionLabel(session, index))}</div>
+            <div class="name" data-rename-session="${escapeHtml(session.id)}" title="点击改名">${escapeHtml(sessionLabel(session, index))}</div>
             <div class="meta">${escapeHtml(formatTime(session.updated_at || session.created_at))}</div>
             <div class="session-actions">
-              <button class="btn mini" data-rename-session="${escapeHtml(session.id)}">改名</button>
               <button class="btn danger mini" data-delete-session="${escapeHtml(session.id)}">删除</button>
             </div>
           </div>
@@ -2515,7 +2514,9 @@ function renderConversation() {
     button.onclick = async (event) => {
       event.stopPropagation();
       const id = button.dataset.renameSession;
-      const current = String((state.sessionNames || {})[id] || "");
+      const session = state.sessions.find((s) => s.id === id) || {};
+      const current = String((state.sessionNames || {})[id] || "").trim()
+        || String(session.name || "").trim();
       const name = (prompt("给这个会话起个名字（留空恢复默认）", current) || "").trim();
       if (name === current) return;
       try {

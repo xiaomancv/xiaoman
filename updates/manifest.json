@@ -1,8 +1,8 @@
 {
-  "version": "20261218.26",
-  "generated": "2026-12-18T23:40:32Z",
+  "version": "20261218.27",
+  "generated": "2026-12-18T23:52:45Z",
   "files": [
-    {"path":"VERSION","sha256":"742357b51628f28addf2ada58a20f0d5317228436ada9f0290886bd89b61943f","size":12},
+    {"path":"VERSION","sha256":"df39d6c6882303b8938f8d0053cf36b74f5643f5687a03a2d88f01238d45fc5b","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
     {"path":"gateway/auth-gateway.js","sha256":"61019f993516290d975df3c65e2e05106b2ed497b4fd56442db15859084c57b9","size":206722},
     {"path":"scripts/backup.sh","sha256":"2e63811b668f4072887e84b430ead53efc73071bec25973e7cd7508f5cdfdfdc","size":9406},

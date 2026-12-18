@@ -41,5 +41,10 @@
         }
       ]
     }
-  ]
+  ],
+  "uninstall": {
+    "message": "QQ 渠道已卸载，机器人凭据与白名单已清除。",
+    "removeChannelRefs": ["qq.default", "plugin.qq"],
+    "deleteMapKeys": ["channels.qq.default", "peer_groups.qq_default"]
+  }
 }

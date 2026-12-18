@@ -205,6 +205,13 @@ button { cursor: pointer; }
 @keyframes thinking-dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }
 .msg-body { white-space: pre-wrap; word-break: break-word; }
 .msg-img { display: block; max-width: min(100%, 420px); max-height: 420px; object-fit: contain; margin: 8px 0; border-radius: 10px; border: 1px solid var(--border); background: #fff; cursor: zoom-in; }
+.msg-file {
+  display: inline-flex; align-items: center; gap: 6px;
+  margin: 6px 0; padding: 7px 11px;
+  border: 1px solid var(--border); border-radius: 9px;
+  background: var(--panel-2); font-size: 13px; color: var(--text);
+  max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .msg.streaming .msg-body::after { content: "▍"; margin-left: 2px; color: var(--accent); animation: stream-caret 1s steps(2, start) infinite; }
 @keyframes stream-caret { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
 .msg .role { font-size: 11px; color: var(--muted); margin-bottom: 5px; }
@@ -233,6 +240,36 @@ button { cursor: pointer; }
   border: 0; outline: 0; background: transparent; color: var(--text);
   font-size: 15px; line-height: 1.6; padding: 4px 2px;
 }
+/* 附件预览区：上传中的、成功、失败都留在这里，用户发送前能确认附件状态 */
+.upload-preview {
+  display: flex; flex-wrap: wrap; gap: 8px;
+}
+.upload-preview[hidden] { display: none; }
+.up-item {
+  display: flex; align-items: center; gap: 8px;
+  max-width: 260px; padding: 6px 8px;
+  border: 1px solid var(--border); border-radius: 10px;
+  background: var(--panel); position: relative;
+}
+.up-item.up-done { border-color: var(--accent-border); background: var(--accent-soft); }
+.up-item.up-error { border-color: #d9534f; }
+.up-thumb {
+  width: 38px; height: 38px; border-radius: 7px; object-fit: cover;
+  background: var(--panel-2); flex: none;
+  display: flex; align-items: center; justify-content: center; font-size: 19px;
+}
+.up-meta { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.up-name {
+  font-size: 13px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 165px;
+}
+.up-sub { font-size: 11px; color: var(--muted); }
+.up-item.up-error .up-sub { color: #d9534f; }
+.up-remove {
+  border: 0; background: transparent; color: var(--muted);
+  font-size: 17px; line-height: 1; cursor: pointer; padding: 2px 4px; flex: none;
+}
+.up-remove:hover { color: var(--text); }
 .composer textarea::placeholder { color: var(--muted); }
 .composer-bar { display: flex; align-items: center; gap: 8px; min-width: 0; flex-wrap: wrap; }
 .composer-icon, .composer-chip, .composer-select, .send-round {

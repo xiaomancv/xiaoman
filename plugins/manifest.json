@@ -17,13 +17,18 @@
           "path": "setup.json",
           "url": "https://gitee.com/ikyz/xiaoman/raw/main/plugins/xiaoman-qq-channel-plugin/setup.json",
           "url_alt": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.json",
-          "sha256": "cf9f516ce8aa2d87d457c0c10ab8005b844a82244c1fcfadf904bdb070d60e32"
+          "sha256": "6b1048fc04357deaacd02bb9723d9c41d309274aad58215c9a4175132d9e2c6f"
         }
       ],
       "install": {
         "mode": "setup-only",
         "cleanupPlugin": "xiaoman-qq-channel-plugin",
         "cleanupChannelAlias": "qq"
+      },
+      "uninstall": {
+        "message": "QQ 渠道已卸载，机器人凭据与白名单已清除。",
+        "removeChannelRefs": ["qq.default", "plugin.qq"],
+        "deleteMapKeys": ["channels.qq.default", "peer_groups.qq_default"]
       }
     }
   ]

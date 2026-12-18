@@ -86,6 +86,8 @@ const STREAM_PROXY_PORT = Number(process.env.STREAM_PROXY_PORT || 9801);
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
 const SESSION_COOKIE = "zc_auth_session";
 const MAX_BODY = 64 * 1024;
+// 附件上传上限：20MB，跟前端提示一致。
+const UPLOAD_MAX_BODY = 20 * 1024 * 1024;
 const MAX_FAILS = 10;
 const LOCKOUT_MS = 15 * 60 * 1000;
 
@@ -119,6 +121,25 @@ function readBody(req) {
       chunks.push(chunk);
     });
     req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+// 二进制请求体（附件上传用）。跟 readBody 一样限流，但返回 Buffer 不转字符串。
+function readBodyBuffer(req, limit = MAX_BODY) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error("请求体过大"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
 }
@@ -1512,6 +1533,59 @@ async function removeConfigListItem(listPath, item, headers) {
   await writeConfigList(listPath, next, headers);
 }
 
+// 删内核 map 里的一个 key（channels.qq.default → map=channels.qq、key=default）。
+// 404 = 这个 key 本来就不存在，按「已清理」算，不当失败——卸载必须幂等。
+async function removeConfigMapKey(mapPath, key, headers) {
+  const r = await postUpstream(
+    `/api/config/map-key?path=${encodeURIComponent(mapPath)}&key=${encodeURIComponent(key)}`,
+    headers,
+    "",
+    "DELETE",
+  ).catch(() => null);
+  if (!r) return false;
+  return r.status >= 200 && r.status < 300;
+}
+
+// 删内核 map 里的一个 key（channels.qq.default → map=channels.qq、key=default）。
+// 内核的 map-key DELETE 只认「字段齐全」的实例：像 [channels.qq.default] 只有
+// app_id、缺 app_secret 这种残缺配置（扫码中途失败、模板遗留都会留下），
+// 内核自己都判为未配置，DELETE 直接回 404 拒绝删。
+// 这种残缺实例在 /api/config/list 里也看不见（查出来是空的），网关层补不出
+// 缺了哪些字段。办法是先用 POST map-key 把这个 key 按默认必填值补成一个
+// 合法实例（POST 对已存在的 key 是幂等的，不会覆盖原值），再 DELETE 一次。
+async function removeConfigMapKeyForce(mapPath, key, headers) {
+  if (await removeConfigMapKey(mapPath, key, headers)) return true;
+  // 再试一次：配置守卫刚清过 map key 时，第一次 DELETE 可能正好撞上。
+  if (await removeConfigMapKey(mapPath, key, headers)) return true;
+  // 补建：让内核按 schema 把必填字段填上（值是占位符，删完就没了）。
+  await postUpstream(
+    `/api/config/map-key?path=${encodeURIComponent(mapPath)}&key=${encodeURIComponent(key)}`,
+    headers,
+    JSON.stringify({ value: {} }),
+    "POST",
+  ).catch(() => null);
+  return removeConfigMapKey(mapPath, key, headers);
+}
+
+// 把某个渠道引用（如 qq.default）从所有 agent 的渠道列表里摘掉。
+// agent 名字机器上可能不同，按 config/list 里实际存在的 agents.*.channels 逐个改。
+async function removeChannelRefEverywhere(ref, headers) {
+  const list = await postUpstream("/api/config/list", headers, "", "GET").catch(() => null);
+  const paths = configEntries(list)
+    .filter((e) => e && /^agents\.[^.]+\.channels$/.test(String(e.path || "")))
+    .map((e) => String(e.path));
+  let removed = 0;
+  for (const p of paths) {
+    try {
+      const before = await readConfigList(p, headers);
+      if (!before.includes(ref)) continue;
+      await writeConfigList(p, before.filter((v) => v !== ref), headers);
+      removed += 1;
+    } catch {}
+  }
+  return removed;
+}
+
 // 把旧版 wasm 通道插件停用并从 agent 渠道列表摘掉（不再创建 zpi1 配置条目）。
 // 内核插件目录里的旧包也删掉，避免 reload 后又被识别成通道插件。
 // channelAlias 是旧插件注册进 agents.<agent>.channels 的别名（如 qq → plugin.qq），
@@ -1601,10 +1675,22 @@ async function installPackage(body, headers, resolvePluginsDir) {
       if (egress === "declared" || egress === "none") args.push("--egress", egress);
       try {
         await runFile(zcBin, args, { timeout: 120000, maxBuffer: 4 * 1024 * 1024 });
+        installedVia = "kernel";
       } catch (error) {
-        throw new Error(`内核安装失败：${String(error.stderr || error.message || error).slice(0, 400)}`);
+        // 这版内核没有 plugin 子命令（unrecognized subcommand 'plugin'），
+        // wasm 通道插件装不了。退一步按普通插件装进插件目录：内核照样按
+        // manifest 识别它，至少不会让整个安装直接失败。
+        const detail = String(error.stderr || error.message || error);
+        if (!/unrecognized subcommand|unknown subcommand/i.test(detail)) {
+          throw new Error(`内核安装失败：${detail.slice(0, 400)}`);
+        }
+        const pluginsDir = await resolvePluginsDir();
+        fs.mkdirSync(pluginsDir, { recursive: true });
+        const dest = path.join(pluginsDir, name);
+        fs.rmSync(dest, { recursive: true, force: true });
+        fs.cpSync(tmpRoot, dest, { recursive: true });
+        installedVia = "copy";
       }
-      installedVia = "kernel";
     } else {
       // 工具型插件：整目录落进插件目录，reload 后内核按 manifest 识别
       const pluginsDir = await resolvePluginsDir();
@@ -1741,7 +1827,32 @@ async function handleMarketApi(req, res, action) {
       const pluginsDir = await resolvePluginsDir();
       const target = path.join(pluginsDir, name);
       if (!target.startsWith(pluginsDir + path.sep)) return sendJson(res, 400, { error: "插件名不合法" });
-      // 内核装的包先走 `plugin remove`（解绑渠道、清配置条目）；失败不挡后续删文件
+
+      // 插件要清哪些内核配置，由插件自己的 setup.json 声明（核心不认识 QQ，
+      // 也不该认识别的平台）。老插件没有这段声明，就只做文件清理。
+      const decl = await readPluginUninstallDecl(name);
+      const cleaned = { channelRefs: [], deletedKeys: [] };
+      // 顺序要紧：先把渠道引用从 agent 渠道列表里摘掉，再删渠道实例。
+      // 反过来内核会报「agents.X.channels[i] = qq.default 但 channels.qq.default 未配置」。
+      for (const ref of Array.isArray(decl.removeChannelRefs) ? decl.removeChannelRefs : []) {
+        const item = String(ref || "").trim();
+        if (!item) continue;
+        try {
+          if (await removeChannelRefEverywhere(item, headers)) cleaned.channelRefs.push(item);
+        } catch {}
+      }
+      for (const keyPath of Array.isArray(decl.deleteMapKeys) ? decl.deleteMapKeys : []) {
+        const parts = String(keyPath || "").split(".");
+        if (parts.length < 2) continue;
+        const mapPath = parts.slice(0, -1).join(".");
+        const key = parts[parts.length - 1];
+        try {
+          if (await removeConfigMapKeyForce(mapPath, key, headers)) cleaned.deletedKeys.push(keyPath);
+        } catch {}
+      }
+
+      // 内核装的 wasm 包走 `plugin remove`；这版内核可能没有 plugin 子命令，
+      // 失败不挡后面的文件清理。
       const zcBin = resolveZcBin();
       let removedByKernel = false;
       if (zcBin) {
@@ -1750,17 +1861,41 @@ async function handleMarketApi(req, res, action) {
           removedByKernel = true;
         } catch {}
       }
+      let removedFiles = false;
       if (fs.existsSync(target)) {
         const st = fs.statSync(target);
         if (st.isDirectory()) fs.rmSync(target, { recursive: true, force: true });
         else fs.unlinkSync(target);
-      } else if (!removedByKernel) {
-        return sendJson(res, 404, { error: "插件目录里没找到这个文件" });
+        removedFiles = true;
       }
       // 随包的 setup 资产一并清掉
-      fs.rmSync(path.join(PLUGIN_SETUP_DIR, name), { recursive: true, force: true });
-      await postUpstream("/admin/reload", headers, "", "POST").catch(() => {});
-      return sendJson(res, 200, { ok: true, removedByKernel });
+      const setupDir = path.join(PLUGIN_SETUP_DIR, name);
+      const hadSetup = fs.existsSync(setupDir);
+      fs.rmSync(setupDir, { recursive: true, force: true });
+      // 什么都没找到 = 这个插件压根没装过，别报「插件目录里没找到这个文件」，
+      // 那种话术会让人以为是文件丢了，实际是卸载逻辑走错了路。
+      if (!removedFiles && !removedByKernel && !hadSetup && !cleaned.channelRefs.length && !cleaned.deletedKeys.length) {
+        return sendJson(res, 404, { error: `插件 ${name} 没有安装` });
+      }
+      const applied = await applyConfigOrRecover(headers);
+      // 渠道实例增删要内核完整重启才认（原生通道注册表不靠 reload 重建），
+      // 和 setup 保存时一样。不重启的话 QQ 渠道还挂着，用户以为没卸掉。
+      let restarted = false;
+      if (cleaned.deletedKeys.length || cleaned.channelRefs.length) {
+        try {
+          await activateKernelConfig(headers);
+          restarted = true;
+        } catch {}
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        removedByKernel,
+        removedFiles,
+        cleaned,
+        restarted,
+        applied,
+        message: decl.message || "",
+      });
     }
     return sendJson(res, 404, { error: "未知插件市场操作" });
   } catch (error) {
@@ -1841,6 +1976,42 @@ function runPluginSetupScript(scriptPath, input) {
     child.stdin.on("error", () => {});
     child.stdin.end(JSON.stringify(input));
   });
+}
+
+// 插件自己声明「卸载时要清掉哪些内核配置」。
+// 核心不认识 QQ，也不该认识别的平台——所以清哪些渠道实例、哪些 peer_group，
+// 由插件包的 setup.json 写在 uninstall 段里。
+// 本机装的那份 setup.json 可能是老版本、没有这段声明，这时回市场清单里找同一个包
+// 的最新声明——市场清单是线上拉的，比本机装的那份新。
+async function readPluginUninstallDecl(pluginName) {
+  try {
+    const file = path.join(PLUGIN_SETUP_DIR, pluginName, "setup.json");
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+      const u = parsed && parsed.uninstall;
+      if (u && typeof u === "object") return u;
+    }
+  } catch {}
+  return readPluginUninstallDeclFromCatalog(pluginName);
+}
+
+// 从市场清单里取插件的卸载声明。市场清单是线上拉的，声明跟着新版本走。
+async function readPluginUninstallDeclFromCatalog(pluginName) {
+  const source = readMarketSource();
+  if (!source) return {};
+  const tmp = path.join(DATA_DIR, ".market-uninstall.tmp");
+  try {
+    await downloadToFile(source, tmp);
+    const catalog = JSON.parse(fs.readFileSync(tmp, "utf8"));
+    const items = Array.isArray(catalog && catalog.plugins) ? catalog.plugins : [];
+    const entry = items.find((p) => p && String(p.name || "") === pluginName);
+    const u = entry && entry.uninstall;
+    return u && typeof u === "object" ? u : {};
+  } catch {
+    return {};
+  } finally {
+    try { fs.unlinkSync(tmp); } catch {}
+  }
 }
 
 async function handlePluginSetupApi(req, res, pluginName, action) {
@@ -3424,6 +3595,54 @@ const server = http.createServer(async (req, res) => {
     const mime = { ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".gif": "image/gif", ".webp": "image/webp", ".bmp": "image/bmp" }[ext];
     res.writeHead(200, { "Content-Type": mime, "Content-Length": stat.size, "Cache-Control": "private, max-age=3600", "X-Content-Type-Options": "nosniff" });
     return fs.createReadStream(resolved).pipe(res);
+  }
+
+  // 聊天框附件上传：浏览器把文件原样 POST 过来，网关落盘到 agent 的 workspace，
+  // 回一个 marker。内核从用户消息正文里认 marker（[IMAGE:] / [DOCUMENT:]），
+  // agent 拿到路径后会自己去 workspace 里读文件——所以文档类附件不需要内核额外支持。
+  //
+  // 为什么不让内核的 /api/upload 干这事：它只收图片，非图片一律 415，
+  // 而「上传文件」按钮允许选 txt/pdf/zip 这类，必须能落盘。
+  if (url.pathname === "/auth/upload") {
+    if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+    if (req.method !== "POST") return sendJson(res, 405, { error: "上传只支持 POST" });
+    const agent = String(url.searchParams.get("agent") || "complex_agent").trim();
+    if (!/^[\w-]+$/.test(agent)) return sendJson(res, 400, { error: "agent 名不合法" });
+    const name = String(url.searchParams.get("name") || "upload.bin").trim();
+    const safeName = path.basename(name).replace(/[^\w.\-一-鿿]+/g, "_").slice(0, 120) || "upload.bin";
+    const ext = path.extname(safeName).toLowerCase();
+    const isImage = [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext);
+    let buf;
+    try {
+      buf = await readBodyBuffer(req, UPLOAD_MAX_BODY);
+    } catch (error) {
+      return sendJson(res, 413, { error: String(error.message || error) });
+    }
+    if (!buf || !buf.length) return sendJson(res, 400, { error: "上传内容为空" });
+    const dir = path.join(ZC_HOME_DIR, "agents", agent, "workspace", "webui_uploads");
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+    } catch (error) {
+      return sendJson(res, 500, { error: `附件目录不可用：${error.message}` });
+    }
+    const stamp = `${Date.now().toString(36)}${crypto.randomBytes(4).toString("hex")}`;
+    const dest = path.join(dir, `${stamp}_${safeName}`);
+    try {
+      fs.writeFileSync(dest, buf, { mode: 0o600 });
+    } catch (error) {
+      return sendJson(res, 500, { error: `附件保存失败：${error.message}` });
+    }
+    // 图片走 IMAGE marker，内核会把它当多模态附件送进模型；
+    // 其他文件走 DOCUMENT marker，agent 拿到绝对路径后自己读。
+    const marker = `${isImage ? "IMAGE" : "DOCUMENT"}:${dest}]`;
+    return sendJson(res, 200, {
+      ok: true,
+      path: dest,
+      name: safeName,
+      size: buf.length,
+      isImage,
+      marker: `[${marker}`,
+    });
   }
 
   if (url.pathname === "/auth/dashboard/model") {

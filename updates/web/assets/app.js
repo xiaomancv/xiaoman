@@ -1294,6 +1294,8 @@ const state = {
   pendingSendMode: "",
   lastKernelFrameAt: 0,
   messages: [],
+  // 待发附件：上传成功后先在预览区列出来，用户确认了才随消息发出
+  pendingUploads: [],
   // 还没写进内核库的用户消息：内核只在回合正常结束时落库，
   // 回合进行中刷新页面，这条消息库里没有，只能靠本地副本撑住界面。
   unconfirmedUser: [],
@@ -1562,9 +1564,12 @@ async function loadMagpieSources(setOutput, backup) {
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
   const isForm = options.body instanceof FormData;
-  const isObjectBody = options.body && !isForm && typeof options.body === "object" && !(options.body instanceof ArrayBuffer) && !ArrayBuffer.isView(options.body);
+  // Blob/File 也是二进制体，不能当普通对象 JSON.stringify——那会把文件变成 "{}"，
+  // 服务端收到的是空对象，上传必然失败。
+  const isBlob = typeof Blob !== "undefined" && options.body instanceof Blob;
+  const isObjectBody = options.body && !isForm && !isBlob && typeof options.body === "object" && !(options.body instanceof ArrayBuffer) && !ArrayBuffer.isView(options.body);
   if (isObjectBody) options = { ...options, body: JSON.stringify(options.body) };
-  if (options.body && !isForm && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  if (options.body && !isForm && !isBlob && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
   // 给每次请求加超时。网关在探测模型时可能顺手 reload 内核，内核 reload 期间
   // 新请求会排队甚至挂住；没有超时的话前端的按钮会永远停在「正在测试」。
   const timeoutMs = Number(options.timeoutMs || 30000);
@@ -2442,6 +2447,7 @@ function renderConversation() {
         </div>
         <div class="messages" id="messages"></div>
         <div class="composer">
+          <div class="upload-preview" id="upload-preview" hidden></div>
           <textarea id="message-input" placeholder="输入消息，Enter 发送，Shift+Enter 换行"></textarea>
           <div class="composer-bar">
             <input type="file" id="image-input" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
@@ -2605,6 +2611,16 @@ function renderConversation() {
   });
   document.getElementById("image-input").onchange = uploadAttachment;
   document.getElementById("file-input").onchange = uploadAttachment;
+  const uploadPreview = document.getElementById("upload-preview");
+  if (uploadPreview) {
+    uploadPreview.onclick = (event) => {
+      const btn = event.target.closest("[data-remove-upload]");
+      if (!btn) return;
+      event.stopPropagation();
+      removePendingUpload(btn.dataset.removeUpload);
+    };
+    renderUploadPreview();
+  }
   const sendStop = document.getElementById("send-stop-btn");
   if (sendStop) {
     sendStop.onclick = () => {
@@ -2676,16 +2692,21 @@ function parseMessageContent(content) {
 }
 
 function renderInline(text) {
-  const imgRe = /\[IMAGE:([^\]]+)\]/g;
+  const imgRe = /\[(IMAGE|DOCUMENT):([^\]]+)\]/g;
   let html = "";
   let last = 0;
   let match;
   while ((match = imgRe.exec(text)) !== null) {
     if (match.index > last) html += escapeHtml(text.slice(last, match.index));
-    const p = match[1].trim();
+    const kind = match[1];
+    const p = match[2].trim();
     const ext = (p.split(".").pop() || "").toLowerCase();
-    if (p.startsWith("/") && ["jpg", "jpeg", "png", "gif", "webp", "bmp"].includes(ext)) {
+    if (kind === "IMAGE" && p.startsWith("/") && ["jpg", "jpeg", "png", "gif", "webp", "bmp"].includes(ext)) {
       html += `<img class="msg-img" src="/auth/media?path=${encodeURIComponent(p)}" alt="图片" loading="lazy">`;
+    } else if (kind === "DOCUMENT") {
+      // 文档附件：显示成一张附件卡片，别把裸绝对路径甩给用户看。
+      const name = p.split("/").pop() || "附件";
+      html += `<span class="msg-file" title="${escapeHtml(p)}">📄 ${escapeHtml(name)}</span>`;
     } else {
       html += escapeHtml(match[0]);
     }
@@ -3552,7 +3573,14 @@ function disconnect() {
 
 function sendMessage() {
   const input = document.getElementById("message-input");
-  const text = input?.value.trim();
+  const typed = input?.value.trim() || "";
+  // 附件的 marker 在发送时拼到正文尾部：内核从正文里认 marker，agent 拿到
+  // 路径后自己去 workspace 读文件。放在发送时拼而不是上传时就塞进输入框，
+  // 是因为输入框会被用户改、被页面重渲染，只有发送这一刻的正文才是最终真相。
+  const markers = (state.pendingUploads || [])
+    .filter((u) => u.state === "done" && u.marker)
+    .map((u) => u.marker);
+  const text = [typed, ...markers].filter(Boolean).join("\n");
   if (!text) return;
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) {
     appendMessage("system", "连接尚未建立。");
@@ -3571,6 +3599,8 @@ function sendMessage() {
   appendMessage("user", text);
   state.ws.send(JSON.stringify({ type: "message", content: text }));
   input.value = "";
+  // 附件随消息一起发出去了，预览区清掉。
+  clearPendingUploads();
   // 送达守望：内核收到消息必有下文（运行中→chunk/ack，空闲→新回合的 agent_start/
   // thinking/done）。半开连接 ws.send() 会静默成功但内核永远收不到。
   // 判据不能只看时间：大上下文 prefill 一两分钟内核也不发帧，所以先用「会话
@@ -3756,41 +3786,115 @@ async function uploadAttachment(event) {
   if (!file) return;
   let type = guessMime(file.name, String(file.type || "").toLowerCase());
   const isImage = UPLOAD_IMAGE_TYPES.includes(type);
-  if (!isImage && file.size > UPLOAD_FILE_LIMIT) {
+  if (file.size > UPLOAD_FILE_LIMIT) {
     if (status) status.textContent = `文件过大（上限 20MB）：${file.name}`;
     input.value = "";
     return;
   }
+  const item = {
+    id: `up_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    name: file.name,
+    size: file.size,
+    type,
+    isImage,
+    state: "uploading",
+    marker: "",
+    path: "",
+    error: "",
+    previewUrl: isImage ? URL.createObjectURL(file) : "",
+  };
+  state.pendingUploads = [...(state.pendingUploads || []), item];
+  renderUploadPreview();
   if (isImage) {
     if (status) status.textContent = `处理图片：${file.name}`;
     const out = await maybeCompressImage(file, type);
     file = out.file;
     type = out.type;
+    item.size = file.size;
+    item.type = type;
     if (out.compressed && status) status.textContent = `已压缩到 ${(file.size / 1024).toFixed(0)}KB，上传中：${file.name}`;
   }
   if (status && !status.textContent.startsWith("已压缩")) status.textContent = `上传中：${file.name}`;
   input.disabled = true;
   try {
-    const data = await api(`/api/upload?agent=${encodeURIComponent(state.agent)}&name=${encodeURIComponent(file.name)}`, {
+    // 走网关自己的上传接口：内核的 /api/upload 只收图片，非图片一律 415。
+    const data = await api(`/auth/upload?agent=${encodeURIComponent(state.agent)}&name=${encodeURIComponent(file.name)}`, {
       method: "POST",
       headers: { "Content-Type": type },
       body: file,
+      timeoutMs: 120000,
     });
     const marker = data && typeof data === "object" ? data.marker || "" : "";
     if (!marker) throw new Error("服务端没有返回附件标记");
-    const box = document.getElementById("message-input");
-    if (box) {
-      const prefix = box.value && !box.value.endsWith(" ") ? `${box.value} ` : box.value;
-      box.value = `${prefix}${marker} `;
-      box.focus();
-    }
+    item.marker = marker;
+    item.path = data.path || "";
+    item.state = "done";
+    renderUploadPreview();
     if (status) status.textContent = `已上传：${file.name}，发送后模型可读到${isImage ? "这张图" : "这个文件"}`;
   } catch (error) {
+    item.state = "error";
+    item.error = String(error.message || error);
+    renderUploadPreview();
     if (status) status.textContent = `上传失败：${error.message}`;
   } finally {
     input.disabled = false;
     input.value = "";
   }
+}
+
+// 附件预览区：让客户在发送前就能确认「文件确实传上去了」，
+// 否则上传失败时界面上什么提示都没有，用户只会以为聊天框坏了。
+function renderUploadPreview() {
+  const box = document.getElementById("upload-preview");
+  if (!box) return;
+  const items = state.pendingUploads || [];
+  if (!items.length) {
+    box.innerHTML = "";
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  box.innerHTML = items.map((item) => {
+    const stateText = item.state === "uploading" ? "上传中…" : item.state === "error" ? `失败：${item.error}` : "已上传";
+    const thumb = item.previewUrl
+      ? `<img class="up-thumb" src="${escapeHtml(item.previewUrl)}" alt="">`
+      : `<span class="up-thumb up-thumb-file">📄</span>`;
+    return `<div class="up-item up-${item.state}">
+      ${thumb}
+      <span class="up-meta">
+        <span class="up-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+        <span class="up-sub">${formatBytes(item.size)} · ${escapeHtml(stateText)}</span>
+      </span>
+      <button class="up-remove" data-remove-upload="${escapeHtml(item.id)}" title="移除">×</button>
+    </div>`;
+  }).join("");
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
+  return `${(n / 1024 / 1024).toFixed(1)}MB`;
+}
+
+// 移除一个待发附件：预览卡片和待发列表里的 marker 都要一起去掉，
+// 否则用户删了卡片、消息里还留着 marker，模型会读到不该读的文件。
+function removePendingUpload(id) {
+  const items = state.pendingUploads || [];
+  const item = items.find((i) => i.id === id);
+  if (!item) return;
+  state.pendingUploads = items.filter((i) => i.id !== id);
+  if (item.previewUrl) { try { URL.revokeObjectURL(item.previewUrl); } catch {} }
+  renderUploadPreview();
+}
+
+// 发送成功后清掉预览区（marker 已经随消息发出去了）。
+function clearPendingUploads() {
+  for (const item of state.pendingUploads || []) {
+    if (item.previewUrl) { try { URL.revokeObjectURL(item.previewUrl); } catch {} }
+  }
+  state.pendingUploads = [];
+  renderUploadPreview();
 }
 
 // ===== 插件 setup UI（由插件包 setup.json 声明驱动；协议逻辑在插件 setup.js 里） =====
@@ -4115,12 +4219,23 @@ async function renderPluginInstalled(box, data) {
       const name = button.dataset.pluginUninstall;
       if (!name || !confirm(`卸载插件 ${name}？`)) return;
       button.disabled = true;
+      const label = button.textContent;
+      button.textContent = "卸载中…";
       try {
-        await api("/auth/market/uninstall", { method: "POST", body: JSON.stringify({ name }) });
+        const r = await api("/auth/market/uninstall", { method: "POST", body: JSON.stringify({ name }) });
+        // 卸载完要等内核重启才彻底生效（渠道注册表不靠 reload 重建），
+        // 立刻刷新页面会把还没重启的旧状态又画一遍。
+        if (r && r.restarted) {
+          button.textContent = "已卸载，正在重启内核…";
+          setTimeout(() => renderApp(), 3000);
+          return;
+        }
+        if (r && r.message) alert(r.message);
         await renderApp();
       } catch (error) {
         alert(`卸载失败：${error.message}`);
         button.disabled = false;
+        button.textContent = label;
       }
     };
   });

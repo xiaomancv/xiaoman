@@ -79,7 +79,8 @@ echo "==> 检测架构：$ARCH_TOKEN"
 #   3) 直连（direct）也参与测速，直连快就用直连
 # 池子里的每个都实测过（2026-12-18）：gh-proxy.com 健康，ghproxy.net 慢但活；
 # 后面几个是备胎，测速时拿不到 256KB 就被判死踢掉，不会拖慢下载。
-MIRRORS="${XIAOMAN_MIRRORS:-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://ghfast.top/}"
+# ghfast.top 已停止解析（curl rc=6），换成 gh-proxy.net。
+MIRRORS="${XIAOMAN_MIRRORS:-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://gh-proxy.net/}"
 CANDS="$MIRRORS direct"
 fetch_one() { curl -fsSL --retry 1 --connect-timeout 8 --max-time 1800 --speed-limit 20480 --speed-time 30 -o "$2" "$1"; }
 

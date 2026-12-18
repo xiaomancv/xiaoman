@@ -26,7 +26,9 @@ die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 # 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）。
 # 用 ${VAR-default} 而非 :-：显式设成空串表示强制直连，不能回退到默认镜像（镜像缓存旧 manifest 的坑）。
 # 镜像时不时抽风，所以池子里放多个，下载前测速重排、下载中慢速自动换下一个。
-XM_MIRRORS="${XIAOMAN_MIRRORS-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://ghfast.top/}"
+# ghfast.top 已于 2026-12-18 停止解析（DNS 无记录，curl rc=6），从池子里去掉，
+# 换成 gh-proxy.net 作备胎。池子里的每个都在当天实测过：能传满 256KB 的才算活。
+XM_MIRRORS="${XIAOMAN_MIRRORS-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://gh-proxy.net/}"
 # 本轮已确认不通的镜像前缀（空格分隔），避免每个文件都白等一次超时
 XM_MIRROR_DEAD=""
 # 测速后的候选顺序（含 direct）。空值表示沿用 XM_MIRRORS 原序。

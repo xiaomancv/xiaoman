@@ -25,7 +25,7 @@
 | 插件市场 | `https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json` | `https://gitee.com/ikyz/xiaoman/raw/main/plugins/manifest.json` |
 | Linux 一键安装 | `https://raw.githubusercontent.com/xiaomancv/xiaoman/main/releases/linux/install.sh` | `https://gitee.com/ikyz/xiaoman/raw/main/releases/linux/install.sh` |
 
-大二进制（内核 / magpie）仍走 GitHub Releases + `ghfast.top` / `gh-proxy.com` 镜像，两边安装脚本共用。
+大二进制（内核 / magpie）仍走 GitHub Releases + `gh-proxy.com` / `ghproxy.net` 镜像，两边安装脚本共用。
 
 ## Docker 一条命令跑
 

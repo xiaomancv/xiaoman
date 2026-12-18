@@ -59,8 +59,15 @@ jobs:
         working-directory: kernel
         shell: bash
         run: |
-          FEATURES="$(cargo run --quiet -p xtask --bin generate -- features --selection dist --target x86_64-unknown-linux-musl)"
+          # 必须用 dist-broad 而不是 dist：dist 的 dist_extra_features 里没有
+          # channel-qq，只有 dist-broad 才会展开 channels-full（内含 channel-qq）。
+          # 用 dist 编出来的内核没有原生 QQ 通道，装上去 QQ 渠道直接失效。
+          FEATURES="$(cargo run --quiet -p xtask --bin generate -- features --selection dist-broad --target x86_64-unknown-linux-musl)"
           echo "Resolved features: $FEATURES"
+          case ",$FEATURES," in
+            *,channel-qq,*) ;;
+            *) echo "::error::解析出的 features 里没有 channel-qq，QQ 通道会被编掉"; exit 1;;
+          esac
           cross build --release --locked --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-musl
           binary="target/x86_64-unknown-linux-musl/release/zeroclaw"
           cp "$binary" ../zeroclaw-native-stream-musl
@@ -82,6 +89,8 @@ jobs:
 
       # 内核产物也发成 Release，客户端才能按固定 URL 下载。
       # Release 名字固定 native-stream-kernel-<日期>，tag 与 Release 同名。
+      # 必须带 --repo：working-directory 是 kernel（上游 zeroclaw 的检出），
+      # 不指定的话 gh 会把 Release 建到 zeroclaw-labs/zeroclaw 上去（403）。
       - name: Publish kernel release
         if: github.ref == 'refs/heads/build/native-stream-kernel'
         working-directory: kernel
@@ -93,12 +102,13 @@ jobs:
           gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
             -f ref="refs/tags/${RELEASE_TAG}" \
             -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
-          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "${RELEASE_TAG}" \
               --notes "小满 native stream 内核（x86_64-unknown-linux-musl）"
           fi
-          gh release upload "${RELEASE_TAG}" ../zeroclaw-native-stream-musl --clobber
-          gh release view "${RELEASE_TAG}" --json url \
+          gh release upload "${RELEASE_TAG}" ../zeroclaw-native-stream-musl --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \
             --jq '"发布完成: " + .url'

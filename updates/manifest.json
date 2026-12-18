@@ -1,14 +1,14 @@
 {
-  "version": "20261218.16",
-  "generated": "2026-12-18T17:46:51Z",
+  "version": "20261218.17",
+  "generated": "2026-12-18T20:42:59Z",
   "files": [
-    {"path":"VERSION","sha256":"1aaf40b249b5b151930a8298feb51353e2e3ead320bf3919d171ab4b25d094bd","size":12},
+    {"path":"VERSION","sha256":"56aceeae5179757748bd433c7e3a644fcfe77d948348c175433b797198095f61","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
     {"path":"gateway/auth-gateway.js","sha256":"61019f993516290d975df3c65e2e05106b2ed497b4fd56442db15859084c57b9","size":206722},
     {"path":"scripts/backup.sh","sha256":"2e63811b668f4072887e84b430ead53efc73071bec25973e7cd7508f5cdfdfdc","size":9406},
     {"path":"scripts/docker-entrypoint.sh","sha256":"d3051a652a6dcc8f5cd1f445201058ec746069b50249d15f654b670ea36d12cb","size":4397},
     {"path":"scripts/install.sh","sha256":"c4a6af950e051efdb1893e4410915a05cd6907904b8ee2ae320766e5f41ed997","size":23315},
-    {"path":"scripts/make-manifest.sh","sha256":"9df10a29ae75d2ac5c74b9403589ecd4764c44bd20455da555e2634f42649f20","size":6510},
+    {"path":"scripts/make-manifest.sh","sha256":"e4b9d6b861c3bb7a2b62ac73901a5b1c83e6aebc9339a6b75fcb7f4b1422e1af","size":6486},
     {"path":"scripts/restart-kernel.sh","sha256":"7bf43639efe3129306b9d516ae31391d6bd5572816d30a81dea07d102c4314aa","size":4616},
     {"path":"scripts/stream_proxy.py","sha256":"5e8a6e2ad2c185ec4ae17f9a8c6f7b04524a8d1f6c2613c44124a85220b32f17","size":7547},
     {"path":"scripts/update.sh","sha256":"b03b20e4522a01537762bff64d305537b9e502b096a4f40ba464f8c8ddd596cc","size":23811},
@@ -22,7 +22,7 @@
     {"path":"web/assets/styles.css","sha256":"eba81fba3fc5b5d12fb2a86e4fc5b39d2479ebf500e4350a21714d85ce5b5c0b","size":28877},
     {"path":"web/index.html","sha256":"b09975f656f8bae41b4723459b75cf84f01c2a7d003231328f18024d79995ebe","size":371},
     {"path":"web/styles.css","sha256":"eba81fba3fc5b5d12fb2a86e4fc5b39d2479ebf500e4350a21714d85ce5b5c0b","size":28877},
-    {"path":"bin/zeroclaw","sha256":"dad3ef07b1c8a1aef4bde5edef1237247af9339bee6051570171917f184c52df","size":49783616,"url":"https://github.com/xiaomancv/xiaoman/releases/download/native-qq-vision-kernel-20261217/zeroclaw-qq-vision-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a","size":55053840,"url":"https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl"}]},
-    {"path":"bin/magpie","sha256":"0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731","size":70243000,"url":"https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89","size":94437538,"url":"https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64"}]}
+    {"path":"bin/zeroclaw","sha256":"e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4","size":123197136,"url":"https://github.com/xiaomancv/xiaoman/releases/download/native-stream-kernel-15/zeroclaw-native-stream-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd","size":86340312,"url":"https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl"}]},
+    {"path":"bin/magpie","sha256":"de8d000cf108407dde03e776903afb99f52ff9dca590ee156a4f04a66e886d84","size":118514872,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-amd64","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"59de04257e02c1a1c278f7ba14a0b92a247af4d09724aadc5a7175a4f00ac9b9","size":109140064,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-arm64"}]}
   ]
 }

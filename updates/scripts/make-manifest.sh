@@ -49,16 +49,16 @@ cd "$VER_DIR"
       [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
       # 架构 alts：x86 条目为主，arm64 写进 alts，update.sh 按机器架构选用
       if [ "$rel" = "bin/zeroclaw" ]; then
-        a_url="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
-        a_sha="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
-        a_size="${XIAOMAN_KERNEL_ARM64_SIZE:-55053840}"
+        a_url="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"
+        a_sha="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
+        a_size="${XIAOMAN_KERNEL_ARM64_SIZE:-86340312}"
         if [ -n "$a_url" ]; then
           extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
         fi
       elif [ "$rel" = "bin/magpie" ]; then
-        a_url="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
-        a_sha="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
-        a_size="${XIAOMAN_MAGPIE_ARM64_SIZE:-94437538}"
+        a_url="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-arm64}"
+        a_sha="${XIAOMAN_MAGPIE_ARM64_SHA256:-59de04257e02c1a1c278f7ba14a0b92a247af4d09724aadc5a7175a4f00ac9b9}"
+        a_size="${XIAOMAN_MAGPIE_ARM64_SIZE:-109140064}"
         if [ -n "$a_url" ]; then
           extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
         fi
@@ -71,12 +71,12 @@ cd "$VER_DIR"
     first=0
   done < <(find . -type f | sort)
   # bin/zeroclaw 是大二进制，通常不进版本目录；用固定条目补上（x86 主 + arm64 alts）
-  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/native-qq-vision-kernel-20261217/zeroclaw-qq-vision-musl}"
-  KERNEL_SHA="${XIAOMAN_KERNEL_SHA256:-dad3ef07b1c8a1aef4bde5edef1237247af9339bee6051570171917f184c52df}"
-  KERNEL_SIZE="${XIAOMAN_KERNEL_SIZE:-49783616}"
-  K_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
-  K_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
-  K_ARM_SIZE="${XIAOMAN_KERNEL_ARM64_SIZE:-55053840}"
+  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/native-stream-kernel-15/zeroclaw-native-stream-musl}"
+  KERNEL_SHA="${XIAOMAN_KERNEL_SHA256:-e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4}"
+  KERNEL_SIZE="${XIAOMAN_KERNEL_SIZE:-123197136}"
+  K_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"
+  K_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
+  K_ARM_SIZE="${XIAOMAN_KERNEL_ARM64_SIZE:-86340312}"
   if [ ! -f bin/zeroclaw ] && [ -n "$KERNEL_URL" ]; then
     [ "$first" -eq 1 ] || printf ',\n'
     mirrors_json=""
@@ -88,12 +88,12 @@ cd "$VER_DIR"
     first=0
   fi
   # bin/magpie：大二进制从 Release 下载
-  MAGPIE_URL="${XIAOMAN_MAGPIE_URL:-https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie}"
-  MAGPIE_SHA="${XIAOMAN_MAGPIE_SHA256:-0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731}"
-  MAGPIE_SIZE="${XIAOMAN_MAGPIE_SIZE:-70243000}"
-  M_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
-  M_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
-  M_ARM_SIZE="${XIAOMAN_MAGPIE_ARM64_SIZE:-94437538}"
+  MAGPIE_URL="${XIAOMAN_MAGPIE_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-amd64}"
+  MAGPIE_SHA="${XIAOMAN_MAGPIE_SHA256:-de8d000cf108407dde03e776903afb99f52ff9dca590ee156a4f04a66e886d84}"
+  MAGPIE_SIZE="${XIAOMAN_MAGPIE_SIZE:-118514872}"
+  M_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-arm64}"
+  M_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-59de04257e02c1a1c278f7ba14a0b92a247af4d09724aadc5a7175a4f00ac9b9}"
+  M_ARM_SIZE="${XIAOMAN_MAGPIE_ARM64_SIZE:-109140064}"
   if [ ! -f bin/magpie ] && [ -n "$MAGPIE_URL" ]; then
     [ "$first" -eq 1 ] || printf ',\n'
     mirrors_json=""

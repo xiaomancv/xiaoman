@@ -1292,17 +1292,67 @@ function readUpdateState() {
   } catch {}
   return st;
 }
+// 内置更新源预设：GitHub 与 Gitee 二选一，客户在「关于」页直接点，不用手填地址。
+// 这两个都是公开仓库，不需要任何凭据。
+const UPDATE_SOURCE_PRESETS = [
+  { id: "gitee", label: "Gitee（国内快）", url: "https://gitee.com/ikyz/xiaoman/raw/main/updates" },
+  { id: "github", label: "GitHub", url: "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates" },
+];
 function runUpdater(action, extraArg) {
   const args = [XIAOMAN_UPDATE_SCRIPT, action];
   if (extraArg) args.push(String(extraArg));
+  // check-fast 只拉一个小文件，90 秒足够；check 逐文件探测要 5 分钟。
+  const timeout = action === "download" || action === "check" ? 300000 : action === "check-fast" ? 90000 : 60000;
   return runFile("bash", args, {
     env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
-    timeout: action === "download" || action === "check" ? 300000 : 60000,
+    timeout,
     maxBuffer: 4 * 1024 * 1024,
   });
 }
 
-async function handleUpdateApi(req, res, action) {
+// 会话自定义名称：内核没有改会话名的接口，名字存网关侧一个 JSON 文件。
+// 存服务端而不是浏览器 localStorage——换浏览器/换机器登录后名字还在。
+const SESSION_NAMES_FILE = path.join(XIAOMAN_DATA_ROOT, "session-names.json");
+function readSessionNames() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(SESSION_NAMES_FILE, "utf8"));
+    return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
+  } catch {
+    return {};
+  }
+}
+function writeSessionNames(names) {
+  try {
+    fs.writeFileSync(SESSION_NAMES_FILE, JSON.stringify(names, null, 2), { mode: 0o600 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function handleSessionNames(req, res, action) {
+  if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
+  try {
+    if (action === "" && req.method === "GET") {
+      return sendJson(res, 200, { names: readSessionNames() });
+    }
+    if (action === "" && req.method === "POST") {
+      const body = await readJson(req);
+      const id = String(body.id || "").trim();
+      const name = String(body.name || "").trim().slice(0, 60);
+      if (!id) return sendJson(res, 400, { error: "缺少会话 id" });
+      const names = readSessionNames();
+      if (!name) delete names[id];
+      else names[id] = name;
+      if (!writeSessionNames(names)) return sendJson(res, 500, { error: "保存失败：目录不可写" });
+      return sendJson(res, 200, { ok: true, names });
+    }
+    return sendJson(res, 404, { error: "未知操作" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "操作失败" });
+  }
+}
+
+async function handleUpdateApi(req, res, action, url) {
   if (!getSession(req)) return sendJson(res, 401, { error: "请先登录控制台" });
   if (!fs.existsSync(XIAOMAN_UPDATE_SCRIPT)) {
     return sendJson(res, 200, { available: false, state: readUpdateState(), message: "未安装热更新组件（旧版程序）" });
@@ -1310,22 +1360,37 @@ async function handleUpdateApi(req, res, action) {
   try {
     if (action === "status" && req.method === "GET") {
       const st = readUpdateState();
+      // 默认不跑远程探测：check 会逐个试 manifest 里 21 个文件（含 50MB/70MB 的 bin），
+      // 慢源上能拖到几分钟，「关于」页就一直转圈。改成按需探测——
+      // ?probe=1 才真去查（带超时），不传就只报本地已知状态。
+      const wantProbe = ["1", "true", "yes"].includes(String(url.searchParams.get("probe") || "").toLowerCase());
+      const source = String(url.searchParams.get("source") || "").trim();
+      // update.sh 认的是完整 URL，source 传的是预设 id —— 这里翻译成地址。
+      // 传了不认识的 id 就当没指定，走脚本默认源。
+      const preset = UPDATE_SOURCE_PRESETS.find((s) => s.id === source);
+      const sourceUrl = preset ? preset.url : "";
       let remote = "";
       let filesAvailable = false;
-      // check 脚本探测 manifest 大文件时若某个不可达，末尾 `[ MISSING -eq 0 ]` 会返回 1，
-      // execFile 非零退出就 reject；但 stdout 里 UPDATE_AVAILABLE 行已经输出。
-      // 必须在 reject 分支也读 error.stdout，否则会把「有更新」误判成「已是最新」。
-      let checkOut = "";
-      try {
-        const r = await runUpdater("check");
-        checkOut = String(r.stdout || "");
-      } catch (e) {
-        checkOut = String((e && e.stdout) || "");
+      let probeError = "";
+      let probeDone = false;
+      if (wantProbe) {
+        // 用 check-fast：只拉 VERSION 比版本号。原来的 check 会逐个探测 manifest 里
+        // 21 个文件（含 50MB/70MB 的 bin，还要走镜像池重试），慢源上能拖到几分钟——
+        // 这就是「关于」页一直转圈的根因。逐文件确认留给命令行 check。
+        let checkOut = "";
+        try {
+          const r = await runUpdater("check-fast", sourceUrl || undefined);
+          checkOut = String(r.stdout || "");
+        } catch (e) {
+          checkOut = String((e && e.stdout) || "");
+          probeError = String((e && e.message) || e).slice(0, 300);
+        }
+        const out = checkOut.trim().split("\n").map((x) => x.trim());
+        const line = out.find((x) => x.startsWith("UPDATE_AVAILABLE")) || "";
+        if (line) remote = line.split(/\s+/)[2] || "";
+        filesAvailable = out.includes("FILES_AVAILABLE");
+        probeDone = true;
       }
-      const out = checkOut.trim().split("\n").map((x) => x.trim());
-      const line = out.find((x) => x.startsWith("UPDATE_AVAILABLE")) || "";
-      if (line) remote = line.split(/\s+/)[2] || "";
-      filesAvailable = out.includes("FILES_AVAILABLE");
       return sendJson(res, 200, {
         available: true,
         current: st.current || "",
@@ -1334,6 +1399,10 @@ async function handleUpdateApi(req, res, action) {
         state: st.status || "idle",
         pending: st.pending || "",
         message: st.message || "",
+        probed: probeDone,
+        probeError,
+        source,
+        sources: UPDATE_SOURCE_PRESETS,
       });
     }
     if (action === "download" && req.method === "POST") {
@@ -3848,6 +3917,9 @@ c.commit(); print(cur.rowcount)
   if (url.pathname.startsWith("/auth/team/")) {
     return handleTeamApi(req, res, url.pathname.slice("/auth/team/".length));
   }
+  if (url.pathname.startsWith("/auth/session-names")) {
+    return handleSessionNames(req, res, url.pathname.slice("/auth/session-names".length));
+  }
   if (url.pathname.startsWith("/auth/market/")) {
     return handleMarketApi(req, res, url.pathname.slice("/auth/market/".length));
   }
@@ -3864,7 +3936,7 @@ c.commit(); print(cur.rowcount)
     return handleBackupApi(req, res, url.pathname.slice("/auth/backup/".length));
   }
   if (url.pathname.startsWith("/auth/update/")) {
-    return handleUpdateApi(req, res, url.pathname.slice("/auth/update/".length));
+    return handleUpdateApi(req, res, url.pathname.slice("/auth/update/".length), url);
   }
   if (url.pathname.startsWith("/auth/models/")) {
     return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));

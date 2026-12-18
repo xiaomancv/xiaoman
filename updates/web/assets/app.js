@@ -1272,6 +1272,8 @@ const SESSION_KEY = "custom_ui_session";
 const CONTEXT_USAGE_KEY = "custom_ui_context_usage";
 const STATS_KEY = "custom_ui_turn_stats";
 const PENDING_KEY = "custom_ui_pending";
+// 更新源选择记住在本地：下次进「关于」页还选中同一个源。
+const UPDATE_SOURCE_KEY = "custom_ui_update_source";
 // 兜底命令：安装码丢了、但客户手上还有内核的一次性配对码时才用得上。
 // 内核那码 10 分钟就过期，所以它不是主路径。
 const PAIRCODE_CMD = "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new";
@@ -1344,6 +1346,9 @@ const state = {
   updateInfo: null,
   updateBusy: false,
   updateMessage: "",
+  updateSource: localStorage.getItem(UPDATE_SOURCE_KEY) || "",
+  // 会话自定义名称：内核会话 id → 名字。存网关侧（跨浏览器也能看到）。
+  sessionNames: {},
 };
 
 const app = document.getElementById("app");
@@ -1936,6 +1941,7 @@ async function renderApp() {
   state.token = state.token || "session";
   try {
     await ensureReady();
+    await loadSessionNames();
   } catch (error) {
     if (/401|403|Unauthorized/i.test(error.message)) {
       try { await api("/auth/logout", { method: "POST" }); } catch {}
@@ -2059,9 +2065,23 @@ function newSessionId() {
 }
 
 function sessionLabel(session, index) {
+  // 用户自定义的名字优先——存在网关侧，换浏览器登录也还在。
+  const custom = String((state.sessionNames || {})[session?.id] || "").trim();
+  if (custom) return custom;
   const raw = String(session?.name || "").trim();
   const looksLikeId = !raw || raw === session?.id || /^s-\d/.test(raw) || /^[0-9a-f-]{16,}$/i.test(raw);
   return looksLikeId ? `会话 ${index + 1}` : raw;
+}
+
+// 会话名存在网关侧（跨浏览器、跨机器都能看到），启动时拉一次。
+async function loadSessionNames() {
+  try {
+    const r = await api("/auth/session-names");
+    const names = r && r.names && typeof r.names === "object" ? r.names : {};
+    state.sessionNames = names;
+  } catch {
+    state.sessionNames = {};
+  }
 }
 
 const THINKING_LEVELS = [
@@ -2435,7 +2455,10 @@ function renderConversation() {
           <div class="session-item ${session.id === activeId ? "active" : ""}" data-session="${escapeHtml(session.id)}">
             <div class="name">${escapeHtml(sessionLabel(session, index))}</div>
             <div class="meta">${escapeHtml(formatTime(session.updated_at || session.created_at))}</div>
-            <button class="btn danger mini" data-delete-session="${escapeHtml(session.id)}">删除</button>
+            <div class="session-actions">
+              <button class="btn mini" data-rename-session="${escapeHtml(session.id)}">改名</button>
+              <button class="btn danger mini" data-delete-session="${escapeHtml(session.id)}">删除</button>
+            </div>
           </div>
         `).join("") || `<div class="empty">还没有历史会话</div>`}
       </div>
@@ -2479,6 +2502,7 @@ function renderConversation() {
   document.querySelectorAll(".session-item").forEach((item) => {
     item.onclick = async (event) => {
       if (event.target.closest("[data-delete-session]")) return;
+      if (event.target.closest("[data-rename-session]")) return;
       state.sessionId = item.dataset.session;
       state.sessionDrawerOpen = false;
       localStorage.setItem(SESSION_KEY, state.sessionId);
@@ -2488,6 +2512,23 @@ function renderConversation() {
       renderMessages();
       disconnect();
       connectChat();
+    };
+  });
+  document.querySelectorAll("[data-rename-session]").forEach((button) => {
+    button.onclick = async (event) => {
+      event.stopPropagation();
+      const id = button.dataset.renameSession;
+      const current = String((state.sessionNames || {})[id] || "");
+      const name = (prompt("给这个会话起个名字（留空恢复默认）", current) || "").trim();
+      if (name === current) return;
+      try {
+        await api("/auth/session-names", { method: "POST", body: { id, name } });
+        if (name) state.sessionNames[id] = name;
+        else delete state.sessionNames[id];
+        renderConversation();
+      } catch (error) {
+        alert(`改名失败：${error.message}`);
+      }
     };
   });
   document.querySelectorAll("[data-delete-session]").forEach((button) => {
@@ -4523,17 +4564,25 @@ async function renderAboutTab(box) {
   }
   state.updateInfo = info;
   await refreshUpdateBanner();
+  const sources = Array.isArray(info.sources) ? info.sources : [];
+  const currentSource = state.updateSource || (sources[0] && sources[0].id) || "";
   const statusText = info.state === "pending"
     ? `新版 ${escapeHtml(info.pending || info.remote || "")} 已下载并校验，等待重启生效`
     : info.hasUpdate
       ? `可更新到 ${escapeHtml(info.remote || "")}`
-      : info.available ? "当前已是最新版本" : "本版本未安装热更新组件";
+      : info.probed
+        ? "当前已是最新版本"
+        : info.available ? "点「检查更新」查看有没有新版" : "本版本未安装热更新组件";
   const actions = info.available && info.state !== "pending" && info.hasUpdate
     ? `<button class="btn primary" id="about-download">下载更新</button>`
     : "";
   const applying = info.available && info.state === "pending"
     ? `<button class="btn primary" id="about-apply">重启生效</button><button class="btn" id="about-cancel">取消更新</button>`
     : "";
+  // 更新源二选一：按钮直接切，不让客户去猜该填哪个 raw 地址。
+  const sourceButtons = sources.map((s) => `
+    <button class="btn${s.id === currentSource ? " primary" : ""}" data-update-source="${escapeHtml(s.id)}"
+      title="${escapeHtml(s.url)}">${escapeHtml(s.label)}</button>`).join("");
   box.innerHTML = `
     <div class="card">
       <div class="card-title">小满版本与更新</div>
@@ -4544,17 +4593,61 @@ async function renderAboutTab(box) {
         <div class="row"><span class="grow">更新状态</span><span class="tag">${escapeHtml(info.state || "idle")}</span></div>
         <div class="row"><span class="grow">说明</span><span>${escapeHtml(info.message || "-")}</span></div>
       </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+        <button class="btn" id="about-check">检查更新</button>
+      </div>
     </div>
     <div class="card">
-      <div class="card-title">更新地址</div>
-      <div class="muted">已内置 GitHub / Gitee 双更新源（从哪边装就更哪边），留空即使用内置；也可填自建 HTTP(S) 或本机绝对路径。下载阶段只校验并暂存，不会中断服务。</div>
-      <div class="field" style="margin-top:10px"><label for="about-update-url">更新源地址（留空用内置；GitHub / Gitee 二选一）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates 或 GitHub raw"></div>
+      <div class="card-title">更新源</div>
+      <div class="muted">选一个源去查有没有新版。默认不自动检查——检查要连源上拉文件清单，源慢的时候页面会一直转圈，所以改成你点了才查。</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">${sourceButtons}</div>
+      <div class="field" style="margin-top:10px"><label for="about-update-url">自定义更新源地址（留空用上面选中的）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
       <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
       <pre class="json" id="about-update-output" style="margin-top:10px">操作结果显示在这里</pre>
     </div>`;
   const setMsg = (text) => { const el = document.getElementById("about-update-msg"); if (el) el.textContent = text; };
   const setOutput = (text) => { const el = document.getElementById("about-update-output"); if (el) el.textContent = text; };
+  // 选中的源 id：优先用户点的按钮，其次 localStorage 记住的上次选择。
+  const sourceId = currentSource;
+  const sourceUrl = (sources.find((s) => s.id === sourceId) || {}).url || "";
+  // 自定义地址框预填当前源的地址，用户改了就是自定义源。
+  const urlInput = document.getElementById("about-update-url");
+  if (urlInput && !urlInput.value) urlInput.value = sourceUrl;
+  document.querySelectorAll("[data-update-source]").forEach((button) => {
+    button.onclick = () => {
+      const id = button.dataset.updateSource;
+      state.updateSource = id;
+      try { localStorage.setItem(UPDATE_SOURCE_KEY, id); } catch {}
+      const preset = (sources.find((s) => s.id === id) || {}).url || "";
+      const input = document.getElementById("about-update-url");
+      if (input) input.value = preset;
+      renderAboutTab(box);
+    };
+  });
+  const check = document.getElementById("about-check");
+  if (check) check.onclick = async () => {
+    check.disabled = true;
+    check.textContent = "检查中…";
+    setMsg("正在连源上查版本…慢源可能要等一会儿。");
+    setOutput("");
+    try {
+      // 探测会拉 21 个文件的清单（含大 bin），源慢时要给足超时；
+      // 这里不用网关默认的 30 秒，否则必然先超时。
+      const probe = await api(`/auth/update/status?probe=1&source=${encodeURIComponent(sourceId)}`, { timeoutMs: 300000 });
+      state.updateInfo = probe;
+      if (probe.probeError) setMsg(`检查完成，但源连接有问题：${probe.probeError}`);
+      else if (probe.hasUpdate) setMsg(`发现新版 ${probe.remote || ""}，点「下载更新」获取。`);
+      else setMsg("当前已是最新版本。");
+      setOutput(JSON.stringify(probe, null, 2));
+      await renderAboutTab(box);
+    } catch (error) {
+      setMsg(`检查失败：${error.message}`);
+      setOutput(error.message);
+      check.disabled = false;
+      check.textContent = "检查更新";
+    }
+  };
   const download = document.getElementById("about-download");
   if (download) download.onclick = async () => {
     download.disabled = true;

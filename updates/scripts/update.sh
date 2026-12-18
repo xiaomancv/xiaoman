@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # 小满热更新（两段式）：download 只下载校验并暂存，apply 才停服覆盖重启。
 # 前端「关于」页调用：下载 → 客户自己点重启 → 才执行 apply。
-# 用法：bash update.sh check | download [url] | apply | status | cancel | run-all [--force]
+# 用法：bash update.sh check | check-fast | download [url] | apply | status | cancel | run-all [--force]
 #   check    只检查有没有新版，输出 UPDATE_AVAILABLE <old> <new> / NO_UPDATE
+#            （会逐个探测 manifest 里 21 个文件，慢源上要几分钟）
+#   check-fast  只拉 VERSION 比版本号，几十秒出结果（「关于」页用这个）
 #   download [url]  下载新版、逐个 SHA256 校验、备份当前程序、暂存；不重启（url 可覆盖更新源）
 #   apply    用已暂存的新版停服覆盖重启；失败自动回滚
 #   status   输出当前版本与待应用版本（JSON，供网关读取）
@@ -344,6 +346,16 @@ case "$ACTION" in
       [ "$MISSING" -eq 0 ] && echo "FILES_AVAILABLE"
     fi
     ;;
+  check-fast)
+    # 只拉 VERSION 判有没有新版，不逐个探测 21 个文件。
+    # check 会去试每个文件（含 50MB/70MB 的 bin，还要走镜像池重试），
+    # 慢源上能拖到几分钟——「关于」页就一直转圈。这里只取一个小文件，
+    # 几十秒内必有结论；要逐文件确认用 check。
+    TMP="$(mktemp -d /tmp/xm-chkf.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
+    fetch VERSION "$TMP/VERSION" || die "拉取 VERSION 失败"
+    NEW_VER="$(tr -d '\r\n' < "$TMP/VERSION")"
+    if [ "$NEW_VER" = "$OLD_VER" ]; then echo "NO_UPDATE"; else echo "UPDATE_AVAILABLE $OLD_VER $NEW_VER"; fi
+    ;;
   download)
     TMP="$(mktemp -d /tmp/xm-dl.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
     fetch manifest.json "$TMP/manifest.json" || die "拉取 manifest 失败"
@@ -479,5 +491,5 @@ case "$ACTION" in
     bash "$0" download "${ARG_URL:-}" || die "下载阶段失败"
     bash "$0" apply || die "应用阶段失败"
     ;;
-  *) die "未知操作：$ACTION（check|download|apply|status|cancel|run-all）" ;;
+  *) die "未知操作：$ACTION（check|check-fast|download|apply|status|cancel|run-all）" ;;
 esac

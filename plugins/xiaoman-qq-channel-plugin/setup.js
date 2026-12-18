@@ -127,6 +127,9 @@ function credentialsOps(appId, appSecret, allowedOpenid) {
     ["agents.complex_agent.channels.append", `qq.default`],
     // 关掉 wasm 插件系统，避免旧 plugin.qq 与原生 qq.default 双开抢同一机器人。
     ["plugins.enabled", false],
+    // peer group 必须显式绑到渠道，否则内核不知道这份白名单归哪个渠道管——
+    // 表现是消息能收到却被判「未授权用户」直接丢弃（external_peers 写对了也一样）。
+    ["peer_groups.qq_default.channel", "qq.default"],
   ];
   if (openid) {
     // 用 append 而不是整表覆盖：保留机器上已有的其他 openid 白名单条目。

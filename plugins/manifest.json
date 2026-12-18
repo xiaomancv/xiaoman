@@ -5,13 +5,13 @@
     {
       "name": "xiaoman-qq-channel-plugin",
       "description": "QQ 机器人渠道：市场安装后扫码绑定即可收发消息（内核原生 QQ 通道，无需 wasm）",
-      "version": "0.2.0",
+      "version": "0.2.1",
       "files": [
         {
           "path": "setup.js",
           "url": "https://gitee.com/ikyz/xiaoman/raw/main/plugins/xiaoman-qq-channel-plugin/setup.js",
           "url_alt": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.js",
-          "sha256": "830ee003c2ef309558b6357361dac44435430016e42221de1e2c58b6ccb2c818"
+          "sha256": "521dc29183229e5d908b2621936632221a276d7e13143fcaec7e14be1b313ae0"
         },
         {
           "path": "setup.json",

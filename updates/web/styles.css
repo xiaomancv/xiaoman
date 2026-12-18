@@ -194,6 +194,12 @@ button { cursor: pointer; }
 .approval-countdown { color: var(--warn); font-size: 12px; margin-left: auto; }
 .approval-result { font-size: 12px; color: var(--ok); }
 .approval-result.deny { color: var(--danger); }
+.perm-badge { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: #eef2ff; border: 1px solid #c7d2fe; color: #4338ca; font-size: 11px; font-weight: 600; vertical-align: middle; }
+.approval-hint { font-size: 12px; color: var(--muted); margin: 0 0 8px; line-height: 1.5; }
+.perm-again { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.perm-again:hover { background: var(--accent); color: #fff; }
+.msg.perm_notice { align-self: stretch; max-width: 100%; background: #fff7ed; border-color: #fdba74; }
+.msg.perm_notice .msg-body { color: #9a3412; font-size: 13px; white-space: pre-wrap; }
 .msg.thinking { color: var(--muted); font-style: italic; }
 .thinking-dots::after { content: ""; animation: thinking-dots 1.4s steps(4, end) infinite; }
 @keyframes thinking-dots { 0% { content: ""; } 25% { content: "."; } 50% { content: ".."; } 75% { content: "..."; } }

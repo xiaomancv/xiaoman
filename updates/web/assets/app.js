@@ -1301,6 +1301,9 @@ const state = {
   thinkingLevel: "medium",
   riskProfile: "default",
   autonomyLevel: "supervised",
+  autoApprove: [],
+  allowedCommands: [],
+  alwaysAsk: [],
   contextOpen: false,
   contextUsed: loadSessionContextUsage(localStorage.getItem(SESSION_KEY) || ""),
   contextWindow: 0,
@@ -2079,6 +2082,9 @@ async function loadChatSettings() {
   state.thinkingLevel = THINKING_LEVELS.some(([value]) => value === thinkingLevel) ? thinkingLevel : "medium";
   state.riskProfile = String(chat.risk_profile || "default");
   state.autonomyLevel = AUTONOMY_LEVELS.some(([value]) => value === autonomyLevel) ? autonomyLevel : "supervised";
+  state.autoApprove = parseStrArray(chat.auto_approve);
+  state.allowedCommands = parseStrArray(chat.allowed_commands);
+  state.alwaysAsk = parseStrArray(chat.always_ask);
   // 打开页面就带上真实窗口，避免一直落在 32000 兜底
   const maxCtx = Number(chat.max_context_tokens || 0);
   if (maxCtx > 0) state.contextWindow = maxCtx;
@@ -2092,6 +2098,47 @@ async function writeChatSetting(path, value) {
     method: "POST",
     body: JSON.stringify({ path, value }),
   });
+}
+
+// 内核把 Vec<String> 读成 JSON 字符串或逗号串，写入接受 JSON 数组文本。
+function parseStrArray(value) {
+  if (Array.isArray(value)) return value.map(String).filter(Boolean);
+  const raw = String(value || "").trim();
+  if (!raw) return [];
+  if (raw.startsWith("[")) {
+    try {
+      const arr = JSON.parse(raw);
+      return Array.isArray(arr) ? arr.map(String).filter(Boolean) : [];
+    } catch { /* fall through */ }
+  }
+  return raw.split(",").map((s) => s.trim()).filter(Boolean);
+}
+
+function autonomyLabel(level) {
+  const hit = AUTONOMY_LEVELS.find(([value]) => value === (level || state.autonomyLevel));
+  return hit ? hit[1] : "监督";
+}
+
+// 始终允许：除本会话 session_allowlist 外，写回 risk_profile.auto_approve，重启不丢。
+async function persistAlwaysAllow(tool) {
+  const name = String(tool || "").trim();
+  if (!name) return;
+  const list = parseStrArray(state.autoApprove);
+  if (list.includes(name)) return;
+  list.push(name);
+  await writeChatSetting(`risk_profiles.${state.riskProfile}.auto_approve`, JSON.stringify(list));
+  state.autoApprove = list;
+}
+
+// 把命令主词加进白名单——审批通过仍可能被策略拦，白名单才是硬边界。
+async function persistAllowCommand(command) {
+  const base = String(command || "").trim().split(/\s+/)[0] || "";
+  if (!base || base.includes(";") || base.includes("|") || base.includes("`")) return;
+  const list = parseStrArray(state.allowedCommands);
+  if (list.includes(base) || list.includes("*")) return;
+  list.push(base);
+  await writeChatSetting(`risk_profiles.${state.riskProfile}.allowed_commands`, JSON.stringify(list));
+  state.allowedCommands = list;
 }
 
 // 按模型名猜原生上下文上限；认不出就返回 0，绝不编造
@@ -2428,8 +2475,23 @@ function renderConversation() {
   document.getElementById("autonomy-select").onchange = async (event) => {
     const value = event.target.value;
     try {
-      await writeChatSetting(`risk_profiles.${state.riskProfile}.level`, value);
+      // 写之前重读一次 risk_profile，避免启动时缓存的 default 和当前 agent 不一致
+      const fresh = await api(`/auth/models/status?agent=${encodeURIComponent(state.agent)}`).catch(() => null);
+      const rp = String(fresh?.chat?.risk_profile || state.riskProfile || "default");
+      state.riskProfile = rp;
+      if (fresh?.chat) {
+        state.autoApprove = parseStrArray(fresh.chat.auto_approve);
+        state.allowedCommands = parseStrArray(fresh.chat.allowed_commands);
+      }
+      await writeChatSetting(`risk_profiles.${rp}.level`, value);
       state.autonomyLevel = value;
+      const label = autonomyLabel(value);
+      const tips = {
+        readonly: "只读档：不执行写操作与命令。",
+        supervised: "监督档：命令需审批，且只跑允许清单内的。",
+        full: "全权限：免审批，但仍受命令白名单约束。",
+      };
+      appendMessage("system", `权限已切换为「${label}」。${tips[value] || ""}`);
     } catch (error) {
       appendMessage("system", `权限切换失败：${error.message}`);
       event.target.value = state.autonomyLevel;
@@ -2620,6 +2682,131 @@ function bindMessageActions(root) {
       resolveApproval(Number(messageIndex), decision);
     };
   });
+  root.querySelectorAll("[data-perm-req]").forEach((button) => {
+    button.onclick = () => {
+      const message = state.messages[Number(button.dataset.permReq)] || {};
+      openPermissionRequest({
+        tool: message.tool || "",
+        summary: message.arguments_summary || message.command || "",
+        reason: message.resolved || message.reason || "deny",
+      });
+    };
+  });
+  root.querySelectorAll("[data-perm-act]").forEach((button) => {
+    button.onclick = () => runPermissionAction(button.dataset.permAct, button.dataset.permTool || "", button.dataset.permArg || "");
+  });
+}
+
+// ── 申请权限 ──────────────────────────────────────────────
+// 拒绝/超时/策略拦截后的统一入口：提权、加白、始终允许，都写回当前 risk_profile。
+function showPermNotice({ reason, tool, summary }) {
+  const toolKey = String(tool || "").toLowerCase();
+  const toolName = APPROVAL_TOOL_NAMES[toolKey] || tool || "该操作";
+  const described = describeApprovalArgs(toolKey, summary);
+  const policyCmd = String(summary || "").match(/security policy:\s*(.+)$/i)?.[1]?.trim() || "";
+  const cmdLine = policyCmd
+    || described.lines.find((line) => /命令/.test(line))?.replace(/^要运行的命令：/, "")
+    || (typeof summary === "string" && summary.length < 200 ? summary.trim() : "");
+  const reasonText = reason === "deny"
+    ? "你拒绝了这次审批。"
+    : reason === "timeout"
+      ? "审批超时，内核已自动拒绝。"
+      : reason === "stale"
+        ? "连接中断，审批请求已失效。"
+        : reason === "policy"
+          ? "命令不在允许清单内，策略拦截（审批通过也拦）。"
+          : "这次调用没有执行。";
+  // 同一工具+同一原因的 notice 不重复堆（tool_result 可能在 done 前后各来一次语义重叠）。
+  const dup = state.messages.some((m) =>
+    m.role === "perm_notice" && m.reason === reason && m.tool === (toolKey || tool || "")
+    && Date.now() - (m.at || 0) < 8000);
+  if (dup) return -1;
+  const index = state.messages.length;
+  state.messages.push({
+    role: "perm_notice",
+    content: `${reasonText}${toolName ? `（${toolName}）` : ""}${cmdLine ? `\n${cmdLine}` : ""}`,
+    tool: toolKey || tool || "",
+    arguments_summary: String(summary || cmdLine || ""),
+    command: cmdLine,
+    reason,
+    at: Date.now(),
+  });
+  renderMessages();
+  return index;
+}
+
+function openPermissionRequest({ tool, summary, reason }) {
+  document.getElementById("perm-req-overlay")?.remove();
+  const toolKey = String(tool || "").toLowerCase();
+  const toolName = APPROVAL_TOOL_NAMES[toolKey] || tool || "工具";
+  const described = describeApprovalArgs(toolKey, summary);
+  const policyCmd = String(summary || "").match(/security policy:\s*(.+)$/i)?.[1]?.trim() || "";
+  const cmdRaw = policyCmd
+    || described.lines.find((line) => line.includes("："))?.split("：").slice(1).join("：")
+    || (toolKey === "shell" || toolKey === "bash" || toolKey === "exec" ? String(summary || "").trim().slice(0, 200) : "");
+  const overlay = document.createElement("div");
+  overlay.id = "perm-req-overlay";
+  overlay.className = "msg-full-overlay";
+  overlay.innerHTML = `
+    <div class="msg-full perm-req-panel" style="max-width:420px">
+      <div class="msg-full-head"><span>申请权限</span>
+        <div class="msg-full-head-actions"><button class="btn" id="perm-req-close">关闭</button></div>
+      </div>
+      <div class="msg-full-body">
+        <p>当前档位：<b>${escapeHtml(autonomyLabel())}</b>（${escapeHtml(state.riskProfile)}）</p>
+        <p>目标：${escapeHtml(toolName)}</p>
+        ${cmdRaw ? `<pre class="approval-summary">${escapeHtml(cmdRaw)}</pre>` : ""}
+        <p class="approval-hint">全权限只免审批，命令白名单仍然生效。被策略拦时用「加入允许清单」。</p>
+        <div class="approval-actions" style="flex-direction:column;align-items:stretch">
+          <button class="approval-btn primary" data-perm-act="always" data-perm-tool="${escapeHtml(toolKey || tool || "")}">始终允许该工具（写入配置）</button>
+          ${toolKey === "shell" || toolKey === "bash" || toolKey === "exec"
+            ? `<button class="approval-btn" data-perm-act="allow-cmd" data-perm-arg="${escapeHtml(cmdRaw)}">把该命令加入允许清单</button>` : ""}
+          <button class="approval-btn" data-perm-act="full">切换到全权限档</button>
+          <button class="approval-btn" data-perm-act="focus-level">打开权限档位下拉</button>
+        </div>
+      </div>
+    </div>`;
+  document.body.appendChild(overlay);
+  overlay.querySelector("#perm-req-close").onclick = () => overlay.remove();
+  overlay.onclick = (event) => { if (event.target === overlay) overlay.remove(); };
+  bindMessageActions(overlay);
+}
+
+async function runPermissionAction(action, tool, arg) {
+  try {
+    if (action === "always") {
+      await persistAlwaysAllow(tool);
+      document.getElementById("perm-req-overlay")?.remove();
+      appendMessage("system", `已将「${APPROVAL_TOOL_NAMES[String(tool).toLowerCase()] || tool}」写入始终允许。`);
+      return;
+    }
+    if (action === "allow-cmd") {
+      await persistAllowCommand(arg);
+      document.getElementById("perm-req-overlay")?.remove();
+      appendMessage("system", `已把命令主词加入允许清单：${parseStrArray(state.allowedCommands).slice(-3).join("、")}。`);
+      return;
+    }
+    if (action === "full") {
+      await writeChatSetting(`risk_profiles.${state.riskProfile}.level`, "full");
+      state.autonomyLevel = "full";
+      const sel = document.getElementById("autonomy-select");
+      if (sel) sel.value = "full";
+      document.getElementById("perm-req-overlay")?.remove();
+      appendMessage("system", "权限已切换为「全权限」。免审批，但白名单仍约束可执行命令。");
+      return;
+    }
+    if (action === "focus-level") {
+      document.getElementById("perm-req-overlay")?.remove();
+      const sel = document.getElementById("autonomy-select");
+      if (sel) {
+        sel.scrollIntoView({ block: "center", behavior: "smooth" });
+        sel.focus();
+      }
+      return;
+    }
+  } catch (error) {
+    appendMessage("system", `申请权限失败：${error.message || error}`);
+  }
 }
 
 // 内核在 supervised/只读档下遇到需要审批的工具调用会发 approval_request，
@@ -2705,10 +2892,26 @@ function resolveApproval(index, decision) {
   message.resolved = decision;
   if (state.pendingApproval === index) state.pendingApproval = null;
   if (state.approvalTimer) { clearInterval(state.approvalTimer); state.approvalTimer = null; }
+  // 始终允许要落盘，否则 reload/重启后 session_allowlist 清空又要问一遍。
+  if (decision === "always" && message.tool) {
+    persistAlwaysAllow(message.tool).then(() => {
+      appendMessage("system", `已把「${APPROVAL_TOOL_NAMES[(message.tool || "").toLowerCase()] || message.tool}」加入始终允许，重启后仍生效。`);
+    }).catch((error) => {
+      appendMessage("system", `始终允许已记在本会话，但写入配置失败：${error.message || error}`);
+    });
+  }
   // 无论允许还是拒绝，内核都要接着生成一段回复；把「思考中」接回来，
   // 别让人以为点完按钮就没下文了。
   if (state.busy) setThinking(true);
   renderMessages();
+  // 拒绝/超时后给「申请权限」入口，不用自己翻设置。
+  if (decision === "deny" || decision === "timeout" || decision === "stale") {
+    queueMicrotask(() => showPermNotice({
+      reason: decision === "deny" ? "deny" : decision,
+      tool: message.tool,
+      summary: message.arguments_summary || "",
+    }));
+  }
 }
 
 function openFullView(index) {
@@ -2819,6 +3022,8 @@ function renderApprovalCard(message, index) {
     const left = Math.max(0, Math.round(message.timeoutSecs - (Date.now() - message.receivedAt) / 1000));
     countdown = `<span class="approval-countdown" data-approval-timer="${index}">${left} 秒后自动拒绝</span>`;
   }
+  const levelTag = `<span class="perm-badge" title="当前权限档位">${escapeHtml(autonomyLabel())}</span>`;
+  const needPerm = !live && ["deny", "timeout", "stale"].includes(resolved);
   const buttons = live
     ? `<div class="approval-actions">
         <button class="approval-btn primary" data-approval="${index}:approve">允许一次</button>
@@ -2826,17 +3031,23 @@ function renderApprovalCard(message, index) {
         <button class="approval-btn danger" data-approval="${index}:deny">拒绝</button>
         ${countdown}
       </div>`
-    : `<div class="approval-result ${resolved === "deny" || resolved === "timeout" ? "deny" : "ok"}">${escapeHtml(APPROVAL_LABELS[resolved] || "")}</div>`;
+    : `<div class="approval-result ${resolved === "deny" || resolved === "timeout" ? "deny" : "ok"}">${escapeHtml(APPROVAL_LABELS[resolved] || "")}
+        ${needPerm ? `<button class="approval-btn perm-again" data-perm-req="${index}">申请权限</button>` : ""}
+      </div>`;
   const summaryBlock = described.lines.length
     ? `<pre class="approval-summary">${escapeHtml(described.lines.join("\n"))}</pre>`
     : described.title
       ? `<pre class="approval-summary">${escapeHtml(described.title)}</pre>`
       : "";
+  const allowHint = live && toolKey === "shell"
+    ? `<div class="approval-hint">当前档位 ${escapeHtml(autonomyLabel())}；即使允许，命令也必须在允许清单内（现 ${state.allowedCommands.length || 0} 条）。</div>`
+    : "";
   return `
     <div class="msg approval${live ? " live" : " settled"}">
-      <div class="role">需要你确认</div>
+      <div class="role">需要你确认 ${levelTag}</div>
       <div class="approval-head">小满想<b>${escapeHtml(toolName)}</b></div>
       ${summaryBlock}
+      ${allowHint}
       ${buttons}
     </div>`;
 }
@@ -2854,6 +3065,15 @@ function renderMessages() {
   if (!box) return;
   const items = state.messages.map((message, index) => {
     if (message.role === "approval") return renderApprovalCard(message, index);
+    if (message.role === "perm_notice") {
+      return `
+    <div class="msg perm_notice">
+      <div class="msg-body">${escapeHtml(message.content || "")}</div>
+      <div class="msg-actions">
+        <button class="msg-act perm-again" data-perm-req="${index}">申请权限</button>
+      </div>
+    </div>`;
+    }
     const typing = state.typing && state.typing.index === index;
     const content = typing ? message.content.slice(0, state.typing.shown) : displayContent(message);
     return `
@@ -3150,6 +3370,17 @@ function connectChat(options = {}) {
       return;
     } else if (type === "approval_request") {
       showApprovalRequest(data);
+    } else if (type === "tool_result") {
+      // 策略硬拦 / 拒绝的结果只在 tool_result 里；气泡层会 strip 掉这些行，
+      // 不在这里接线用户就只看到「没反应」。
+      const output = String(data.output || "");
+      const toolName = String(data.name || "shell");
+      if (/not allowed by security policy/i.test(output)) {
+        showPermNotice({ reason: "policy", tool: toolName, summary: output });
+      } else if (/requires explicit approval|no operator decision/i.test(output)) {
+        showPermNotice({ reason: "timeout", tool: toolName, summary: output });
+      }
+      // Denied by user 已在 resolveApproval 弹过 notice，这里不重复。
     } else if (type === "error") {
       appendMessage("system", data.message || data.reason || JSON.stringify(data));
     } else if (data.content) {

@@ -1731,6 +1731,9 @@ const CHAT_SETTING_PATHS = [
   /^agents\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+$/,
   /^runtime_profiles\.[A-Za-z0-9_]+\.thinking\.default_level$/,
   /^risk_profiles\.[A-Za-z0-9_]+\.level$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.auto_approve$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.always_ask$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.allowed_commands$/,
 ];
 
 // 概览页要显示「当前 agent 实际配置的模型」。内核 /api/status 的 model 字段只是
@@ -2088,7 +2091,17 @@ async function handleChatSetting(req, res) {
   try {
     const body = await readJson(req);
     const path = String(body.path || "");
-    const value = String(body.value ?? "");
+    // Vec<String> 字段（auto_approve/allowed_commands/…）内核只收真 JSON 数组。
+    // 前端发的是 JSON 数组文本串，直接 String() 会变成 "a,b,c" 被 value_type_mismatch 拒掉。
+    let value = body.value;
+    if (typeof value === "string") {
+      const t = value.trim();
+      if (t.startsWith("[") || t.startsWith("{")) {
+        try { value = JSON.parse(t); } catch { /* 保留原字符串 */ }
+      }
+    } else if (value === undefined || value === null) {
+      value = "";
+    }
     if (!CHAT_SETTING_PATHS.some((re) => re.test(path))) return sendJson(res, 400, { error: "不支持的设置项" });
     const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
     if (put.status < 200 || put.status >= 300) return sendJson(res, put.status, put.data || { error: "写入失败" });
@@ -2170,6 +2183,11 @@ async function handleModelsApi(req, res, action) {
         risk_profile: riskProfile,
         autonomy_level: pickList(riskList.data, `risk_profiles.${riskProfile}.level`),
         autonomy_agent: pickList(agentResult.data, `agents.${agentName}.autonomy`),
+        auto_approve: pickList(riskList.data, `risk_profiles.${riskProfile}.auto_approve`),
+        always_ask: pickList(riskList.data, `risk_profiles.${riskProfile}.always_ask`),
+        allowed_commands: pickList(riskList.data, `risk_profiles.${riskProfile}.allowed_commands`),
+        require_approval_for_medium_risk: pickList(riskList.data, `risk_profiles.${riskProfile}.require_approval_for_medium_risk`),
+        block_high_risk_commands: pickList(riskList.data, `risk_profiles.${riskProfile}.block_high_risk_commands`),
         max_context_tokens: Number.isFinite(maxCtx) && maxCtx > 0 ? maxCtx : null,
         model: currentModel,
       };

@@ -188,7 +188,9 @@ fetch() {
   for entry in "${cands[@]}"; do
     prefix="${entry%%|*}"; plain="${entry#*|}"
     if [ "$filter_test" = 1 ]; then
-      code="$(curl -sS --range 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 60 "$plain" 2>/dev/null || true)"
+      # 必须带 -L：Gitee raw 会 302 重定向到带签名的 raw.giteeusercontent.com 地址，
+      # 不跟随重定向拿到的是 302，会被误判成「文件不存在」。
+      code="$(curl -sSL --range 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 60 "$plain" 2>/dev/null || true)"
       case "$code" in 200|206) return 0;; esac
     elif fetch_url "$plain" "$dst"; then
       return 0

@@ -1,8 +1,8 @@
 {
-  "version": "20261218.15",
-  "generated": "2026-12-18T16:47:50Z",
+  "version": "20261218.16",
+  "generated": "2026-12-18T17:46:51Z",
   "files": [
-    {"path":"VERSION","sha256":"8129ac69984a63882a54aed0943dc6cb9115870d23a8c1f4e5a856e7cefad3a7","size":12},
+    {"path":"VERSION","sha256":"1aaf40b249b5b151930a8298feb51353e2e3ead320bf3919d171ab4b25d094bd","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
     {"path":"gateway/auth-gateway.js","sha256":"61019f993516290d975df3c65e2e05106b2ed497b4fd56442db15859084c57b9","size":206722},
     {"path":"scripts/backup.sh","sha256":"2e63811b668f4072887e84b430ead53efc73071bec25973e7cd7508f5cdfdfdc","size":9406},
@@ -11,7 +11,7 @@
     {"path":"scripts/make-manifest.sh","sha256":"9df10a29ae75d2ac5c74b9403589ecd4764c44bd20455da555e2634f42649f20","size":6510},
     {"path":"scripts/restart-kernel.sh","sha256":"7bf43639efe3129306b9d516ae31391d6bd5572816d30a81dea07d102c4314aa","size":4616},
     {"path":"scripts/stream_proxy.py","sha256":"5e8a6e2ad2c185ec4ae17f9a8c6f7b04524a8d1f6c2613c44124a85220b32f17","size":7547},
-    {"path":"scripts/update.sh","sha256":"8b826f02a06177de69cf1e03c0b9dcca4762157150f2f371264c96e5653b1835","size":23624},
+    {"path":"scripts/update.sh","sha256":"b03b20e4522a01537762bff64d305537b9e502b096a4f40ba464f8c8ddd596cc","size":23811},
     {"path":"scripts/xiaoman-doctor.sh","sha256":"a0ad09f2d9dc8ce70fe9755721954e592b4b6da8fd13d6a7e3328753b8c4d739","size":11244},
     {"path":"web/_app/assets/app.js","sha256":"186d676aadea4f9d94a00b08c2da16a5421d6820a105b5a5ab297c637f2b6556","size":241183},
     {"path":"web/_app/assets/styles.css","sha256":"eba81fba3fc5b5d12fb2a86e4fc5b39d2479ebf500e4350a21714d85ce5b5c0b","size":28877},

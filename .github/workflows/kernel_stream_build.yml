@@ -62,7 +62,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: zeroclaw-labs/zeroclaw
-          ref: 6c78ba59bce6a3d5079cf0c0310488770e264ad4
+          # 3dfe4a2：老 arm64 内核的来源 commit，比之前的 6c78ba59 新 536 个提交，
+          # 版本号 0.9.1（6c78ba59 只有 0.9.0）。这 536 个提交里有 DingTalk
+          # WebSocket 心跳修复、SHA256SUMS 查找修复等实际修复。
+          # 已验证：两个补丁在这个 commit 上能干净应用，ci profile 仍在，
+          # dist-broad 仍然展开 channels-full（含 channel-qq）。
+          ref: 3dfe4a2932fcca1ba14b29137ecfdab5639ba048
           path: kernel
 
       - name: Checkout build assets
@@ -200,7 +205,12 @@ jobs:
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           repository: zeroclaw-labs/zeroclaw
-          ref: 6c78ba59bce6a3d5079cf0c0310488770e264ad4
+          # 3dfe4a2：老 arm64 内核的来源 commit，比之前的 6c78ba59 新 536 个提交，
+          # 版本号 0.9.1（6c78ba59 只有 0.9.0）。这 536 个提交里有 DingTalk
+          # WebSocket 心跳修复、SHA256SUMS 查找修复等实际修复。
+          # 已验证：两个补丁在这个 commit 上能干净应用，ci profile 仍在，
+          # dist-broad 仍然展开 channels-full（含 channel-qq）。
+          ref: 3dfe4a2932fcca1ba14b29137ecfdab5639ba048
           path: kernel
 
       - name: Checkout build assets

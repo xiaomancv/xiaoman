@@ -333,6 +333,14 @@ case "$ACTION" in
       mkdir -p "$APP_DIR/$(dirname "$rel")"
       cp -f "$STAGE/$rel" "$APP_DIR/$rel"
     done
+    # 流式代理放在 DATA_ROOT（不在 APP_DIR），热更时要单独同步并重启，否则客户拿到的还是旧版代理
+    if [ -f "$STAGE/scripts/stream_proxy.py" ]; then
+      cp -f "$STAGE/scripts/stream_proxy.py" "$DATA_ROOT/stream_proxy.py"
+      chmod 755 "$DATA_ROOT/stream_proxy.py"
+      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q xiaoman-stream-proxy; then
+        systemctl restart xiaoman-stream-proxy >/dev/null 2>&1 || true
+      fi
+    fi
     start_service
     if health_ok; then
       rm -rf "$STAGE"

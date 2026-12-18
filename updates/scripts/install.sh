@@ -13,6 +13,8 @@ ZC_HOME="${XIAOMAN_ZC_HOME:-$DATA_ROOT/.zeroclaw}"
 ZC_PORT_BASE="${ZEROCLAW_PORT:-42617}"
 GW_PORT_BASE="${AUTH_GATEWAY_PORT:-42717}"
 MAGPIE_PORT_BASE="${MAGPIE_PORT:-4430}"
+SP_PORT_BASE="${STREAM_PROXY_PORT:-9801}"
+SP_UPSTREAM="${PROXY_UPSTREAM:-https://openminds.one}"
 BIND_HOST="${XIAOMAN_BIND_HOST:-0.0.0.0}"
 SERVICE_USER="${XIAOMAN_USER:-root}"
 AUTO_START="${XIAOMAN_AUTOSTART:-1}"
@@ -138,7 +140,8 @@ USED=""
 ZC_PORT="$(pick_port "$ZC_PORT_BASE" "$USED")"; USED="$USED $ZC_PORT"
 MAGPIE_PORT="$(pick_port "$MAGPIE_PORT_BASE" "$USED")"; USED="$USED $MAGPIE_PORT"
 GW_PORT="$(pick_port "$GW_PORT_BASE" "$USED")"; USED="$USED $GW_PORT"
-log "端口分配：内核=$ZC_PORT magpie=$MAGPIE_PORT 网关=$GW_PORT"
+SP_PORT="$(pick_port "$SP_PORT_BASE" "$USED")"; USED="$USED $SP_PORT"
+log "端口分配：内核=$ZC_PORT magpie=$MAGPIE_PORT 网关=$GW_PORT 流式代理=$SP_PORT"
 
 if [ ! -s "$DATA_ROOT/.env" ]; then
   MAGPIE_KEY="$(openssl rand -hex 24 2>/dev/null || tr -dc 'a-f0-9' </dev/urandom | head -c 48)"
@@ -151,11 +154,17 @@ export MAGPIE_PORT="$MAGPIE_PORT"
 export AUTH_GATEWAY_PORT="$GW_PORT"
 export XIAOMAN_BIND_HOST="$BIND_HOST"
 export MAGPIE_WEB_KEY="$MAGPIE_KEY"
+export STREAM_PROXY_PORT="$SP_PORT"
 export HOME="$DATA_ROOT"
 EOF
   chmod 600 "$DATA_ROOT/.env"
 else
   log "已保留现有 .env（端口/密钥不覆盖）"
+  # 旧版本安装的机器没有 STREAM_PROXY_PORT，补上（不改其他端口）
+  if ! grep -q '^export STREAM_PROXY_PORT=' "$DATA_ROOT/.env"; then
+    printf 'export STREAM_PROXY_PORT="%s"\n' "$SP_PORT" >> "$DATA_ROOT/.env"
+    log "已补写 STREAM_PROXY_PORT=$SP_PORT"
+  fi
 fi
 
 # ---------- 3. 程序目录（固定位置，热更新只动这里） ----------
@@ -172,6 +181,13 @@ cp -a "$SOURCE_DIR"/scripts/. "$APP_DIR"/scripts/
 cp -f "$SOURCE_DIR/config.toml.example" "$APP_DIR"/ 2>/dev/null || true
 [ -f "$SOURCE_DIR/VERSION" ] && cp -f "$SOURCE_DIR/VERSION" "$APP_DIR"/
 touch "$APP_DIR/.xiaoman-installed"
+
+# 流式代理：只收流式的上游（openminds 类）必需。放到 DATA_ROOT 而非 APP_DIR，
+# 因为热更新会整体替换 APP_DIR，放在里面会被覆盖掉。
+if [ -f "$SOURCE_DIR/scripts/stream_proxy.py" ]; then
+  cp -f "$SOURCE_DIR/scripts/stream_proxy.py" "$DATA_ROOT/stream_proxy.py"
+  chmod 755 "$DATA_ROOT/stream_proxy.py"
+fi
 
 # 更新源配置（客户可改；默认随包里的 UPDATE_URL 决定，从哪边装就写哪边）
 if [ ! -s "$DATA_ROOT/update.conf" ]; then
@@ -217,11 +233,11 @@ cd "\$APP"
 # 的命令行里只要出现同样的字符串，就会匹配到自己，把自己 kill 掉。
 _proc_matches() {
   local pid="\$1" needle="\$2" first
-  first="\$(tr '\\\\0' '\\\\n' < "/proc/\$pid/cmdline" 2>/dev/null | head -1)"
+  first="\$(tr '\\0' '\\n' < "/proc/\$pid/cmdline" 2>/dev/null | head -1)"
   case "\$first" in
     bash|sh|dash|zsh|ash|setsid|nohup|env|timeout|"") return 1;;
   esac
-  tr '\\\\0' ' ' < "/proc/\$pid/cmdline" 2>/dev/null | grep -qF -- "\$needle"
+  tr '\\0' ' ' < "/proc/\$pid/cmdline" 2>/dev/null | grep -qF -- "\$needle"
 }
 
 capture_pid() {
@@ -265,6 +281,61 @@ cat > /usr/local/bin/xiaoman-update <<EOF
 exec bash "$APP_DIR/scripts/update.sh" "\$@"
 EOF
 chmod +x /usr/local/bin/xiaoman-update
+
+# ---------- 5b. 安装后自检脚本 ----------
+# 客户独自装完最常见的问题：进程没起、端口没监听、pid 文件错位、模型密钥没填。
+# 给一条命令让客户自己判断装好没有，不用回头找开发者。
+if [ -f "$APP_DIR/scripts/xiaoman-doctor.sh" ]; then
+  chmod +x "$APP_DIR/scripts/xiaoman-doctor.sh" 2>/dev/null || true
+  cat > /usr/local/bin/xiaoman-doctor <<EOF
+#!/usr/bin/env bash
+exec bash "$APP_DIR/scripts/xiaoman-doctor.sh" "\$@"
+EOF
+  chmod +x /usr/local/bin/xiaoman-doctor
+fi
+
+# ---------- 5c. 流式代理 systemd 单元（默认不启用） ----------
+# 只收流式的上游（openminds 类）需要它；用官方 OpenAI/DeepSeek 兼容接口的客户用不上，
+# 装了也只占一个空闲端口，所以单元装好但默认 disabled，客户填了这类上游再 enable。
+if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ] && [ -f "$DATA_ROOT/stream_proxy.py" ]; then
+  # 记录重装前的启用/运行状态：重装不能把客户正在用的代理停掉，
+  # 但全新安装（之前没这服务）就该保持未启用。
+  SP_WAS_ENABLED=0; SP_WAS_ACTIVE=0
+  if systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman-stream-proxy.service'; then
+    systemctl is-enabled --quiet xiaoman-stream-proxy 2>/dev/null && SP_WAS_ENABLED=1
+    systemctl is-active --quiet xiaoman-stream-proxy 2>/dev/null && SP_WAS_ACTIVE=1
+  fi
+  PY_BIN="$(command -v python3 || echo /usr/bin/python3)"
+  cat > /etc/systemd/system/xiaoman-stream-proxy.service <<EOF
+[Unit]
+Description=XiaoMan Stream Proxy (openminds 类上游需要)
+After=network-online.target
+[Service]
+Type=simple
+User=$SERVICE_USER
+Environment=PROXY_PORT=$SP_PORT
+Environment=PROXY_UPSTREAM=$SP_UPSTREAM
+WorkingDirectory=$DATA_ROOT
+ExecStart=$PY_BIN $DATA_ROOT/stream_proxy.py
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload >/dev/null 2>&1 || true
+  if [ "$SP_WAS_ACTIVE" = "1" ]; then
+    # 之前在跑：单元路径变了要重启才生效，启用状态保持不变
+    systemctl restart xiaoman-stream-proxy >/dev/null 2>&1 || true
+    [ "$SP_WAS_ENABLED" = "1" ] && systemctl enable xiaoman-stream-proxy >/dev/null 2>&1 || true
+    log "xiaoman-stream-proxy.service 沿用之前的启用状态，已重启加载新配置"
+  else
+    # 全新安装或之前没在跑：只注册不启动，客户填了 openminds 类上游再 enable
+    systemctl disable xiaoman-stream-proxy >/dev/null 2>&1 || true
+    log "已注册 xiaoman-stream-proxy.service（默认未启用；填 openminds 类上游后执行 systemctl enable --now xiaoman-stream-proxy）"
+  fi
+fi
 
 # ---------- 6. 开机自启 ----------
 if [ "$AUTO_START" = "1" ]; then
@@ -312,5 +383,6 @@ else
   log "一次性配对码：在服务器执行 cd $APP_DIR && HOME=$HOME ./bin/zeroclaw gateway get-paircode --new 获取"
 fi
 log "模型 API 在「设置 → 模型」里自己填（DeepSeek 等 OpenAI 兼容）。"
+log "装完自检：xiaoman-doctor"
 log "热更新：bash $APP_DIR/scripts/update.sh  或  xiaoman-update"
 log "数据与日志：$DATA_ROOT"

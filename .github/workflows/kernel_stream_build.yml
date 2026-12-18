@@ -6,14 +6,17 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  # 必须 write：内核产物要发成 Release 资产。
+  # 之前写的是 read，发布步骤报 HTTP 403 Resource not accessible by integration。
+  contents: write
 
 jobs:
   build:
     name: Build musl
-    # 提交信息里写 skip-x86 就跳过本 job：内核重编要半小时，
+    # 提交信息里单独一行写 [ci-skip-x86] 就跳过本 job：内核重编要半小时，
     # 只改 manifest 时没必要把 x86 重编一遍。
-    if: ${{ !contains(github.event.head_commit.message || '', 'skip-x86') }}
+    # 匹配要求标记前有换行，即它必须独占一行；正文里提到这个标记不会误跳。
+    if: ${{ !contains(github.event.head_commit.message || '', '\n[ci-skip-x86]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -121,8 +124,8 @@ jobs:
   # 产物发到 multiarch-assets Release 的固定 URL 名（客户端按固定 URL 下载）。
   build-arm64:
     name: Build musl arm64
-    # 同上：提交信息里写 skip-arm64 就跳过本 job。
-    if: ${{ !contains(github.event.head_commit.message || '', 'skip-arm64') }}
+    # 同上：提交信息里单独一行写 [ci-skip-arm64] 就跳过本 job。
+    if: ${{ !contains(github.event.head_commit.message || '', '\n[ci-skip-arm64]') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -196,20 +199,28 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-      # 挂到 multiarch-assets 这个固定 Release 上：install.sh 与 manifest 的 arm64
-      # 内核 URL 都指向 releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl。
-      # 用 --clobber 覆盖同名资产，URL 不变，客户不用改配置就能拿到带 QQ 的新内核。
+      # 发到带 run 号的独立 Release，URL 由 manifest/install.sh 指向。
+      # 不用 --clobber 覆盖 multiarch-assets-20261218 的同名资产：覆盖后，
+      # 还在用旧 manifest（sha=829352b5...）的机器会立刻校验失败，装不上内核。
+      # 发新 tag 再让 manifest 指过来，老版本照常可用。
       - name: Publish arm64 kernel asset
         if: github.ref == 'refs/heads/build/native-stream-kernel'
         working-directory: kernel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: multiarch-assets-20261218
+          RELEASE_TAG: arm64-kernel-${{ github.run_number }}
         run: |
           set -euo pipefail
-          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 || {
-            echo "::error::Release ${RELEASE_TAG} 不存在，先手工建好"; exit 1;
-          }
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${RELEASE_TAG}" \
+            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${{ github.sha }}" \
+              --title "${RELEASE_TAG}" \
+              --notes "小满 native stream 内核（aarch64-unknown-linux-musl，带 QQ 通道）"
+          fi
           gh release upload "${RELEASE_TAG}" ../zeroclaw-aarch64-musl --repo "${GITHUB_REPOSITORY}" --clobber
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \
             --jq '"arm64 内核已发布: " + .url'

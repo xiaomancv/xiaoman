@@ -23,9 +23,12 @@ die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 [ -f "$CONF" ] && source "$CONF" || true
 # 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）。
 # 用 ${VAR-default} 而非 :-：显式设成空串表示强制直连，不能回退到默认镜像（镜像缓存旧 manifest 的坑）。
-XM_MIRRORS="${XIAOMAN_MIRRORS-https://ghfast.top/ https://gh-proxy.com/}"
+# 镜像时不时抽风，所以池子里放多个，下载前测速重排、下载中慢速自动换下一个。
+XM_MIRRORS="${XIAOMAN_MIRRORS-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://ghfast.top/}"
 # 本轮已确认不通的镜像前缀（空格分隔），避免每个文件都白等一次超时
 XM_MIRROR_DEAD=""
+# 测速后的候选顺序（含 direct）。空值表示沿用 XM_MIRRORS 原序。
+XM_CANDS=""
 [ -d "$APP_DIR" ] || die "程序目录不存在：$APP_DIR"
 command -v sha256sum >/dev/null || die "缺少 sha256sum"
 command -v node >/dev/null || die "缺少 node（网关已依赖）"
@@ -45,11 +48,103 @@ fetch_url() {
   if [[ "$u" =~ ^https?:// ]]; then
     # 停滞检测：连上但不传数据时（raw.githubusercontent 偶发卡死）20 秒无 1KB/s 就放弃，
     # 否则 --max-time 1800 会让整轮下载挂 30 分钟。
-    curl -fsSL --retry 1 --connect-timeout 15 --speed-limit 1024 --speed-time 20 --max-time 600 -o "$dst" "$u"
+    # 慢速检测：平均低于 20KB/s 持续 30 秒也中断——镜像半死不活时（能连上但挤牙膏），
+    # 早断早换下一个候选，比硬撑到 --max-time 快得多。
+    curl -fsSL --retry 1 --connect-timeout 15 --speed-limit 20480 --speed-time 30 --max-time 600 -o "$dst" "$u"
   else
     [ -f "$u" ] || return 1
     cp -f "$u" "$dst"
   fi
+}
+
+# 测速单个候选：取目标前 256KB，输出 "<耗时秒> <拿到的字节>"。
+# $3 = 目标文件总字节数（manifest 里的 size），用来定「拿到多少才算传完」的阈值。
+#   小文件（<256KB）阈值就是它本身的大小，所以不会被误判成半死。
+#
+# 存活判定分三档，靠 curl 退出码 + 实际字节数区分：
+#   传满或传够一半且 rc=0  → 健康（秒数进排序）
+#   超时但拿到了字节        → 慢，不是死（排后面当兜底）
+#   一个字节都没拿到        → 真死（DNS 挂了 / 服务下线），直接踢掉
+# 「连上就断」的半死镜像落在第一档判定之外，按「传了但没传够」处理——排末尾。
+probe_cand() {
+  local cand="$1" target="$2" expect="${3:-0}" url t0 t1 bytes rc tmpf need half
+  if [ "$cand" = "direct" ]; then url="$target"; else url="${cand%/}/$target"; fi
+  need=262144
+  case "$expect" in ''|*[!0-9]*) expect=0;; esac
+  [ "$expect" -gt 0 ] && [ "$expect" -lt "$need" ] && need="$expect"
+  tmpf="$(mktemp)"
+  t0="$(date +%s%N)"
+  set +e
+  curl -sL -r 0-262143 --connect-timeout 5 --max-time 30 --max-filesize 4194304 -o "$tmpf" "$url" 2>/dev/null
+  rc=$?
+  set -e
+  t1="$(date +%s%N)"
+  bytes="$(head -c 262144 "$tmpf" 2>/dev/null | wc -c | tr -d '[:space:]')"
+  rm -f "$tmpf"
+  case "$bytes" in ''|*[!0-9]*) bytes=0;; esac
+  half=$((need / 2))
+  [ "$bytes" -gt 0 ] || { echo "9999 0"; return 0; }
+  if [ "$rc" = "28" ]; then
+    awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "%.2f %d\n",(b-a)/1000000000,n}'
+    return 0
+  fi
+  if [ "$rc" != "0" ] || [ "$bytes" -lt "$half" ]; then
+    awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "9000 %d\n",(b-a)/1000000000,n}'
+    return 0
+  fi
+  awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "%.2f %d\n",(b-a)/1000000000,n}'
+}
+
+# 并行测速重排候选池。镜像抽风是常态，先花几秒测一遍，
+# 把能用的按实测速度排前面，死的直接踢掉——比每个文件挨个试错快得多。
+rank_cands() {
+  local target="$1" expect="${2:-0}" tmp i n t secs bytes out
+  local -a pool=(${XM_MIRRORS:-} direct)
+  [ ${#pool[@]} -le 1 ] && return 0
+  tmp="$(mktemp -d)" || return 0
+  i=0
+  for n in "${pool[@]}"; do
+    i=$((i+1))
+    printf '%s' "$n" > "$tmp/u$i"
+    ( probe_cand "$n" "$target" "$expect" > "$tmp/t$i" 2>/dev/null || echo "9999 0" > "$tmp/t$i" ) &
+  done
+  wait || true
+  : > "$tmp/table"
+  for n in $(seq 1 "$i"); do
+    t="$(cat "$tmp/t$n" 2>/dev/null || echo '9999 0')"
+    secs="${t%% *}"; bytes="${t##* }"
+    case "$secs" in ''|*[!0-9.]*) secs=9999;; esac
+    case "$bytes" in ''|*[!0-9]*) bytes=0;; esac
+    printf '%s\t%s\n' "$secs" "$(cat "$tmp/u$n")" >> "$tmp/table"
+  done
+  out="$(awk -F'\t' '$1+0 < 9999 {print $2}' "$tmp/table" | tr '\n' ' ')"
+  rm -rf "$tmp"
+  [ -n "${out// /}" ] || return 0
+  XM_CANDS="$out"
+  log "镜像测速完成（快→慢）：$XM_CANDS"
+}
+
+# 手动切首选镜像：XIAOMAN_INTERACTIVE=1 且有终端时列出候选让客户输入序号。
+interactive_pick() {
+  [ "${XIAOMAN_INTERACTIVE:-0}" = "1" ] || return 0
+  [ -r /dev/tty ] && [ -w /dev/tty ] || return 0
+  local -a pool=(${XM_CANDS:-${XM_MIRRORS:-} direct})
+  local i=1 m pick chosen j
+  echo "==> 可切换首选镜像：" > /dev/tty
+  for m in "${pool[@]}"; do echo "  $i) $m" > /dev/tty; i=$((i+1)); done
+  printf '==> 输入序号换首选（直接回车继续）：' > /dev/tty
+  pick=""
+  read -r pick < /dev/tty || return 0
+  [ -n "$pick" ] || return 0
+  case "$pick" in *[!0-9]*) return 0;; esac
+  [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le $((i - 1)) ] 2>/dev/null || return 0
+  chosen=""; j=1
+  for m in "${pool[@]}"; do
+    if [ "$j" -eq "$pick" ]; then chosen="$m $chosen"; else chosen="$chosen $m"; fi
+    j=$((j + 1))
+  done
+  XM_CANDS="$(printf '%s' "$chosen" | tr -s ' ' | sed 's/^ //;s/ $//')"
+  echo "==> 首选镜像已切换：${XM_CANDS%% *}" > /dev/tty
 }
 
 # 依次尝试候选地址：镜像前缀 + 目标 URL，任一成功即返回。
@@ -59,6 +154,8 @@ fetch_url() {
 # 镜像前缀可能整个挂掉（域名解析失败/服务下线）。若每个文件都去试一遍死镜像，
 # 18 个文件就要白等 18×connect-timeout。所以某个镜像一旦真的下载失败，
 # 就把它的前缀记进 XM_MIRROR_DEAD，后续文件直接跳过它——零额外探测开销。
+#
+# 候选里 "direct" 表示直连 GitHub（不加前缀），其余是镜像前缀。
 fetch() {
   local rel="$1" dst="$2" src="${XIAOMAN_UPDATE_URL:-}" u code base
   local filter_test="${3:-0}"
@@ -77,14 +174,13 @@ fetch() {
     # 自建静态站目录源：直连即可，不必等镜像超时
     cands=("$target")
   else
-    # GitHub 源：镜像前缀要套在完整 URL 前面（https://ghfast.top/<完整url>），不是套在相对路径前
-    for u in ${XM_MIRRORS:-}; do
+    for u in ${XM_CANDS:-${XM_MIRRORS:-} direct}; do
+      if [ "$u" = "direct" ]; then cands+=("|$target"); continue; fi
       [[ "$u" =~ ^https?:// ]] || continue
       base="${u%/}"
       case " $XM_MIRROR_DEAD " in *" $base "*) continue;; esac
       cands+=("$base|$target")
     done
-    cands+=("|$target")
   fi
   local entry prefix plain
   for entry in "${cands[@]}"; do
@@ -235,10 +331,15 @@ case "$ACTION" in
       while IFS=$'\t' read -r rel sum size furl mirrors; do
         [ -n "$rel" ] || continue
         SAVED_MIRRORS="$XM_MIRRORS"
-        [ -n "$mirrors" ] && XM_MIRRORS="$mirrors $SAVED_MIRRORS"
+        SAVED_CANDS="$XM_CANDS"
+        if [ -n "$mirrors" ]; then
+          XM_MIRRORS="$SAVED_MIRRORS $mirrors"
+          XM_CANDS="${SAVED_CANDS:-$SAVED_MIRRORS direct} $mirrors"
+        fi
         if [ -n "$furl" ]; then fetch "$furl" /dev/null 1 || MISSING=$((MISSING+1))
         else fetch "$rel" /dev/null 1 || MISSING=$((MISSING+1)); fi
         XM_MIRRORS="$SAVED_MIRRORS"
+        XM_CANDS="$SAVED_CANDS"
       done < "$TMP/filelist"
       [ "$MISSING" -eq 0 ] && echo "FILES_AVAILABLE"
     fi
@@ -252,6 +353,14 @@ case "$ACTION" in
     filelist "$TMP/manifest.json" > "$TMP/filelist"
     [ -s "$TMP/filelist" ] || die "manifest 里没有文件"
     log "下载版本 $OLD_VER -> $NEW_VER"
+    # 下载前先测速镜像池：抽风的镜像直接踢掉，能用的按速度排序。
+    # 拿清单里第一个 GitHub 大文件当探测目标（真实测速，避免拿小文件测出假速度）。
+    PROBE_TARGET="$(awk -F'\t' '$4 ~ /^https?:\/\// && $4 ~ /github/ {print $4; exit}' "$TMP/filelist")"
+    PROBE_SIZE="$(awk -F'\t' '$4 ~ /^https?:\/\// && $4 ~ /github/ {print $3; exit}' "$TMP/filelist")"
+    if [ -n "$PROBE_TARGET" ]; then
+      rank_cands "$PROBE_TARGET" "$PROBE_SIZE"
+      interactive_pick
+    fi
     while IFS=$'\t' read -r rel sum size furl mirrors; do
       [ -n "$rel" ] || continue
       case "$rel" in /*|*..*) die "非法路径：$rel";; esac
@@ -266,10 +375,16 @@ case "$ACTION" in
       # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
       # 条目自带 mirrors（如 GitHub Releases 的镜像前缀）时优先插到候选最前
       SAVED_MIRRORS="$XM_MIRRORS"
-      [ -n "$mirrors" ] && XM_MIRRORS="$mirrors $SAVED_MIRRORS"
+      SAVED_CANDS="$XM_CANDS"
+      # 条目自带 mirrors 时追加到候选尾部，不插到最前——插前面会盖掉测速排好的顺序
+      if [ -n "$mirrors" ]; then
+        XM_MIRRORS="$SAVED_MIRRORS $mirrors"
+        XM_CANDS="${SAVED_CANDS:-$SAVED_MIRRORS direct} $mirrors"
+      fi
       if [ -n "$furl" ]; then fetch "$furl" "$TMP/new/$rel" || die "下载失败：$rel"
       else fetch "$rel" "$TMP/new/$rel" || die "下载失败：$rel"; fi
       XM_MIRRORS="$SAVED_MIRRORS"
+      XM_CANDS="$SAVED_CANDS"
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
     done < "$TMP/filelist"

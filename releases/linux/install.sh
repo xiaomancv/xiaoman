@@ -73,24 +73,127 @@ echo "==> 更新源：$SRC"
 echo "==> 数据目录：$DATA_ROOT"
 echo "==> 检测架构：$ARCH_TOKEN"
 
-# 镜像前缀：与 update.sh 一致，优先走镜像再直连（本机跨境直连 GitHub 握手常要十几秒）
-MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
-fetch_one() { curl -fsSL --retry 1 --connect-timeout 10 --max-time 1800 -o "$2" "$1"; }
-# 先把相对路径拼成完整目标 URL，再把镜像前缀套在完整 URL 前面（https://ghfast.top/<完整url>）
+# 镜像前缀池（与 update.sh 一致）。镜像时不时抽风是常态，所以：
+#   1) 下载前并行测速，按实测速度重排，快的就是先用的
+#   2) 下载中速度掉到 20KB/s 以下持续 30 秒，自动断开换下一个
+#   3) 直连（direct）也参与测速，直连快就用直连
+# 池子里的每个都实测过（2026-12-18）：gh-proxy.com 健康，ghproxy.net 慢但活；
+# 后面几个是备胎，测速时拿不到 256KB 就被判死踢掉，不会拖慢下载。
+MIRRORS="${XIAOMAN_MIRRORS:-https://gh-proxy.com/ https://ghproxy.net/ https://ghproxy.cfd/ https://ghfast.top/}"
+CANDS="$MIRRORS direct"
+fetch_one() { curl -fsSL --retry 1 --connect-timeout 8 --max-time 1800 --speed-limit 20480 --speed-time 30 -o "$2" "$1"; }
+
+# 测速单个候选：取目标文件前 256KB，输出 "<耗时秒> <拿到的字节>"。
+# $3 = 目标文件总字节数（manifest 里的 size），用来定「拿到多少才算传完」的阈值。
+#   小文件（<256KB）阈值就是它本身的大小，所以不会被误判成半死。
+#
+# 存活判定分三档，靠 curl 退出码 + 实际字节数区分：
+#   传满或传够一半且 rc=0  → 健康（秒数进排序）
+#   超时但拿到了字节        → 慢，不是死（字节数进排序，排后面当兜底）
+#   一个字节都没拿到        → 真死（DNS 挂了 / 服务下线），直接踢掉
+# 「连上就断」的半死镜像（实测 ghproxy.cfd 只回 76KB）落在第一档判定之外，
+# 按「传了但没传够」处理——保留但排到末尾，不让它占首选位置。
+probe_cand() {
+  local cand="$1" target="$2" expect="${3:-0}" url t0 t1 bytes rc tmpf need half
+  if [ "$cand" = "direct" ]; then url="$target"; else url="${cand%/}/$target"; fi
+  need=262144
+  case "$expect" in ''|*[!0-9]*) expect=0;; esac
+  [ "$expect" -gt 0 ] && [ "$expect" -lt "$need" ] && need="$expect"
+  tmpf="$(mktemp)"
+  t0="$(date +%s%N)"
+  set +e
+  curl -sL -r 0-262143 --connect-timeout 5 --max-time 30 --max-filesize 4194304 -o "$tmpf" "$url" 2>/dev/null
+  rc=$?
+  set -e
+  t1="$(date +%s%N)"
+  bytes="$(head -c 262144 "$tmpf" 2>/dev/null | wc -c | tr -d '[:space:]')"
+  rm -f "$tmpf"
+  case "$bytes" in ''|*[!0-9]*) bytes=0;; esac
+  half=$((need / 2))
+  # 一个字节都没拿到 → 彻底死了
+  [ "$bytes" -gt 0 ] || { echo "9999 0"; return 0; }
+  # 超时但有字节 → 慢但活
+  if [ "$rc" = "28" ]; then
+    awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "%.2f %d\n",(b-a)/1000000000,n}'
+    return 0
+  fi
+  # rc=0 但字节不足一半 → 半死（连上就断），排末尾
+  if [ "$rc" != "0" ] || [ "$bytes" -lt "$half" ]; then
+    awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "9000 %d\n",(b-a)/1000000000,n}'
+    return 0
+  fi
+  awk -v a="$t0" -v b="$t1" -v n="$bytes" 'BEGIN{printf "%.2f %d\n",(b-a)/1000000000,n}'
+}
+
+# 并行测速重排候选：能用的按耗时升序，全部抽风则保持默认顺序（宁可慢也别不试）。
+rank_cands() {
+  local target="$1" expect="${2:-0}" tmp i n t secs bytes out
+  local -a pool=(${CANDS})
+  tmp="$(mktemp -d)" || return 0
+  i=0
+  for n in "${pool[@]}"; do
+    i=$((i+1))
+    printf '%s' "$n" > "$tmp/u$i"
+    ( probe_cand "$n" "$target" "$expect" > "$tmp/t$i" 2>/dev/null || echo "9999 0" > "$tmp/t$i" ) &
+  done
+  wait || true
+  : > "$tmp/table"
+  for n in $(seq 1 "$i"); do
+    t="$(cat "$tmp/t$n" 2>/dev/null || echo '9999 0')"
+    secs="${t%% *}"; bytes="${t##* }"
+    case "$secs" in ''|*[!0-9.]*) secs=9999;; esac
+    case "$bytes" in ''|*[!0-9]*) bytes=0;; esac
+    printf '%s\t%s\n' "$secs" "$(cat "$tmp/u$n")" >> "$tmp/table"
+  done
+  # 只留真拿到字节的；耗时大的排后面（慢但活也留，9000 档是半死，排末尾）
+  out="$(awk -F'\t' '$1+0 < 9999 {print $2}' "$tmp/table" | tr '\n' ' ')"
+  rm -rf "$tmp"
+  [ -n "${out// /}" ] || { echo "==> 镜像测速全部失败，保持默认顺序"; CANDS="$MIRRORS direct"; return 0; }
+  CANDS="$out"
+  echo "==> 镜像测速完成（快→慢）：$CANDS"
+}
+
+# 手动切首选镜像：XIAOMAN_INTERACTIVE=1 且有终端时，测速后列出来让客户输入序号。
+# 默认关闭——curl 管道安装时 stdin 不是终端，不能打断无人值守流程。
+interactive_pick() {
+  [ "${XIAOMAN_INTERACTIVE:-0}" = "1" ] || return 0
+  [ -r /dev/tty ] && [ -w /dev/tty ] || return 0
+  local i=1 m pick chosen j
+  echo "==> 可切换首选镜像：" > /dev/tty
+  for m in $CANDS; do echo "  $i) $m" > /dev/tty; i=$((i+1)); done
+  printf '==> 输入序号换首选（直接回车继续）：' > /dev/tty
+  pick=""
+  read -r pick < /dev/tty || return 0
+  [ -n "$pick" ] || return 0
+  case "$pick" in *[!0-9]*) return 0;; esac
+  [ "$pick" -ge 1 ] 2>/dev/null && [ "$pick" -le $((i - 1)) ] 2>/dev/null || return 0
+  chosen=""; j=1
+  for m in $CANDS; do
+    if [ "$j" -eq "$pick" ]; then chosen="$m $chosen"; else chosen="$chosen $m"; fi
+    j=$((j + 1))
+  done
+  CANDS="$(printf '%s' "$chosen" | tr -s ' ' | sed 's/^ //;s/ $//')"
+  echo "==> 首选镜像已切换：${CANDS%% *}" > /dev/tty
+}
+
+# 先把相对路径拼成完整目标 URL，再把镜像前缀套在完整 URL 前面（https://gh-proxy.com/<完整url>）
 fetch() {
   local path="$1" dst="$2" u target
   if [[ "$path" =~ ^https?:// ]]; then target="$path"; else target="${SRC%/}/$path"; fi
-  if [[ ! "$target" =~ github ]]; then fetch_one "$target" "$dst" && return 0; fi
-  for u in ${MIRRORS}; do
-    fetch_one "${u%/}/$target" "$dst" && return 0
+  if [[ ! "$target" =~ github ]]; then fetch_one "$target" "$dst" && return 0; return 1; fi
+  for u in ${CANDS}; do
+    if [ "$u" = "direct" ]; then
+      fetch_one "$target" "$dst" && return 0
+    else
+      fetch_one "${u%/}/$target" "$dst" && return 0
+    fi
     rm -f "$dst"
   done
-  fetch_one "$target" "$dst" && return 0
-  echo "下载失败：$path" >&2; exit 1
+  echo "下载失败：$path" >&2; return 1
 }
 echo "==> 拉取 VERSION 与 manifest.json"
-fetch VERSION "$WORK/VERSION"
-fetch manifest.json "$WORK/manifest.json"
+fetch VERSION "$WORK/VERSION" || { echo "拉取 VERSION 失败" >&2; exit 1; }
+fetch manifest.json "$WORK/manifest.json" || { echo "拉取 manifest.json 失败" >&2; exit 1; }
 
 command -v python3 >/dev/null 2>&1 || { echo "缺少 python3，请先安装" >&2; exit 1; }
 python3 - "$WORK/manifest.json" "$ARCH_TOKEN" > "$WORK/files.txt" <<'PY'
@@ -112,6 +215,15 @@ PY
 N="$(wc -l < "$WORK/files.txt")"
 echo "==> 版本 $(cat "$WORK/VERSION")，共 $N 个文件，开始下载并校验（含大文件，慢速网络请耐心）"
 
+# 测速镜像池：抽风的镜像直接踢掉，能用的按实测速度排前面。
+# 拿清单里第一个 GitHub 大文件当探测目标（真实测速，避免拿小文件测出假速度）。
+PROBE_TARGET="$(awk -F'\t' '$4 ~ /^https?:\/\// && $4 ~ /github/ {print $4; exit}' "$WORK/files.txt")"
+PROBE_SIZE="$(awk -F'\t' '$4 ~ /^https?:\/\// && $4 ~ /github/ {print $3; exit}' "$WORK/files.txt")"
+if [ -n "$PROBE_TARGET" ]; then
+  rank_cands "$PROBE_TARGET" "$PROBE_SIZE"
+  interactive_pick
+fi
+
 mkdir -p "$WORK/pkg"
 i=0
 while IFS=$'\t' read -r rel sha size furl mirrors; do
@@ -122,10 +234,16 @@ while IFS=$'\t' read -r rel sha size furl mirrors; do
     attempt=$((attempt+1))
     if [ -n "$furl" ]; then get_url="$furl"; else get_url="$rel"; fi
     saved_mirrors="$MIRRORS"
-    [ -n "$mirrors" ] && MIRRORS="${mirrors//,/ } $saved_mirrors"
+    saved_cands="$CANDS"
+    if [ -n "$mirrors" ]; then
+      # 条目自带 mirrors 追加到候选尾部，不插最前——插前面会盖掉测速排好的顺序
+      MIRRORS="$saved_mirrors ${mirrors//,/ }"
+      CANDS="${saved_cands:-$saved_mirrors direct} ${mirrors//,/ }"
+    fi
     ok=0
     if fetch "$get_url" "$WORK/pkg/$rel"; then ok=1; fi
     MIRRORS="$saved_mirrors"
+    CANDS="$saved_cands"
     if [ "$ok" -eq 1 ]; then
       act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi

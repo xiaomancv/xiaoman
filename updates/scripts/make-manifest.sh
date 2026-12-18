@@ -45,6 +45,7 @@ cd "$VER_DIR"
       if [ -n "${XIAOMAN_RELEASE_TAG:-}" ]; then
         extra=",\"url\":\"${XIAOMAN_RELEASE_BASE:-https://github.com/xiaomancv/xiaoman/releases/download}/${XIAOMAN_RELEASE_TAG}/${asset}\""
       fi
+      # mirrors 只加在 bin 条目上：小文件走更新源目录，不该绕镜像
       [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
       # 架构 alts：x86 条目为主，arm64 写进 alts，update.sh 按机器架构选用
       if [ "$rel" = "bin/zeroclaw" ]; then
@@ -63,7 +64,8 @@ cd "$VER_DIR"
         fi
       fi
     else
-      [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
+      # 非 bin 条目不加 mirrors：走更新源目录直连即可
+      :
     fi
     printf '    {"path":"%s","sha256":"%s","size":%s%s}' "$rel" "$sum" "$size" "$extra"
     first=0

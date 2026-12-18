@@ -42,7 +42,7 @@ sudo XIAOMAN_UPDATE_URL=https://mirror.example/xiaoman/updates/ \
 
 | 项 | x86-64 | arm64 / armbian |
 | --- | --- | --- |
-| 内核 | `native-stream-kernel-15/zeroclaw-native-stream-musl`（原生流式 + 15 通道，含 QQ） | `arm64-kernel-15/zeroclaw-aarch64-musl`（同款 dist-broad 全通道，含 QQ） |
+| 内核 | `kernel-x86-15/zeroclaw-native-stream-musl`（原生流式 + 15 通道，含 QQ） | `kernel-arm64-15/zeroclaw-aarch64-musl`（同款 dist-broad 全通道，含 QQ） |
 | magpie | `magpie-20261218.25/magpie-linux-amd64`（0.1.6708） | `magpie-20261218.25/magpie-linux-arm64`（0.1.6708） |
 | 热更架构选择 | manifest 主条目 | manifest `alts[arch=arm64]`，`update.sh` 按 `uname -m` 选用 |
 

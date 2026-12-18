@@ -12,7 +12,7 @@ ARG UPDATES_URL=https://gitee.com/ikyz/xiaoman/raw/main/updates
 # x86-64 的 magpie 目前只有这个 tag 有产物；arm64 走 multiarch-assets-20261218。
 ARG RELEASE_TAG=magpie-20261218.25
 # 内核兜底（manifest 没带 bin/zeroclaw 时用）；默认 vision 内核，与 make-manifest 一致
-ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/native-stream-kernel-15/zeroclaw-native-stream-musl
+ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl
 ARG KERNEL_SHA256=e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4
 
 ENV DEBIAN_FRONTEND=noninteractive
@@ -48,7 +48,7 @@ RUN set -eux; mkdir -p /opt/xiaoman/bin; \
     case "$ARCH" in aarch64|arm64) ARCH=arm64;; *) ARCH=x86;; esac; \
     if [ ! -s /opt/xiaoman/bin/zeroclaw ]; then \
       if [ "$ARCH" = arm64 ]; then \
-        KURL="${KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"; \
+        KURL="${KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl}"; \
         KSHA="${KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"; \
       else \
         KURL="$KERNEL_URL"; KSHA="$KERNEL_SHA256"; \

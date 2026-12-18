@@ -49,7 +49,7 @@ cd "$VER_DIR"
       [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
       # 架构 alts：x86 条目为主，arm64 写进 alts，update.sh 按机器架构选用
       if [ "$rel" = "bin/zeroclaw" ]; then
-        a_url="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"
+        a_url="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl}"
         a_sha="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
         a_size="${XIAOMAN_KERNEL_ARM64_SIZE:-86340312}"
         if [ -n "$a_url" ]; then
@@ -71,10 +71,10 @@ cd "$VER_DIR"
     first=0
   done < <(find . -type f | sort)
   # bin/zeroclaw 是大二进制，通常不进版本目录；用固定条目补上（x86 主 + arm64 alts）
-  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/native-stream-kernel-15/zeroclaw-native-stream-musl}"
+  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl}"
   KERNEL_SHA="${XIAOMAN_KERNEL_SHA256:-e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4}"
   KERNEL_SIZE="${XIAOMAN_KERNEL_SIZE:-123197136}"
-  K_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"
+  K_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl}"
   K_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
   K_ARM_SIZE="${XIAOMAN_KERNEL_ARM64_SIZE:-86340312}"
   if [ ! -f bin/zeroclaw ] && [ -n "$KERNEL_URL" ]; then

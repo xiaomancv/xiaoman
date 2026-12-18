@@ -16,11 +16,40 @@ permissions:
   packages: write
 
 jobs:
+  # 先看这次推送改了哪些文件，再决定要不要打镜像。
+  # 不靠提交信息里的标记判断：提交信息是给人看的，正文里提到标记名就会被误判。
+  changed:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      docker: ${{ steps.detect.outputs.docker }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect
+        id: detect
+        run: |
+          set -euo pipefail
+          files=""
+          # tag 推送时 HEAD^ 拿不到（tag 上没有父提交），退回全量判定
+          if git rev-parse HEAD^ >/dev/null 2>&1; then
+            files="$(git diff --name-only HEAD^ HEAD 2>/dev/null || echo '')"
+          fi
+          if [ -z "$files" ]; then files="updates/ releases/docker/"; fi
+          echo "改动文件:"; echo "$files" | sed 's/^/  /'
+          docker=false
+          # 镜像内容由 updates/ 目录和 Dockerfile 决定；只改内核工作流不用重打 350MB tarball
+          if echo "$files" | grep -qE '^(updates/|releases/docker/)'; then docker=true; fi
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build image and export tarball
-    # 提交信息里单独一行写 [ci-skip-docker] 就跳过本 job：镜像构建要十几分钟，
-    # 只改内核脚本时没必要重打 350MB 的 tarball。
-    if: ${{ !contains(github.event.head_commit.message || '', '\n[ci-skip-docker]') }}
+    needs: changed
+    # 镜像构建要十几分钟，只改内核工作流时没必要重打 350MB 的 tarball。
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.docker == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

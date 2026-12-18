@@ -11,12 +11,43 @@ permissions:
   contents: write
 
 jobs:
+  # 先看这次推送改了哪些文件，再决定跑哪些 job。
+  # 不靠提交信息里的标记判断：提交信息是给人看的，正文里提到标记名就会被误判。
+  changed:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    outputs:
+      kernel: ${{ steps.detect.outputs.kernel }}
+      docker: ${{ steps.detect.outputs.docker }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 2
+
+      - name: Detect
+        id: detect
+        run: |
+          set -euo pipefail
+          files=""
+          if git rev-parse HEAD^ >/dev/null 2>&1; then
+            files="$(git diff --name-only HEAD^ HEAD 2>/dev/null || echo '')"
+          fi
+          if [ -z "$files" ]; then files="kernel-stream.patch kernel-downscale.patch"; fi
+          echo "改动文件:"; echo "$files" | sed 's/^/  /'
+          kernel=false; docker=false
+          # 内核重编只跟内核补丁有关：改别的（比如只更新 manifest）不该重编半小时
+          if echo "$files" | grep -qE '(kernel-stream\.patch|kernel-downscale\.patch)'; then kernel=true; fi
+          # 镜像内容由 updates/ 目录和 Dockerfile 决定
+          if echo "$files" | grep -qE '^(updates/|releases/docker/)'; then docker=true; fi
+          echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+          echo "docker=$docker" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build musl
-    # 提交信息里单独一行写 [ci-skip-x86] 就跳过本 job：内核重编要半小时，
-    # 只改 manifest 时没必要把 x86 重编一遍。
-    # 匹配要求标记前有换行，即它必须独占一行；正文里提到这个标记不会误跳。
-    if: ${{ !contains(github.event.head_commit.message || '', '\n[ci-skip-x86]') }}
+    needs: changed
+    # 内核重编要半小时，只改 manifest 时没必要把 x86 重编一遍。
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.kernel == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -124,8 +155,9 @@ jobs:
   # 产物发到 multiarch-assets Release 的固定 URL 名（客户端按固定 URL 下载）。
   build-arm64:
     name: Build musl arm64
-    # 同上：提交信息里单独一行写 [ci-skip-arm64] 就跳过本 job。
-    if: ${{ !contains(github.event.head_commit.message || '', '\n[ci-skip-arm64]') }}
+    needs: changed
+    # 同上：只在内核补丁有改动时重编 arm64。
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.kernel == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

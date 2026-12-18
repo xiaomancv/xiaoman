@@ -1272,6 +1272,10 @@ const SESSION_KEY = "custom_ui_session";
 const CONTEXT_USAGE_KEY = "custom_ui_context_usage";
 const STATS_KEY = "custom_ui_turn_stats";
 const PENDING_KEY = "custom_ui_pending";
+// 兜底命令：安装码丢了、但客户手上还有内核的一次性配对码时才用得上。
+// 内核那码 10 分钟就过期，所以它不是主路径。
+const PAIRCODE_CMD = "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new";
+const SETUP_CODE_CMD = "cat /opt/xiaoman/auth-gateway/setup-code.json";
 localStorage.removeItem("zeroclaw_token");
 const state = {
   token: "",
@@ -1595,18 +1599,41 @@ async function loginView(message = "", extra = null) {
     }
   }
   const code = pairCodeFromUrl();
-  // 服务端给的「下一步怎么做」：提示 + 可复制的命令。配对码过期时直接把取新码的命令摆出来。
+  // 服务端给的「下一步怎么做」：提示 + 可复制的命令。
   const hint = extra && extra.hint ? `<p class="hint" style="margin-top:12px">${escapeHtml(extra.hint)}</p>` : "";
   const cmd = extra && extra.command
     ? `<div class="field"><label for="fix-command">在服务器执行</label>
         <textarea id="fix-command" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(extra.command)}</textarea>
         <button class="btn" id="copy-command" style="margin-top:8px">复制命令</button></div>`
     : "";
+  // 首次进入：主路径是安装码（装完终端里打印的 8 位字符，不会过期）。
+  // 内核的一次性配对码 10 分钟就过期、服务没起还取不出来，只作为兜底折叠在下面。
+  const setupBlock = status.configured ? "" : `
+          <div class="field">
+            <label for="setup-code">安装码</label>
+            <input id="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                   style="text-transform:uppercase;letter-spacing:2px"
+                   placeholder="安装结束时终端里打印的那 8 位字符">
+            <p class="hint" style="margin-top:6px">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
+          </div>
+          <details style="margin:14px 0 4px">
+            <summary style="cursor:pointer;color:#888;font-size:13px">安装码找不到？改用内核一次性配对码</summary>
+            <div class="field" style="margin-top:10px">
+              <label for="pair-code">一次性配对码</label>
+              <input id="pair-code" type="text" autocomplete="off" spellcheck="false"
+                     placeholder="内核的一次性配对码（10 分钟内有效）">
+              <div class="field" style="margin-top:10px">
+                <label for="gen-paircode">在服务器执行（生成配对码）</label>
+                <textarea id="gen-paircode" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(PAIRCODE_CMD)}</textarea>
+                <button class="btn" id="copy-paircode" style="margin-top:8px">复制命令</button>
+              </div>
+            </div>
+          </details>`;
   app.innerHTML = `
     <div class="login-wrap">
       <div class="login-card">
         <h1>小满控制台</h1>
-        <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：设置密码并用配对码绑定。"}</p>
+        <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：填安装码，设一个密码。"}</p>
         ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
         ${hint}
         ${cmd}
@@ -1614,14 +1641,10 @@ async function loginView(message = "", extra = null) {
           <label for="login-password">登录密码</label>
           <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 8 位，之后在任意设备用" }">
         </div>
-        ${status.configured ? "" : `
-          <div class="field">
-            <label for="pair-code">一次性配对码</label>
-            <textarea id="pair-code" rows="2" placeholder="从服务器生成：zeroclaw gateway get-paircode --new">${escapeHtml(code)}</textarea>
-          </div>`}
+        ${setupBlock}
         <button class="btn primary" id="login-btn" style="width:100%">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
         <p class="hint" style="margin-top:18px">
-          ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次需要配对码，以后换设备只用密码。密码只存在服务端加密文件里。"}
+          ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次填安装码设密码，以后换设备只用密码。密码只存在服务端加密文件里。"}
         </p>
       </div>
     </div>`;
@@ -1635,6 +1658,16 @@ async function loginView(message = "", extra = null) {
       catch { copyBtn.textContent = "请手动复制"; }
     };
   }
+  const copyPairBtn = document.getElementById("copy-paircode");
+  if (copyPairBtn) {
+    copyPairBtn.onclick = async () => {
+      const box = document.getElementById("gen-paircode");
+      if (!box) return;
+      box.select();
+      try { await navigator.clipboard.writeText(box.value); copyPairBtn.textContent = "已复制"; }
+      catch { copyPairBtn.textContent = "请手动复制"; }
+    };
+  }
   document.getElementById("login-btn").onclick = async () => {
     const password = document.getElementById("login-password").value;
     if (!password) { loginView("请填写密码。"); return; }
@@ -1642,9 +1675,10 @@ async function loginView(message = "", extra = null) {
       if (status.configured) {
         await api("/auth/login", { method: "POST", body: JSON.stringify({ password }) });
       } else {
+        const setupCode = document.getElementById("setup-code").value.trim();
         const pairingCode = document.getElementById("pair-code").value.trim();
-        if (!pairingCode) { loginView("请填写一次性配对码。"); return; }
-        await api("/auth/setup", { method: "POST", body: JSON.stringify({ password, pairing_code: pairingCode }) });
+        if (!setupCode && !pairingCode) { loginView("请填写安装码。"); return; }
+        await api("/auth/setup", { method: "POST", body: JSON.stringify({ password, setup_code: setupCode, pairing_code: pairingCode }) });
       }
       await renderApp();
     } catch (error) {

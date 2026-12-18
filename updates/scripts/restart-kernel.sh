@@ -85,6 +85,11 @@ if [ "$CONTAINER" = "1" ]; then
 fi
 
 # 裸机：停止后按 start.sh 相同命令重启 daemon
+# 先置手动重启标记：start.sh --serve 的守护循环每 3 秒检查一次内核存活，
+# 看到内核没了会立刻拉起一个——那会和这里的重启撞车，两个内核抢 config state 锁，
+# 结果谁都起不来。标记让守护循环跳过这一轮。
+MANUAL_FLAG="$DATA_ROOT/.kernel-manual-restart"
+: > "$MANUAL_FLAG"
 stop_daemon || exit 1
 [ -f "$DATA_ROOT/.env" ] && . "$DATA_ROOT/.env"
 ZC_HOME="${XIAOMAN_ZC_HOME:-$DATA_ROOT/.zeroclaw}"

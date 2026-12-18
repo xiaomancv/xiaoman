@@ -107,11 +107,26 @@ if [ -n "$gw_status" ]; then
   ok "网关 /auth/status 可访问"
   case "$gw_status" in
     *'"configured":true'*)  ok "已设置登录密码" ;;
-    *'"configured":false'*) warn "还没设置登录密码（控制台会要求首次设置 + 一次性配对码）" ;;
+    *'"configured":false'*)
+      warn "还没设置登录密码（控制台会要求填安装码 + 设密码）"
+      ;;
     *) warn "网关返回异常：$gw_status" ;;
   esac
 else
   bad "网关 /auth/status 无法访问"
+fi
+
+# 安装码：首次进控制台设密码要填它。没生成的话客户手里没码可用。
+SETUP_CODE_FILE="$DATA_ROOT/auth-gateway/setup-code.json"
+if [ -f "$SETUP_CODE_FILE" ]; then
+  setup_code=$(grep -oE '"code"[[:space:]]*:[[:space:]]*"[A-Za-z0-9]+"' "$SETUP_CODE_FILE" 2>/dev/null | head -1 | sed 's/.*"\([A-Za-z0-9]\{6,\}\)".*/\1/')
+  if [ -n "$setup_code" ]; then
+    ok "安装码已生成：$setup_code"
+  else
+    warn "setup-code.json 内容异常，无法读出安装码"
+  fi
+else
+  warn "还没有安装码（网关启动后会生成）——首次进控制台需要它"
 fi
 
 if curl -s --max-time 10 "http://127.0.0.1:${AUTH_GATEWAY_PORT}/" 2>/dev/null | grep -q "小满控制台"; then
@@ -237,10 +252,27 @@ fi
 # ---------- 11. systemd 托管状态 ----------
 head_ "11. systemd"
 if command -v systemctl >/dev/null 2>&1; then
-  if systemctl is-enabled --quiet xiaoman.service 2>/dev/null; then
-    ok "xiaoman.service 已设开机自启"
+  if systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman.service'; then
+    if systemctl is-enabled --quiet xiaoman.service 2>/dev/null; then
+      ok "xiaoman.service 已设开机自启"
+    else
+      warn "xiaoman.service 没设开机自启 —— 执行 systemctl enable xiaoman.service"
+    fi
+    if systemctl is-active --quiet xiaoman.service 2>/dev/null; then
+      ok "xiaoman.service 在运行（systemd 托管中）"
+    else
+      # 老版本安装时 install.sh 直接 bash start.sh 起进程，绕过了 systemd，
+      # 于是 status 显示 inactive (dead) 但进程其实活着——客户看 status 会以为服务坏了。
+      # 这里要说清到底是「服务真没跑」还是「活着但 systemd 不知情」。
+      if pgrep -f "auth-gateway.js" >/dev/null 2>&1 && pgrep -f "zeroclaw" >/dev/null 2>&1; then
+        warn "xiaoman.service 显示 inactive，但进程都在跑（旧版安装方式，systemd 不知情）"
+        info "不影响使用。要让 systemd 接管（崩溃自动重启、status 如实显示），执行：systemctl enable --now xiaoman.service"
+      else
+        bad "xiaoman.service 没在运行 —— 执行 systemctl restart xiaoman.service"
+      fi
+    fi
   else
-    warn "xiaoman.service 没设开机自启 —— 执行 systemctl enable xiaoman.service"
+    warn "没有 xiaoman.service 单元 —— 执行 systemctl enable --now xiaoman.service 让 systemd 接管"
   fi
   if systemctl list-unit-files 2>/dev/null | grep -q xiaoman-stream-proxy; then
     if systemctl is-enabled --quiet xiaoman-stream-proxy 2>/dev/null; then

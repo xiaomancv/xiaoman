@@ -65,6 +65,11 @@ const ZC_HOME_DIR = process.env.ZC_HOME || path.join(process.env.HOME || "/data/
 const MAGPIE_CONFIG_DIR = process.env.ZC_MAGPIE_DIR ||
   path.join(process.env.HOME || "/data/home", ".config/magpie");
 const CREDENTIAL_FILE = path.join(DATA_DIR, "credential.json");
+// 本机内核的长期 bearer token（网关自己配对拿到，不经过客户的配对码）
+const KERNEL_TOKEN_FILE = path.join(DATA_DIR, "kernel-token.json");
+// 安装码：首次设密码时的本机授权凭据。装完时由安装脚本/网关生成并显示给客户，
+// 客户在浏览器输入它即可完成首次绑定，不需要 SSH、不需要 10 分钟就过期的配对码。
+const SETUP_CODE_FILE = path.join(DATA_DIR, "setup-code.json");
 const BACKUP_SETTINGS_FILE = path.join(ZC_HOME_DIR, "state/backup-settings.json");
 const BACKUP_SECRETS_FILE = path.join(DATA_DIR, "backup-secrets.json");
 const BACKUP_MASTER_KEY_FILE = path.join(DATA_DIR, "backup-master.key");
@@ -186,6 +191,228 @@ function loadCredential() {
     return JSON.parse(fs.readFileSync(CREDENTIAL_FILE, "utf8"));
   } catch {
     return null;
+  }
+}
+
+// ---------- 本机自动配对 ----------
+// 内核的「一次性配对码」10 分钟就过期，而且必须在网关进程活着时才取得到。
+// 让客户为了设个密码去 SSH 找码，等于把安装流程变成一道会随机失败的关卡：
+// 服务没起就取不到码，码取晚一步就失效。
+//
+// 正确做法是网关自己配对：网关和内核跑在同一台机器上，网关有本机权限，
+// 可以直接向内核要一个新码并当场兑换成长期 bearer token，客户完全不参与。
+// 客户这边只需要一个「安装码」——那是网关生成的、用来授权「首次设密码」这个动作的短码，
+// 由安装脚本打印出来，不随时间失效。
+
+function loadKernelToken() {
+  try {
+    const value = JSON.parse(fs.readFileSync(KERNEL_TOKEN_FILE, "utf8"));
+    return typeof value?.token === "string" && value.token ? value.token : "";
+  } catch {
+    return "";
+  }
+}
+
+function saveKernelToken(token) {
+  fs.writeFileSync(KERNEL_TOKEN_FILE, JSON.stringify({ token, saved_at: new Date().toISOString() }), { mode: 0o600 });
+  try { fs.chmodSync(KERNEL_TOKEN_FILE, 0o600); } catch {}
+}
+
+// 安装码：8 位大写字母数字（去掉易混字符），够短好抄、又不易猜中。
+const SETUP_CODE_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+function generateSetupCode() {
+  const bytes = crypto.randomBytes(8);
+  let code = "";
+  for (const byte of bytes) code += SETUP_CODE_ALPHABET[byte % SETUP_CODE_ALPHABET.length];
+  return code;
+}
+
+function loadSetupCode() {
+  try {
+    const value = JSON.parse(fs.readFileSync(SETUP_CODE_FILE, "utf8"));
+    return typeof value?.code === "string" && value.code ? value.code : "";
+  } catch {
+    return "";
+  }
+}
+
+function saveSetupCode(code) {
+  fs.writeFileSync(SETUP_CODE_FILE, JSON.stringify({ code, created_at: new Date().toISOString() }), { mode: 0o600 });
+  try { fs.chmodSync(SETUP_CODE_FILE, 0o600); } catch {}
+}
+
+// 内核活着没有：打 /health（不需要鉴权的健康检查）。
+async function kernelAlive() {
+  try {
+    const response = await postUpstreamOnce("/health", {}, "", "GET");
+    return response.status >= 200 && response.status < 500;
+  } catch {
+    return false;
+  }
+}
+
+// 内核没起时自己把它拉起来。
+// 直接拉内核进程，不走 start.sh --serve：start.sh 可能还是旧版（没有守护模式），
+// 而且守护器已经在跑时再起一个会抢 config state 锁。
+// 客户来设密码时不该遇到「服务没起 → 设不了密码」——那是安装顺序问题，不该转嫁给客户。
+async function ensureKernelRunning() {
+  if (await kernelAlive()) return true;
+  // 守护器在跑的话，等它自己拉（它每 3 秒检查一次）
+  if (supervisorAlive()) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (await kernelAlive()) return true;
+    }
+    return false;
+  }
+  // 内核进程已经在了（systemd 正在拉起，只是还没监听完），等它，别重复拉
+  if (kernelProcessAlive()) {
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+      if (await kernelAlive()) return true;
+    }
+    return false;
+  }
+  const appDir = process.env.XIAOMAN_APP_DIR || path.join(XIAOMAN_DATA_ROOT, "app");
+  const bin = path.join(appDir, "bin", "zeroclaw");
+  const zcHome = process.env.XIAOMAN_ZC_HOME || path.join(XIAOMAN_DATA_ROOT, ".zeroclaw");
+  const port = Number(process.env.ZEROCLAW_PORT || 42617);
+  const logDir = path.join(XIAOMAN_DATA_ROOT, "logs");
+  try { fs.mkdirSync(logDir, { recursive: true }); } catch {}
+  const out = fs.openSync(path.join(logDir, "daemon.out"), "a");
+  const child = spawn(bin, ["--config-dir", zcHome, "daemon", "--port", String(port), "--host", "127.0.0.1"], {
+    cwd: appDir,
+    detached: true,
+    stdio: ["ignore", out, out],
+    env: { ...process.env, HOME: process.env.HOME || XIAOMAN_DATA_ROOT },
+  });
+  child.unref();
+  // 等内核起来，最多 30 秒
+  for (let attempt = 0; attempt < 30; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    if (await kernelAlive()) return true;
+  }
+  return false;
+}
+
+// 守护进程（start.sh --serve）是否已经在跑。
+// start.sh 本身就是 bash 脚本，所以这里要匹配完整命令行形态
+// 「bash <…>/start.sh --serve」，而不是按进程名排除 bash。
+function supervisorAlive() {
+  try {
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let cmdline = "";
+      try { cmdline = fs.readFileSync(`/proc/${name}/cmdline`, "utf8"); } catch { continue; }
+      const parts = cmdline.split("\0").filter(Boolean);
+      if (parts.length < 3) continue;
+      if (!parts.some((part) => part === "--serve")) continue;
+      if (!parts.some((part) => /(^|\/)start\.sh$/.test(part))) continue;
+      return true;
+    }
+  } catch {}
+  return false;
+}
+
+// 内核进程是否已经存在（不管它是否在监听端口）。
+// systemd 单元正在拉起内核时，这里能避免网关重复拉一个——
+// 两个内核抢 config state 锁，结果谁都起不来。
+function kernelProcessAlive() {
+  try {
+    for (const name of fs.readdirSync("/proc")) {
+      if (!/^\d+$/.test(name)) continue;
+      let cmdline = "";
+      try { cmdline = fs.readFileSync(`/proc/${name}/cmdline`, "utf8"); } catch { continue; }
+      const parts = cmdline.split("\0").filter(Boolean);
+      if (!parts.length) continue;
+      const exe = path.basename(parts[0]);
+      if (exe !== "zeroclaw") continue;
+      if (parts.some((part) => part === "daemon")) return true;
+    }
+  } catch {}
+  return false;
+}
+
+// 内核的 admin token：内核自己生成放在数据目录里，取码接口要它做鉴权。
+function readKernelAdminToken() {
+  const zcHome = process.env.XIAOMAN_ZC_HOME || path.join(XIAOMAN_DATA_ROOT, ".zeroclaw");
+  try {
+    const value = fs.readFileSync(path.join(zcHome, "data", "gateway-admin.token"), "utf8").trim();
+    return value || "";
+  } catch {
+    return "";
+  }
+}
+
+// 取码 + 兑换，一步做完。
+// 走内核自带的 HTTP 管理接口（POST /admin/paircode/new）而不是 CLI：
+// CLI 要另起一个进程去连网关，多一道依赖；HTTP 接口直接用内核的 admin token，
+// 网关和内核都在本机，拿到这个 token 没有任何额外风险。
+async function pairWithLocalKernel() {
+  // 内核没起就自己拉起来。取码必须内核活着。
+  if (!(await kernelAlive())) await ensureKernelRunning();
+  const adminToken = readKernelAdminToken();
+  let code = "";
+  if (adminToken) {
+    const response = await postUpstream("/admin/paircode/new", {
+      "x-zeroclaw-admin-token": adminToken,
+      "Content-Type": "application/json",
+    }, "", "POST");
+    if (response.status >= 200 && response.status < 300) {
+      code = String(response.data?.pairing_code || "");
+    }
+  }
+  if (!code) {
+    // 内核没提供 admin token（或接口不可用）时退回 CLI。
+    const bin = path.join(process.env.XIAOMAN_APP_DIR || path.join(XIAOMAN_DATA_ROOT, "app"), "bin", "zeroclaw");
+    const zcHome = process.env.XIAOMAN_ZC_HOME || path.join(XIAOMAN_DATA_ROOT, ".zeroclaw");
+    const result = await runFile(bin, ["--config-dir", zcHome, "gateway", "get-paircode", "--new", "--json"], {
+      timeout: 20000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, HOME: process.env.HOME || XIAOMAN_DATA_ROOT },
+    }).catch((error) => {
+      throw new Error(`取配对码失败：${String(error.stderr || error.message || error).slice(0, 300)}`);
+    });
+    try {
+      code = String(JSON.parse(String(result.stdout || "").trim()).pairing_code || "");
+    } catch {}
+    if (!code) {
+      const match = String(result.stdout || "").match(/X-Pairing-Code:\s*([A-Za-z0-9]+)/);
+      if (match) code = match[1];
+    }
+  }
+  if (!code) throw new Error("内核没有返回配对码");
+  const paired = await postUpstream("/pair", {
+    "X-Pairing-Code": code,
+    "Content-Type": "application/json",
+  }, JSON.stringify({ device_name: "小满控制台", device_type: "browser" }));
+  const token = String(paired.data?.token || "");
+  if (paired.status < 200 || paired.status >= 300 || !token) {
+    throw new Error(String(paired.data?.error || `配对失败（内核返回 ${paired.status}）`));
+  }
+  saveKernelToken(token);
+  return token;
+}
+
+// 网关启动时确保两样东西就位：安装码、内核 token。
+// 安装码跟内核无关，先无条件生成——客户装完就必须有一个能用的码，
+// 不能因为内核还没起来就让客户手里空空。
+async function ensureLocalPairing() {
+  if (!loadSetupCode()) saveSetupCode(generateSetupCode());
+  if (loadCredential() && loadKernelToken()) return;   // 都齐了，不用再动
+  if (!loadKernelToken()) {
+    for (let attempt = 0; attempt < 6; attempt += 1) {
+      try {
+        await pairWithLocalKernel();
+        return;
+      } catch (error) {
+        if (attempt === 5) {
+          console.warn(`[xiaoman] 本机自动配对暂未成功：${String(error.message || error)}`);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000 * (attempt + 1)));
+      }
+    }
   }
 }
 
@@ -662,9 +889,56 @@ async function handleSetup(req, res) {
   let body;
   try { body = await readJson(req); } catch (error) { return sendJson(res, 400, { error: error.message }); }
   const password = String(body.password || "");
+  const setupCode = String(body.setup_code || "").trim().toUpperCase();
   const pairingCode = String(body.pairing_code || "").trim();
   if (password.length < 8) return sendJson(res, 400, { error: "密码至少 8 位" });
-  if (!pairingCode) return sendJson(res, 400, { error: "请填写一次性配对码" });
+
+  // 主路径：安装码。装完时由安装脚本打印，客户抄进浏览器即可。
+  // 安装码是本机授权凭据，不随时间失效，也跟内核起没起无关。
+  if (setupCode) {
+    const expected = loadSetupCode();
+    if (!expected) {
+      return sendJson(res, 503, {
+        error: "网关还没准备好，请稍等几秒后重试",
+        hint: "若一直这样，在服务器执行：bash /opt/xiaoman/app/scripts/xiaoman-doctor.sh",
+      });
+    }
+    if (setupCode !== expected) {
+      recordFailure(key);
+      return sendJson(res, 401, {
+        error: "安装码不对",
+        hint: "安装码是安装结束时终端里打印的那串 8 位字符，注意区分大小写。找不到就重新安装一次，或在服务器执行 xiaoman-doctor 看当前安装码。",
+        command: "cat /opt/xiaoman/auth-gateway/setup-code.json",
+      });
+    }
+    // 拿到内核 token：优先用启动时已配好的那份，没有就现配一次。
+    let token = loadKernelToken();
+    if (!token) {
+      try {
+        token = await pairWithLocalKernel();
+      } catch (error) {
+        recordFailure(key);
+        return sendJson(res, 502, {
+          error: "小满内核还没准备好",
+          hint: "在服务器执行：systemctl status xiaoman.service && bash /opt/xiaoman/app/scripts/xiaoman-doctor.sh",
+          detail: String(error && error.message || error),
+        });
+      }
+    }
+    saveCredential(encryptToken(token, password));
+    setSession(res, token, req);
+    clearFailures(key);
+    return sendJson(res, 200, { ok: true });
+  }
+
+  // 兜底路径：内核的一次性配对码。保留给「安装码丢了、但客户手上有新配对码」的情况。
+  if (!pairingCode) {
+    return sendJson(res, 400, {
+      error: "请填写安装码",
+      hint: "安装码是安装结束时终端里打印的那串 8 位字符。",
+      command: "cat /opt/xiaoman/auth-gateway/setup-code.json",
+    });
+  }
   let paired;
   try {
     paired = await postUpstream("/pair", {
@@ -683,13 +957,12 @@ async function handleSetup(req, res) {
   }
   if (paired.status < 200 || paired.status >= 300 || !paired.data?.token) {
     recordFailure(key);
-    // 403 = 配对码无效或已过期。客户最容易踩的坑：页面填的是旧码，
-    // 而内核每次 get-paircode --new 都会作废旧码。必须说清怎么拿新的。
+    // 403 = 配对码无效或已过期。
     const upstreamMsg = String((paired.data && paired.data.error) || "");
     if (paired.status === 403 || /pairing code/i.test(upstreamMsg)) {
       return sendJson(res, 401, {
         error: "配对码无效或已过期",
-        hint: "在服务器执行下面这行拿一个新的配对码，填进上面的输入框：",
+        hint: "优先改用安装码（安装结束时终端打印的 8 位字符）。若坚持用配对码，在服务器执行下面这行拿一个新的：",
         command: "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new",
         detail: upstreamMsg,
       });
@@ -3250,6 +3523,30 @@ if (require.main === module) {
   });
   setInterval(maybeAutoPush, 60 * 1000);
   setTimeout(maybeAutoPush, 10 * 1000);
+  // 网关和内核在本机，装完就能自己完成内核配对——客户不必 SSH 找一次性配对码。
+  ensureLocalPairing();
+  // 内核可能晚于网关启动，或中途重启；定期补一次配对，安装码也就有了。
+  setInterval(() => { ensureLocalPairing().catch(() => {}); }, 60 * 1000);
+  // 启动后立刻检查一次内核，别等 15 秒的定时器——客户打开控制台时内核就该在。
+  setTimeout(() => {
+    kernelAlive().then((alive) => {
+      if (alive) return;
+      return ensureKernelRunning().then((ok) => {
+        if (ok) console.log("[xiaoman] 内核未运行，网关已把它拉起来");
+      });
+    }).catch(() => {});
+  }, 3000);
+  // 内核挂了就把它拉起来。已设密码的客户不该因为内核进程意外退出就一直吃 502。
+  // kernelAlive() 是异步的，必须 await —— 不 await 的话 Promise 恒为真，
+  // 每次判断都直接 return，自愈永远不会执行。
+  setInterval(() => {
+    kernelAlive().then((alive) => {
+      if (alive) return;
+      return ensureKernelRunning().then((ok) => {
+        if (ok) console.log("[xiaoman] 内核已不在，网关把它拉起来了");
+      });
+    }).catch(() => {});
+  }, 15 * 1000);
 }
 
 module.exports = { server };

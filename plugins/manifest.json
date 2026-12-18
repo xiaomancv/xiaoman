@@ -9,12 +9,14 @@
       "files": [
         {
           "path": "setup.js",
-          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.js",
+          "url": "https://gitee.com/ikyz/xiaoman/raw/main/plugins/xiaoman-qq-channel-plugin/setup.js",
+          "url_alt": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.js",
           "sha256": "830ee003c2ef309558b6357361dac44435430016e42221de1e2c58b6ccb2c818"
         },
         {
           "path": "setup.json",
-          "url": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.json",
+          "url": "https://gitee.com/ikyz/xiaoman/raw/main/plugins/xiaoman-qq-channel-plugin/setup.json",
+          "url_alt": "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/xiaoman-qq-channel-plugin/setup.json",
           "sha256": "cf9f516ce8aa2d87d457c0c10ab8005b844a82244c1fcfadf904bdb070d60e32"
         }
       ],

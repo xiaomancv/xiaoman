@@ -7,9 +7,11 @@
 #   XIAOMAN_RELEASE_TAG   如 20261211.1，给 bin/ 下大文件生成 Releases 绝对 url
 #   XIAOMAN_RELEASE_BASE  默认 https://github.com/xiaomancv/xiaoman/releases/download
 #   XIAOMAN_MIRRORS       空格分隔的镜像前缀，写进 mirrors 字段供客户端回退
-#   XIAOMAN_KERNEL_URL    bin/zeroclaw 不在版本目录时用的绝对地址，默认指向原生 QQ 内核
-#   XIAOMAN_KERNEL_SHA256 对应 sha256（默认固定为已验证的原生 QQ 内核）
-#   XIAOMAN_KERNEL_SIZE   对应字节数
+#   XIAOMAN_KERNEL_URL / SHA256 / SIZE           x86-64 内核（默认 vision 内核）
+#   XIAOMAN_KERNEL_ARM64_URL / SHA256 / SIZE     arm64 内核
+#   XIAOMAN_MAGPIE_URL / SHA256 / SIZE           x86-64 magpie
+#   XIAOMAN_MAGPIE_ARM64_URL / SHA256 / SIZE     arm64 magpie
+# bin 条目可带 alts[]，update.sh 按 uname -m 选择对应架构的 url/sha。
 set -euo pipefail
 VER_DIR="${1:?用法：bash make-manifest.sh <版本目录>}"
 [ -d "$VER_DIR" ] || { echo "目录不存在：$VER_DIR" >&2; exit 1; }
@@ -36,30 +38,68 @@ cd "$VER_DIR"
     size="$(wc -c < "$rel" | tr -d ' ')"
     [ "$first" -eq 1 ] || printf ',\n'
     extra=""
+    mirrors_json=""
+    for m in ${XIAOMAN_MIRRORS:-}; do mirrors_json="${mirrors_json:+$mirrors_json,}\"${m%/}/\""; done
     if [[ "$rel" == bin/* ]]; then
       asset="$(basename "$rel")"
       if [ -n "${XIAOMAN_RELEASE_TAG:-}" ]; then
         extra=",\"url\":\"${XIAOMAN_RELEASE_BASE:-https://github.com/xiaomancv/xiaoman/releases/download}/${XIAOMAN_RELEASE_TAG}/${asset}\""
       fi
-      mirrors_json=""
-      for m in ${XIAOMAN_MIRRORS:-}; do mirrors_json="${mirrors_json:+$mirrors_json,}\"${m%/}/\""; done
+      [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
+      # 架构 alts：x86 条目为主，arm64 写进 alts，update.sh 按机器架构选用
+      if [ "$rel" = "bin/zeroclaw" ]; then
+        a_url="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
+        a_sha="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
+        a_size="${XIAOMAN_KERNEL_ARM64_SIZE:-55053840}"
+        if [ -n "$a_url" ]; then
+          extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
+        fi
+      elif [ "$rel" = "bin/magpie" ]; then
+        a_url="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
+        a_sha="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
+        a_size="${XIAOMAN_MAGPIE_ARM64_SIZE:-94437538}"
+        if [ -n "$a_url" ]; then
+          extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$a_sha\",\"size\":$a_size,\"url\":\"$a_url\"}]"
+        fi
+      fi
+    else
       [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
     fi
     printf '    {"path":"%s","sha256":"%s","size":%s%s}' "$rel" "$sum" "$size" "$extra"
     first=0
   done < <(find . -type f | sort)
-  # bin/zeroclaw 是大二进制，通常不进版本目录；用固定原生内核条目补上，
-  # 保证全新安装/热更新都拿到带原生 QQ 通道的内核（不再依赖旧 Release 的裸内核）。
-  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/native-qq-kernel-20261212/zeroclaw-qq-native-musl}"
-  KERNEL_SHA="${XIAOMAN_KERNEL_SHA256:-e7b428ae707f95134f9683fc151d41de5f44e7ea375cfec34041daaf8df1cb24}"
-  KERNEL_SIZE="${XIAOMAN_KERNEL_SIZE:-52936944}"
+  # bin/zeroclaw 是大二进制，通常不进版本目录；用固定条目补上（x86 主 + arm64 alts）
+  KERNEL_URL="${XIAOMAN_KERNEL_URL:-https://github.com/xiaomancv/xiaoman/releases/download/native-qq-vision-kernel-20261217/zeroclaw-qq-vision-musl}"
+  KERNEL_SHA="${XIAOMAN_KERNEL_SHA256:-dad3ef07b1c8a1aef4bde5edef1237247af9339bee6051570171917f184c52df}"
+  KERNEL_SIZE="${XIAOMAN_KERNEL_SIZE:-49783616}"
+  K_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
+  K_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
+  K_ARM_SIZE="${XIAOMAN_KERNEL_ARM64_SIZE:-55053840}"
   if [ ! -f bin/zeroclaw ] && [ -n "$KERNEL_URL" ]; then
     [ "$first" -eq 1 ] || printf ',\n'
     mirrors_json=""
     for m in ${XIAOMAN_MIRRORS:-}; do mirrors_json="${mirrors_json:+$mirrors_json,}\"${m%/}/\""; done
     extra=",\"url\":\"${KERNEL_URL}\""
     [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
+    [ -n "$K_ARM_URL" ] && extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$K_ARM_SHA\",\"size\":$K_ARM_SIZE,\"url\":\"$K_ARM_URL\"}]"
     printf '    {"path":"bin/zeroclaw","sha256":"%s","size":%s%s}' "$KERNEL_SHA" "$KERNEL_SIZE" "$extra"
+    first=0
+  fi
+  # bin/magpie：大二进制从 Release 下载
+  MAGPIE_URL="${XIAOMAN_MAGPIE_URL:-https://github.com/xiaomancv/xiaoman/releases/download/20261211.1/magpie}"
+  MAGPIE_SHA="${XIAOMAN_MAGPIE_SHA256:-0437a28db14f67cf679f95191865d24b3a068358286a234877d292e2ec461731}"
+  MAGPIE_SIZE="${XIAOMAN_MAGPIE_SIZE:-70243000}"
+  M_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
+  M_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
+  M_ARM_SIZE="${XIAOMAN_MAGPIE_ARM64_SIZE:-94437538}"
+  if [ ! -f bin/magpie ] && [ -n "$MAGPIE_URL" ]; then
+    [ "$first" -eq 1 ] || printf ',\n'
+    mirrors_json=""
+    for m in ${XIAOMAN_MIRRORS:-}; do mirrors_json="${mirrors_json:+$mirrors_json,}\"${m%/}/\""; done
+    extra=",\"url\":\"${MAGPIE_URL}\""
+    [ -n "$mirrors_json" ] && extra="$extra,\"mirrors\":[${mirrors_json%,}]"
+    [ -n "$M_ARM_URL" ] && extra="$extra,\"alts\":[{\"arch\":\"arm64\",\"sha256\":\"$M_ARM_SHA\",\"size\":$M_ARM_SIZE,\"url\":\"$M_ARM_URL\"}]"
+    printf '    {"path":"bin/magpie","sha256":"%s","size":%s%s}' "$MAGPIE_SHA" "$MAGPIE_SIZE" "$extra"
     first=0
   fi
   printf '\n  ]\n}\n'

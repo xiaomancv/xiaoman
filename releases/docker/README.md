@@ -1,6 +1,6 @@
 # 小满 Docker 部署
 
-镜像基于 `debian:12-slim`，构建时从仓库 `updates/` 拉程序并按 `manifest.json` 校验 SHA256。不需要本地预下载 142MB bin。
+镜像基于 `debian:12-slim`，构建时从仓库 `updates/` 拉程序并按 `manifest.json` 校验 SHA256。不需要本地预下载 142MB bin。支持 x86-64 与 arm64（`docker build --platform` / compose `platform`）。
 
 ## 一条命令直接跑（推荐）
 
@@ -16,7 +16,9 @@ docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data gh
 ## 本地构建与运行
 
 ```bash
-git clone --depth 1 https://github.com/xiaomancv/xiaoman.git
+# GitHub 或 Gitee 克隆皆可
+git clone --depth 1 https://gitee.com/ikyz/xiaoman.git   # 国内推荐
+# git clone --depth 1 https://github.com/xiaomancv/xiaoman.git
 cd xiaoman/releases/docker
 docker compose up -d --build
 docker compose logs -f
@@ -28,6 +30,8 @@ docker compose logs -f
 docker build -t xiaoman:latest -f Dockerfile .
 docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data xiaoman:latest
 ```
+
+arm64 主机直接在本机构建即可（Dockerfile 按 manifest `alts` 或架构感知下载；当前默认 UPDATES_URL 已指向 Gitee）。
 
 ## 数据与端口
 
@@ -44,14 +48,18 @@ docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data xi
 | `XIAOMAN_BIND_HOST` | 0.0.0.0 | 监听地址 |
 | `MAGPIE_WEB_KEY` | 空 | 留空自动生成；需固定填 16+ 位 |
 
-## 换镜像加速构建
+## 双源构建
 
 ```bash
-docker build --build-arg UPDATES_URL=https://github.com/xiaomancv/xiaoman/raw/main/updates -t xiaoman:latest .
+# Gitee（默认，国内稳）
+docker build --build-arg UPDATES_URL=https://gitee.com/ikyz/xiaoman/raw/main/updates -t xiaoman:latest .
+
+# GitHub
+docker build --build-arg UPDATES_URL=https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates -t xiaoman:latest .
 ```
 
-内核默认从 `native-qq-kernel-20261212` Release 下载并校验 SHA256；换内核用
-`--build-arg KERNEL_URL=... --build-arg KERNEL_SHA256=...`。
+内核兜底默认 `native-qq-vision-kernel-20261217` Release；换内核用
+`--build-arg KERNEL_URL=... --build-arg KERNEL_SHA256=...`。容器内热更源写在数据卷 `update.conf`，可在「设置 → 关于」改成 GitHub 或 Gitee。
 
 ## 首次使用
 

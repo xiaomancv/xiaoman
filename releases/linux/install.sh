@@ -1,32 +1,77 @@
 #!/usr/bin/env bash
-# 小满 Linux 一键安装（从 GitHub 仓库 updates/ 热更新源拉取）
-# 用法：curl -fsSL <本文件 raw 地址> | sudo bash
-#      或：sudo bash install.sh [-u 更新源URL] [-d 数据目录]
-# 可覆盖的环境变量：XM_REPO_RAW、XIAOMAN_UPDATE_URL、XIAOMAN_DATA_ROOT、
+# 小满 Linux 一键安装（GitHub / Gitee 双源，x86-64 + arm64/armbian）
+# 用法：
+#   curl -fsSL <本文件 raw 地址> | sudo bash
+#   sudo bash install.sh [-u 更新源URL] [-d 数据目录] [-s gitee|github|auto]
+# 从哪边拉到 VERSION，热更新源就写哪边（也可用 -u / XIAOMAN_UPDATE_URL / XM_SOURCE 覆盖）。
+# 可覆盖的环境变量：XM_SOURCE、XM_REPO_RAW、XIAOMAN_UPDATE_URL、XIAOMAN_DATA_ROOT、
 #   ZEROCLAW_PORT、AUTH_GATEWAY_PORT、MAGPIE_PORT、XIAOMAN_AUTOSTART
 set -euo pipefail
 
-REPO_RAW="${XM_REPO_RAW:-https://raw.githubusercontent.com/xiaomancv/xiaoman/main}"
+GITEE_RAW="${XM_GITEE_RAW:-https://gitee.com/ikyz/xiaoman/raw/main}"
+GH_RAW="${XM_GITHUB_RAW:-https://raw.githubusercontent.com/xiaomancv/xiaoman/main}"
 GITHUB_BASE="https://github.com/xiaomancv/xiaoman/releases/download"
-SRC="${XIAOMAN_UPDATE_URL:-${REPO_RAW}/updates/}"
+SRC="${XIAOMAN_UPDATE_URL:-}"
 DATA_ROOT="${XIAOMAN_DATA_ROOT:-/opt/xiaoman}"
+XM_SOURCE_OPT="${XM_SOURCE:-auto}"
 
-while getopts "u:d:" opt; do
+while getopts "u:d:s:" opt; do
   case "$opt" in
     u) SRC="$OPTARG" ;;
     d) DATA_ROOT="$OPTARG" ;;
-    *) echo "用法: install.sh [-u 更新源URL] [-d 数据目录]" >&2; exit 2 ;;
+    s) XM_SOURCE_OPT="$OPTARG" ;;
+    *) echo "用法: install.sh [-u 更新源URL] [-d 数据目录] [-s gitee|github|auto]" >&2; exit 2 ;;
   esac
 done
 SRC="${SRC%/}"
 
 [ "$(id -u)" -eq 0 ] || { echo "请用 root 运行" >&2; exit 1; }
-for c in curl tar sha256sum python3; do command -v "$c" >/dev/null 2>&1 || { echo "缺少 $c，请先安装" >&2; exit 1; }; done
+for c in curl tar sha256sum; do command -v "$c" >/dev/null 2>&1 || { echo "缺少 $c，请先安装" >&2; exit 1; }; done
+
+# 检测架构
+ARCH=$(uname -m)
+case "$ARCH" in
+  x86_64|amd64) ARCH_TOKEN="x86" ;;
+  aarch64|arm64) ARCH_TOKEN="arm64" ;;
+  *) ARCH_TOKEN="x86" ;;  # fallback
+esac
+
+# 双源探测：选定的更新源同时也是本次安装的下载源（从哪边装就从哪边更）
+# 优先级：显式 -u/XIAOMAN_UPDATE_URL > XM_SOURCE=gitee|github > auto（gitee 先、github 后）
+pick_source() {
+  local cand ok
+  if [ -n "$SRC" ]; then
+    echo "$SRC"; return 0
+  fi
+  case "$XM_SOURCE_OPT" in
+    gitee) cand="${GITEE_RAW}/updates/" ;;
+    github) cand="${GH_RAW}/updates/" ;;
+    auto|*)
+      for cand in "${GITEE_RAW}/updates/" "${GH_RAW}/updates/"; do
+        if curl -fsSL --noproxy '*' --connect-timeout 8 --max-time 20 -o /dev/null "${cand}VERSION" 2>/dev/null; then
+          echo "$cand"; return 0
+        fi
+      done
+      # 都不通时退回 gitee（国内更稳），下载阶段再走镜像
+      echo "${GITEE_RAW}/updates/"; return 0
+      ;;
+  esac
+  # 显式 gitee/github 时也探一次，失败给警告但仍用该源
+  if curl -fsSL --noproxy '*' --connect-timeout 8 --max-time 20 -o /dev/null "${cand}VERSION" 2>/dev/null; then
+    echo "$cand"
+  else
+    echo "警告：${cand} 暂时探不通，仍按指定源继续" >&2
+    echo "$cand"
+  fi
+}
 
 WORK="$(mktemp -d /tmp/xiaoman-net-install.XXXXXX)"
 trap 'rm -rf "$WORK"' EXIT
+SRC="$(pick_source)"
+SRC="${SRC%/}"
 echo "==> 更新源：$SRC"
 echo "==> 数据目录：$DATA_ROOT"
+echo "==> 检测架构：$ARCH_TOKEN"
 
 # 镜像前缀：与 update.sh 一致，优先走镜像再直连（本机跨境直连 GitHub 握手常要十几秒）
 MIRRORS="${XIAOMAN_MIRRORS:-https://ghfast.top/ https://gh-proxy.com/}"
@@ -47,11 +92,21 @@ echo "==> 拉取 VERSION 与 manifest.json"
 fetch VERSION "$WORK/VERSION"
 fetch manifest.json "$WORK/manifest.json"
 
-python3 - "$WORK/manifest.json" > "$WORK/files.txt" <<'PY'
+command -v python3 >/dev/null 2>&1 || { echo "缺少 python3，请先安装" >&2; exit 1; }
+python3 - "$WORK/manifest.json" "$ARCH_TOKEN" > "$WORK/files.txt" <<'PY'
 import json, sys
+arch = sys.argv[2] if len(sys.argv) > 2 else "x86"
 d = json.load(open(sys.argv[1], encoding="utf-8"))
 for f in d["files"]:
-    print("\t".join([f["path"], f["sha256"], str(f["size"]), f.get("url", ""), ",".join(f.get("mirrors", []))]))
+    sha, size, url = f["sha256"], str(f["size"]), f.get("url", "")
+    mirrors = ",".join(f.get("mirrors", []))
+    for alt in f.get("alts") or []:
+        if isinstance(alt, dict) and alt.get("arch") == arch:
+            sha = alt.get("sha256", sha)
+            size = str(alt.get("size", size))
+            url = alt.get("url", url)
+            break
+    print("\t".join([f["path"], sha, size, url, mirrors]))
 PY
 [ -s "$WORK/files.txt" ] || { echo "manifest 文件列表为空" >&2; exit 1; }
 N="$(wc -l < "$WORK/files.txt")"
@@ -84,6 +139,26 @@ done < "$WORK/files.txt"
 # 下载得到的二进制/脚本默认是 644，内部 install.sh 要求可执行
 chmod +x "$WORK/pkg/bin/zeroclaw" "$WORK/pkg/bin/magpie" 2>/dev/null || true
 chmod +x "$WORK/pkg/scripts/"*.sh 2>/dev/null || true
+
+# 架构兜底：manifest alts 未生效或包内仍是 x86 时，按 ARCH_TOKEN 强制换 bin
+if [ "$ARCH_TOKEN" = "arm64" ]; then
+  KERNEL_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
+  KERNEL_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
+  MAGPIE_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
+  MAGPIE_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
+  ensure_arm() {
+    local rel="$1" url="$2" want="$3" act=""
+    [ -f "$WORK/pkg/$rel" ] && act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
+    if [ "$act" = "$want" ]; then return 0; fi
+    echo "==> arm64 覆盖 $rel"
+    fetch "$url" "$WORK/pkg/$rel"
+    act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"
+    [ "$act" = "$want" ] || { echo "arm64 $rel 校验失败" >&2; exit 1; }
+    chmod +x "$WORK/pkg/$rel"
+  }
+  ensure_arm bin/zeroclaw "$KERNEL_ARM_URL" "$KERNEL_ARM_SHA"
+  ensure_arm bin/magpie "$MAGPIE_ARM_URL" "$MAGPIE_ARM_SHA"
+fi
 
 echo "==> 执行安装"
 XIAOMAN_UPDATE_URL="$SRC/" XIAOMAN_DATA_ROOT="$DATA_ROOT" \

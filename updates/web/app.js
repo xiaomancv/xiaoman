@@ -3143,6 +3143,11 @@ function connectChat(options = {}) {
         }
         appendStreamChunk(content);
       }
+    } else if (type === "thinking") {
+      // thinking 类型由内核发送，每帧内容片段，不创建新气泡，
+      // 只更新思考指示器，避免界面每帧都冒出一个新的 assistant 气泡
+      setThinking(true);
+      return;
     } else if (type === "approval_request") {
       showApprovalRequest(data);
     } else if (type === "error") {
@@ -4052,8 +4057,8 @@ async function renderAboutTab(box) {
     </div>
     <div class="card">
       <div class="card-title">更新地址</div>
-      <div class="muted">已内置 GitHub 仓库更新源，留空即使用内置地址；需要自建源时才填 HTTP(S) 地址或本机绝对路径。下载阶段只校验并暂存，不会中断服务。</div>
-      <div class="field" style="margin-top:10px"><label for="about-update-url">更新源地址（留空用内置）</label><input id="about-update-url" type="text" placeholder="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates"></div>
+      <div class="muted">已内置 GitHub / Gitee 双更新源（从哪边装就更哪边），留空即使用内置；也可填自建 HTTP(S) 或本机绝对路径。下载阶段只校验并暂存，不会中断服务。</div>
+      <div class="field" style="margin-top:10px"><label for="about-update-url">更新源地址（留空用内置；GitHub / Gitee 二选一）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates 或 GitHub raw"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
       <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
       <pre class="json" id="about-update-output" style="margin-top:10px">操作结果显示在这里</pre>

@@ -16,8 +16,28 @@ MAGPIE_PORT_BASE="${MAGPIE_PORT:-4430}"
 BIND_HOST="${XIAOMAN_BIND_HOST:-0.0.0.0}"
 SERVICE_USER="${XIAOMAN_USER:-root}"
 AUTO_START="${XIAOMAN_AUTOSTART:-1}"
-DEFAULT_UPDATE_URL="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates"
-UPDATE_URL="${XIAOMAN_UPDATE_URL:-$DEFAULT_UPDATE_URL}"
+# 双源：优先用调用方传入的 XIAOMAN_UPDATE_URL；否则探测 gitee/github，从哪边通就写哪边
+DEFAULT_UPDATE_URL="https://gitee.com/ikyz/xiaoman/raw/main/updates"
+GITEE_UPDATE_URL="https://gitee.com/ikyz/xiaoman/raw/main/updates"
+GITHUB_UPDATE_URL="https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates"
+detect_update_url() {
+  local cand
+  case "${XM_SOURCE:-auto}" in
+    gitee) echo "$GITEE_UPDATE_URL"; return 0 ;;
+    github) echo "$GITHUB_UPDATE_URL"; return 0 ;;
+  esac
+  for cand in "$GITEE_UPDATE_URL" "$GITHUB_UPDATE_URL"; do
+    if curl -fsSL --noproxy '*' --connect-timeout 6 --max-time 15 -o /dev/null "${cand}/VERSION" 2>/dev/null; then
+      echo "$cand"; return 0
+    fi
+  done
+  echo "$DEFAULT_UPDATE_URL"
+}
+if [ -n "${XIAOMAN_UPDATE_URL:-}" ] && [ "${XIAOMAN_UPDATE_URL}" != "https://UPDATE_HOST/xiaoman-updates/" ]; then
+  UPDATE_URL="${XIAOMAN_UPDATE_URL}"
+else
+  UPDATE_URL="$(detect_update_url)"
+fi
 
 log() { echo "[xiaoman] $*"; }
 die() { echo "[xiaoman] 错误：$*" >&2; exit 1; }
@@ -153,15 +173,18 @@ cp -f "$SOURCE_DIR/config.toml.example" "$APP_DIR"/ 2>/dev/null || true
 [ -f "$SOURCE_DIR/VERSION" ] && cp -f "$SOURCE_DIR/VERSION" "$APP_DIR"/
 touch "$APP_DIR/.xiaoman-installed"
 
-# 更新源配置（客户可改；默认随包里的 UPDATE_URL 决定）
+# 更新源配置（客户可改；默认随包里的 UPDATE_URL 决定，从哪边装就写哪边）
 if [ ! -s "$DATA_ROOT/update.conf" ]; then
   cat > "$DATA_ROOT/update.conf" <<EOF
 # 小满热更新源：一个目录 URL，里面放 manifest.json 和增量包
-XIAOMAN_UPDATE_URL="${UPDATE_URL:-$DEFAULT_UPDATE_URL}"
+# GitHub: https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates/
+# Gitee:  https://gitee.com/ikyz/xiaoman/raw/main/updates/
+XIAOMAN_UPDATE_URL="${UPDATE_URL%/}/"
 # 大文件（内核/magpie）从 GitHub Releases 下载慢时，按顺序尝试这些镜像前缀（空格分隔）
 XIAOMAN_MIRRORS="https://ghfast.top/ https://gh-proxy.com/"
 EOF
   chmod 600 "$DATA_ROOT/update.conf"
+  log "热更新源：${UPDATE_URL%/}/"
 fi
 
 # ---------- 4. 配置（首次生成，不覆盖已有） ----------

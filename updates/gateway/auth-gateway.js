@@ -993,8 +993,12 @@ async function handleUpdateApi(req, res, action) {
 
 // ---------- 小满插件市场（发现/导入/卸载，代浏览器下载落盘） ----------
 const MARKET_SOURCE_FILE = path.join(DATA_DIR, "market-source.json");
-const DEFAULT_MARKET_SOURCE = process.env.XIAOMAN_MARKET_SOURCE_URL ||
-  "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json";
+// 双源插件市场：gitee 优先（国内稳），github 兜底；可用 env 覆盖
+const MARKET_SOURCES = (process.env.XIAOMAN_MARKET_SOURCE_URL ||
+  "https://gitee.com/ikyz/xiaoman/raw/main/plugins/manifest.json " +
+  "https://raw.githubusercontent.com/xiaomancv/xiaoman/main/plugins/manifest.json"
+).split(/\s+/).filter(Boolean);
+const DEFAULT_MARKET_SOURCE = MARKET_SOURCES[0];
 
 function readMarketSource() {
   try {
@@ -1002,6 +1006,8 @@ function readMarketSource() {
     return saved || DEFAULT_MARKET_SOURCE;
   } catch { return DEFAULT_MARKET_SOURCE; }
 }
+// 双源列表（前端「发现」可选；未保存自定义源时按序探测）
+function marketSourceList() { return MARKET_SOURCES.slice(); }
 function writeMarketSource(url) {
   fs.writeFileSync(MARKET_SOURCE_FILE, JSON.stringify({ url }), { mode: 0o600 });
 }

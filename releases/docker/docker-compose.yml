@@ -4,7 +4,9 @@ services:
       context: .
       dockerfile: Dockerfile
       args:
-        UPDATES_URL: https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
+        # 双源：Gitee（国内推荐）或 GitHub raw
+        UPDATES_URL: https://gitee.com/ikyz/xiaoman/raw/main/updates
+        # UPDATES_URL: https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates
     image: xiaoman:latest
     container_name: xiaoman
     restart: unless-stopped

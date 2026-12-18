@@ -177,11 +177,33 @@ health_ok() {
   done
   return 1
 }
+# 归一化本机架构：x86_64→x86，aarch64/arm64→arm64（与 manifest alts[].arch 对齐）
+arch_token() {
+  case "$(uname -m)" in
+    x86_64|amd64) echo x86 ;;
+    aarch64|arm64) echo arm64 ;;
+    *) echo x86 ;;
+  esac
+}
+# 输出：path \t sha256 \t size \t url \t mirrors
+# bin 条目带 alts 且命中本机架构时，用 alts 覆盖 sha/size/url（arm64 装机热更走这里）
 filelist() {
-  XM_MANIFEST="$1" node -e '
+  XM_MANIFEST="$1" XM_ARCH="${XM_ARCH:-$(arch_token)}" node -e '
     const fs=require("fs");
     const m=JSON.parse(fs.readFileSync(process.env.XM_MANIFEST,"utf8"));
-    for (const f of (m.files||[])) console.log(`${f.path}\t${f.sha256}\t${f.size}\t${f.url||""}\t${(f.mirrors||[]).join(",")}`);
+    const arch=process.env.XM_ARCH||"x86";
+    for (const f of (m.files||[])) {
+      let sha=f.sha256, size=f.size, url=f.url||"";
+      if (Array.isArray(f.alts)) {
+        const alt=f.alts.find(a=>a && a.arch===arch);
+        if (alt) {
+          if (alt.sha256) sha=alt.sha256;
+          if (alt.size!=null) size=alt.size;
+          if (alt.url) url=alt.url;
+        }
+      }
+      console.log(`${f.path}\t${sha}\t${size}\t${url}\t${(f.mirrors||[]).join(",")}`);
+    }
   '
 }
 BACKUP=""

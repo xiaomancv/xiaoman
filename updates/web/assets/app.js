@@ -1842,10 +1842,43 @@ async function ensureReady() {
 }
 
 function updateBannerHtml() {
-  // 顶部不再自动提醒有更新（用户定档：不要一直提醒）；待生效状态保留提示
   const info = state.updateInfo;
-  if (!info || !info.available || info.state !== "pending") return "";
-  return `<div class="update-banner pending"><span>新版 ${escapeHtml(info.pending || info.remote || "")} 已下载，尚未重启生效。</span><button class="btn primary" id="update-apply-top">重启生效</button></div>`;
+  if (!info || !info.available) return "";
+  // 已下载待生效：给「重启生效」
+  if (info.state === "pending") {
+    return `<div class="update-banner pending"><span>新版 ${escapeHtml(info.pending || info.remote || "")} 已下载，尚未重启生效。</span><button class="btn primary" id="update-apply-top">重启生效</button></div>`;
+  }
+  // 探测到有新版：给「下载更新」，点击直接去「关于」页
+  if (info.hasUpdate && info.remote) {
+    return `<div class="update-banner"><span>发现新版 ${escapeHtml(info.remote)}，当前 ${escapeHtml(info.current || "-")}。</span><button class="btn primary" id="update-open-top">下载更新</button></div>`;
+  }
+  return "";
+}
+
+// 下载新版。「关于」页和首页横条共用：地址优先取「关于」页输入框里的自定义地址，
+// 没有就取当前选中的源预设。
+async function runUpdateDownload(button, setMsg, setOutput, after) {
+  button.disabled = true;
+  button.textContent = "下载中…";
+  if (setMsg) setMsg("正在下载并校验新版，服务不会中断。");
+  try {
+    const custom = document.getElementById("about-update-url");
+    const sources = (state.updateInfo && state.updateInfo.sources) || [];
+    const current = state.updateSource || (sources[0] && sources[0].id) || "";
+    const preset = (sources.find((s) => s.id === current) || {}).url || "";
+    const url = (custom && custom.value.trim()) || preset;
+    const r = await api("/auth/update/download", { method: "POST", body: { url } });
+    if (setMsg) setMsg("新版已下载校验，点击「重启生效」才会中断服务。");
+    if (setOutput) setOutput(r.output || "完成");
+    state.updateInfo = null;
+    await refreshUpdateBanner();
+    if (after) await after();
+  } catch (error) {
+    if (setMsg) setMsg(`下载失败：${error.message}`);
+    if (setOutput) setOutput(error.message);
+    button.disabled = false;
+    button.textContent = "下载更新";
+  }
 }
 
 async function applyUpdateWithConfirm() {
@@ -1944,11 +1977,11 @@ async function refreshUpdateBanner() {
   if (!slot) return;
   slot.innerHTML = updateBannerHtml();
   const open = document.getElementById("update-open-top");
-  if (open) open.onclick = async () => {
+  if (open) open.onclick = () => runUpdateDownload(open, null, null, async () => {
     state.page = "settings";
     state.setting = "about";
     await renderApp();
-  };
+  });
   const apply = document.getElementById("update-apply-top");
   if (apply) apply.onclick = applyUpdateWithConfirm;
 }
@@ -1972,12 +2005,16 @@ async function renderApp() {
     return;
   }
   if (!state.updateInfo && !state.updateStatusBusy) {
-    // 静默拉一次更新状态：只用于「待生效」提示与设置页显示，不弹提醒（用户定档）
+    // 静默拉一次更新状态：带 probe，这样首页横条能提示「发现新版」。
+    // 后端 probe 走 check-fast（只拉 VERSION 比版本号），慢源也就多等一会儿，
+    // 而且是异步的，不阻塞首屏渲染。
     state.updateStatusBusy = true;
-    api("/auth/update/status").then((info) => {
-      state.updateInfo = info || null;
-      refreshUpdateBanner();
-    }).catch(() => {}).finally(() => { state.updateStatusBusy = false; });
+    const src = state.updateSource || "";
+    api(`/auth/update/status?probe=1${src ? `&source=${encodeURIComponent(src)}` : ""}`, { timeoutMs: 120000 })
+      .then((info) => {
+        state.updateInfo = info || null;
+        refreshUpdateBanner();
+      }).catch(() => {}).finally(() => { state.updateStatusBusy = false; });
   }
   if (state.page === "conversation" && (!state.settingsLoaded || state.settingsAgent !== state.agent)) {
     // 不阻塞首屏：先出页面，设置回来再局部刷新下拉与按钮
@@ -4718,6 +4755,12 @@ async function renderAboutTab(box) {
     box.innerHTML = `<div class="error">读取更新状态失败：${escapeHtml(error.message)}</div>`;
     return;
   }
+  // 探测结果优先：check 按钮探测成功后把结果存进 state.updateInfo，
+  // 这里再拉一次不带 probe 的 status 会把 remote/hasUpdate 抹掉，
+  // 「下载更新」按钮刚出现就消失。
+  if (state.updateInfo && state.updateInfo.probed && !info.probed) {
+    info = { ...info, ...state.updateInfo, sources: info.sources };
+  }
   state.updateInfo = info;
   await refreshUpdateBanner();
   const sources = Array.isArray(info.sources) ? info.sources : [];
@@ -4805,24 +4848,7 @@ async function renderAboutTab(box) {
     }
   };
   const download = document.getElementById("about-download");
-  if (download) download.onclick = async () => {
-    download.disabled = true;
-    download.textContent = "下载中…";
-    setMsg("正在下载并校验新版，服务不会中断。");
-    try {
-      const r = await api("/auth/update/download", { method: "POST", body: {
-        url: document.getElementById("about-update-url").value.trim(),
-      } });
-      setMsg("新版已下载校验，点击「重启生效」才会中断服务。");
-      setOutput(r.output || "完成");
-      await renderAboutTab(box);
-    } catch (error) {
-      setMsg(`下载失败：${error.message}`);
-      setOutput(error.message);
-      download.disabled = false;
-      download.textContent = "下载更新";
-    }
-  };
+  if (download) download.onclick = () => runUpdateDownload(download, setMsg, setOutput, () => renderAboutTab(box));
   const apply = document.getElementById("about-apply");
   if (apply) apply.onclick = applyUpdateWithConfirm;
   const cancel = document.getElementById("about-cancel");

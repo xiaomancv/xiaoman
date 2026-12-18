@@ -1,8 +1,8 @@
 {
-  "version": "20261218.11",
-  "generated": "2026-12-18T14:37:04Z",
+  "version": "20261218.12",
+  "generated": "2026-12-18T14:38:58Z",
   "files": [
-    {"path":"VERSION","sha256":"e2edbaa30317e43d5d9c7e77120d009f252cc82639560b4d8b713351607058ea","size":12},
+    {"path":"VERSION","sha256":"8bec6e6131fc1c9787bd5bcc5ff2f5003ec71b79dfa01a80c5367f26e3839fac","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
     {"path":"gateway/auth-gateway.js","sha256":"f9976a59c727d00779cf7f5e13720f3e6ee4a54fac372d70e0d852476d1d039a","size":206331},
     {"path":"scripts/docker-entrypoint.sh","sha256":"d3051a652a6dcc8f5cd1f445201058ec746069b50249d15f654b670ea36d12cb","size":4397},

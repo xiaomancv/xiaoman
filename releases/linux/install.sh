@@ -260,10 +260,10 @@ chmod +x "$WORK/pkg/scripts/"*.sh 2>/dev/null || true
 
 # 架构兜底：manifest alts 未生效或包内仍是 x86 时，按 ARCH_TOKEN 强制换 bin
 if [ "$ARCH_TOKEN" = "arm64" ]; then
-  KERNEL_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/zeroclaw-aarch64-musl}"
-  KERNEL_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-829352b58aed2b34f7da6e2f3e2333af7bae8d0f427b6cd5aed324ceffffbb4a}"
-  MAGPIE_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/multiarch-assets-20261218/magpie-linux-arm64}"
-  MAGPIE_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-15467589d107134bee3f12fdfdd84ae1c4a73fea787d18bca1f3c214533bdf89}"
+  KERNEL_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/arm64-kernel-15/zeroclaw-aarch64-musl}"
+  KERNEL_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
+  MAGPIE_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218/magpie-linux-arm64}"
+  MAGPIE_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-59de04257e02c1a1c278f7ba14a0b92a247af4d09724aadc5a7175a4f00ac9b9}"
   ensure_arm() {
     local rel="$1" url="$2" want="$3" act=""
     [ -f "$WORK/pkg/$rel" ] && act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"

@@ -58,7 +58,7 @@ docker build --build-arg UPDATES_URL=https://gitee.com/ikyz/xiaoman/raw/main/upd
 docker build --build-arg UPDATES_URL=https://raw.githubusercontent.com/xiaomancv/xiaoman/main/updates -t xiaoman:latest .
 ```
 
-内核兜底默认 `native-qq-vision-kernel-20261217` Release；换内核用
+内核兜底默认 `native-stream-kernel-15` Release；换内核用
 `--build-arg KERNEL_URL=... --build-arg KERNEL_SHA256=...`。容器内热更源写在数据卷 `update.conf`，可在「设置 → 关于」改成 GitHub 或 Gitee。
 
 ## 首次使用

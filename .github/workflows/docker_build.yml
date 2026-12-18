@@ -71,11 +71,14 @@ jobs:
           path: xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz
           retention-days: 30
 
+      # gh release upload 要在 git 仓库里跑：checkout 把仓库放在 repo/ 下，
+      # 这里的工作目录必须是它，否则报 "not a git repository"。
       - name: Publish release asset
         if: startsWith(github.ref, 'refs/tags/')
+        working-directory: repo
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release upload "${GITHUB_REF_NAME}" \
-            "xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz" \
+            "../xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz" \
             --clobber

@@ -4065,13 +4065,6 @@ function renderUploadPreview() {
   }).join("");
 }
 
-function formatBytes(bytes) {
-  const n = Number(bytes) || 0;
-  if (n < 1024) return `${n}B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(0)}KB`;
-  return `${(n / 1024 / 1024).toFixed(1)}MB`;
-}
-
 // 移除一个待发附件：预览卡片和待发列表里的 marker 都要一起去掉，
 // 否则用户删了卡片、消息里还留着 marker，模型会读到不该读的文件。
 function removePendingUpload(id) {

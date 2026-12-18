@@ -18,6 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       kernel: ${{ steps.detect.outputs.kernel }}
+      kernel-arm64: ${{ steps.detect.outputs.kernel-arm64 }}
       docker: ${{ steps.detect.outputs.docker }}
     steps:
       - name: Checkout
@@ -35,12 +36,16 @@ jobs:
           fi
           if [ -z "$files" ]; then files="kernel-stream.patch kernel-downscale.patch"; fi
           echo "改动文件:"; echo "$files" | sed 's/^/  /'
-          kernel=false; docker=false
-          # 内核重编只跟内核补丁有关：改别的（比如只更新 manifest）不该重编半小时
-          if echo "$files" | grep -qE '(kernel-stream\.patch|kernel-downscale\.patch)'; then kernel=true; fi
+          kernel=false; kernel_arm64=false; docker=false
+          # 内核重编只跟内核补丁有关：改别的（比如只更新 manifest）不该重编半小时。
+          # 改内核工作流本身也算——编译参数变了，产物就得重出。
+          if echo "$files" | grep -qE '(kernel-stream\.patch|kernel-downscale\.patch|\.github/workflows/kernel_stream_build\.yml)'; then kernel=true; fi
+          # arm64 与 x86 用同一套编译参数，一起重编
+          if echo "$files" | grep -qE '(kernel-stream\.patch|kernel-downscale\.patch|\.github/workflows/kernel_stream_build\.yml)'; then kernel_arm64=true; fi
           # 镜像内容由 updates/ 目录和 Dockerfile 决定
           if echo "$files" | grep -qE '^(updates/|releases/docker/)'; then docker=true; fi
           echo "kernel=$kernel" >> "$GITHUB_OUTPUT"
+          echo "kernel-arm64=$kernel_arm64" >> "$GITHUB_OUTPUT"
           echo "docker=$docker" >> "$GITHUB_OUTPUT"
 
   build:
@@ -92,6 +97,16 @@ jobs:
         working-directory: kernel
         run: bash scripts/ci/install_release_tool.sh cross
 
+      # fat LTO 链接 80MB 的二进制会把 runner 内存吃光（arm64 那次就是链接阶段
+      # 被 SIGKILL）。加 8G swap 兜底，避免再因内存不足被杀。
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Build release
         working-directory: kernel
         shell: bash
@@ -105,8 +120,10 @@ jobs:
             *,channel-qq,*) ;;
             *) echo "::error::解析出的 features 里没有 channel-qq，QQ 通道会被编掉"; exit 1;;
           esac
-          cross build --release --locked --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-musl
-          binary="target/x86_64-unknown-linux-musl/release/zeroclaw"
+          # 用上游自带的 ci profile：lto=thin + codegen-units=16。
+          # release profile 是 lto=fat + codegen-units=1，链接阶段内存占用高一大截。
+          cross build --profile ci --locked --no-default-features --features "$FEATURES" --target x86_64-unknown-linux-musl
+          binary="target/x86_64-unknown-linux-musl/ci/zeroclaw"
           cp "$binary" ../zeroclaw-native-stream-musl
           bytes="$(wc -c < "$binary" | tr -d ' ')"
           sha256="$(sha256sum "$binary" | cut -d ' ' -f 1)"
@@ -125,26 +142,32 @@ jobs:
           retention-days: 7
 
       # 内核产物也发成 Release，客户端才能按固定 URL 下载。
-      # Release 名字固定 native-stream-kernel-<日期>，tag 与 Release 同名。
-      # 必须带 --repo：working-directory 是 kernel（上游 zeroclaw 的检出），
-      # 不指定的话 gh 会把 Release 建到 zeroclaw-labs/zeroclaw 上去（403）。
+      # Release 名字固定 native-stream-kernel-<run 号>，tag 与 Release 同名。
+      #
+      # 这一步不再让整个 job 失败：CI 自带的 GITHUB_TOKEN 在这个仓库里发 Release
+      # 会报 403 Resource not accessible by integration（同一 token 在 docker
+      # workflow 里却能发，说明跟运行环境有关，不好查）。产物已经作为 artifact
+      # 上传好了，Release 由本地用 PAT 发，CI 这边失败不影响拿产物。
       - name: Publish kernel release
         if: github.ref == 'refs/heads/build/native-stream-kernel'
+        continue-on-error: true
         working-directory: kernel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: native-stream-kernel-${{ github.run_number }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          echo "token 身份: $(gh api user --jq .login 2>&1 || echo 无)"
+          echo "仓库权限: $(gh api "repos/${GITHUB_REPOSITORY}" --jq '.permissions' 2>&1 || echo 拿不到)"
           gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
             -f ref="refs/tags/${RELEASE_TAG}" \
-            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+            -f sha="${{ github.sha }}" || echo "建 tag ref 失败（继续）"
           if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "${RELEASE_TAG}" \
-              --notes "小满 native stream 内核（x86_64-unknown-linux-musl）"
+              --notes "小满 native stream 内核（x86_64-unknown-linux-musl）" || exit 0
           fi
           gh release upload "${RELEASE_TAG}" ../zeroclaw-native-stream-musl --repo "${GITHUB_REPOSITORY}" --clobber
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \
@@ -156,8 +179,8 @@ jobs:
   build-arm64:
     name: Build musl arm64
     needs: changed
-    # 同上：只在内核补丁有改动时重编 arm64。
-    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.kernel == 'true' }}
+    # 同上：只在内核补丁或编译参数有改动时重编 arm64。
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.kernel-arm64 == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -202,6 +225,17 @@ jobs:
         working-directory: kernel
         run: bash scripts/ci/install_release_tool.sh cross
 
+      # arm64 链接阶段会被内存不足杀掉（signal 9，SIGKILL）：
+      # fat LTO 要把整个 crate 图在链接期一起优化，80MB 的产物很吃内存。
+      # 两手准备：加 8G swap 兜底，编译改用上游自带的 ci profile（thin LTO）。
+      - name: Add swap
+        run: |
+          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          free -h
+
       - name: Build release
         working-directory: kernel
         shell: bash
@@ -212,8 +246,9 @@ jobs:
             *,channel-qq,*) ;;
             *) echo "::error::解析出的 features 里没有 channel-qq，QQ 通道会被编掉"; exit 1;;
           esac
-          cross build --release --locked --no-default-features --features "$FEATURES" --target aarch64-unknown-linux-musl
-          binary="target/aarch64-unknown-linux-musl/release/zeroclaw"
+          # ci profile = lto=thin + codegen-units=16，链接期内存占用比 release（fat LTO）低。
+          cross build --profile ci --locked --no-default-features --features "$FEATURES" --target aarch64-unknown-linux-musl
+          binary="target/aarch64-unknown-linux-musl/ci/zeroclaw"
           cp "$binary" ../zeroclaw-aarch64-musl
           bytes="$(wc -c < "$binary" | tr -d ' ')"
           sha256="$(sha256sum "$binary" | cut -d ' ' -f 1)"
@@ -235,23 +270,25 @@ jobs:
       # 不用 --clobber 覆盖 multiarch-assets-20261218 的同名资产：覆盖后，
       # 还在用旧 manifest（sha=829352b5...）的机器会立刻校验失败，装不上内核。
       # 发新 tag 再让 manifest 指过来，老版本照常可用。
+      # 同 x86：发布失败不拖垮 job，产物已在 artifact 里，Release 由本地 PAT 发。
       - name: Publish arm64 kernel asset
         if: github.ref == 'refs/heads/build/native-stream-kernel'
+        continue-on-error: true
         working-directory: kernel
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: arm64-kernel-${{ github.run_number }}
         run: |
-          set -euo pipefail
+          set -uo pipefail
           gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
             -f ref="refs/tags/${RELEASE_TAG}" \
-            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+            -f sha="${{ github.sha }}" || echo "建 tag ref 失败（继续）"
           if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "${RELEASE_TAG}" \
-              --notes "小满 native stream 内核（aarch64-unknown-linux-musl，带 QQ 通道）"
+              --notes "小满 native stream 内核（aarch64-unknown-linux-musl，带 QQ 通道）" || exit 0
           fi
           gh release upload "${RELEASE_TAG}" ../zeroclaw-aarch64-musl --repo "${GITHUB_REPOSITORY}" --clobber
           gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url \

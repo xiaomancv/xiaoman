@@ -1356,6 +1356,9 @@ const state = {
   // 已注过人设的会话 id → 该会话当前人设 id。同一人设连着发时只在切换后的
   // 第一条消息注入一次，否则人设会跟着历史一条条累积，白烧上下文。
   personaTurns: {},
+  // 内核裁剪历史后，之前注在老轮次里的人设块会被一起丢掉，人设随之失效。
+  // 收到裁剪信号就把这个会话的人设标记为「已失效」，下一条消息重新注一次。
+  personaStale: {},
 };
 
 const app = document.getElementById("app");
@@ -1794,6 +1797,9 @@ async function loadSessionView(sessionId) {
     const applied = detectPersonaApplied(list);
     if (applied) state.personaTurns[sessionId] = applied;
     else delete state.personaTurns[sessionId];
+    // 老轮次被内核裁剪成占位符后，库里的原文里已没有人设块，反推必然得到空，
+    // 这时把「已注过」记成空是对的（下一条会重注）。但如果库里有较新的轮次仍带
+    // 人设块而更早的被裁了，反推会拿到较新那轮的人设，状态仍然正确，无需特殊处理。
   }
   return restoreUnsentMessages(sessionId, list);
 }
@@ -3642,6 +3648,12 @@ function connectChat(options = {}) {
       state.contextCompacting = true;
       updateSpeedChip();
     }
+    // 内核裁剪历史时，老轮次里的正文会被替换成占位符。人设块是拼在正文里的，
+    // 一并被裁掉，模型就看不到人设了。收到裁剪信号就把人设标记为失效，
+    // 下一条消息重新注一次（内核只丢最老轮次，最新一轮必在，人设必然回到上下文）。
+    if (["history_trimmed", "history_compacted", "context_compact", "compacting", "compression"].includes(type)) {
+      if (state.sessionId) state.personaStale[state.sessionId] = true;
+    }
     if (type === "done" || type === "aborted") {
       const inTok = typeof data.last_input_tokens === "number" ? data.last_input_tokens
         : (typeof data.input_tokens === "number" ? data.input_tokens : 0);
@@ -3779,16 +3791,21 @@ function sendMessage() {
   // 聊到第 10 轮，历史里就有 10 份人设，白烧上下文。现在历史里的人设份数恒定。
   // 换回「默认人设」时注入一条撤销说明，让模型知道人设变了（否则旧人设还在上下文里）。
   // 判定用「人设 id + 内容指纹」：改了人设正文也算换了人设，下一条重新注一次。
+  // 内核裁剪历史时会把老轮次整条替换掉，人设块是拼在正文里的，一并被丢，
+  // 人设就失效了。收到裁剪信号会置 personaStale，这里据此再注一次：内核只丢最老
+  // 轮次，最新一轮必在上下文里，人设必然回到模型眼前。
   const personaId = sessionPersonaId(state.sessionId);
   const personaPrompt = sessionPersonaPrompt(state.sessionId);
   const targetState = personaTargetState(state.sessionId);
   const appliedState = state.personaTurns[state.sessionId] || "";
+  const personaStale = !!state.personaStale[state.sessionId];
   let personaPrefix = "";
-  if (!steering && personaNeedsInjection(appliedState, targetState)) {
+  if (!steering && (personaNeedsInjection(appliedState, targetState) || (personaStale && personaId))) {
     personaPrefix = personaId
       ? personaBlock(personaPrompt, personaId, personaRev(personaPrompt))
       : personaBlock("本会话已切回默认人设，忽略此前的人设设定，按你本来的风格回答。", PERSONA_RESET_ID, "0");
     state.personaTurns[state.sessionId] = targetState;
+    delete state.personaStale[state.sessionId];
   }
   const wireText = personaPrefix + text;
   appendMessage("user", text);

@@ -98,14 +98,24 @@ jobs:
         run: bash scripts/ci/install_release_tool.sh cross
 
       # fat LTO 链接 80MB 的二进制会把 runner 内存吃光（arm64 那次就是链接阶段
-      # 被 SIGKILL）。加 8G swap 兜底，避免再因内存不足被杀。
+      # 被 SIGKILL）。加 swap 兜底，避免再因内存不足被杀。
+      # swap 只是兜底，runner 上不一定能建（/swapfile 可能已被占用），失败就继续。
       - name: Add swap
         run: |
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set +e
+          for f in /swapfile-xm /mnt/swapfile-xm "$RUNNER_TEMP/swapfile"; do
+            sudo rm -f "$f" 2>/dev/null
+            if sudo fallocate -l 8G "$f" 2>/dev/null || sudo dd if=/dev/zero of="$f" bs=1M count=8192 2>/dev/null; then
+              sudo chmod 600 "$f" 2>/dev/null
+              if sudo mkswap "$f" >/dev/null 2>&1 && sudo swapon "$f" 2>/dev/null; then
+                echo "swap 已启用: $f"
+                break
+              fi
+            fi
+            sudo rm -f "$f" 2>/dev/null
+          done
           free -h
+          exit 0
 
       - name: Build release
         working-directory: kernel
@@ -227,14 +237,24 @@ jobs:
 
       # arm64 链接阶段会被内存不足杀掉（signal 9，SIGKILL）：
       # fat LTO 要把整个 crate 图在链接期一起优化，80MB 的产物很吃内存。
-      # 两手准备：加 8G swap 兜底，编译改用上游自带的 ci profile（thin LTO）。
+      # 两手准备：加 swap 兜底，编译改用上游自带的 ci profile（thin LTO）。
+      # swap 只是兜底，runner 上不一定能建（/swapfile 可能已被占用），失败就继续。
       - name: Add swap
         run: |
-          sudo fallocate -l 8G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=8192
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          set +e
+          for f in /swapfile-xm /mnt/swapfile-xm "$RUNNER_TEMP/swapfile"; do
+            sudo rm -f "$f" 2>/dev/null
+            if sudo fallocate -l 8G "$f" 2>/dev/null || sudo dd if=/dev/zero of="$f" bs=1M count=8192 2>/dev/null; then
+              sudo chmod 600 "$f" 2>/dev/null
+              if sudo mkswap "$f" >/dev/null 2>&1 && sudo swapon "$f" 2>/dev/null; then
+                echo "swap 已启用: $f"
+                break
+              fi
+            fi
+            sudo rm -f "$f" 2>/dev/null
+          done
           free -h
+          exit 0
 
       - name: Build release
         working-directory: kernel

@@ -1565,7 +1565,24 @@ async function api(path, options = {}) {
   const isObjectBody = options.body && !isForm && typeof options.body === "object" && !(options.body instanceof ArrayBuffer) && !ArrayBuffer.isView(options.body);
   if (isObjectBody) options = { ...options, body: JSON.stringify(options.body) };
   if (options.body && !isForm && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
-  const response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin" });
+  // 给每次请求加超时。网关在探测模型时可能顺手 reload 内核，内核 reload 期间
+  // 新请求会排队甚至挂住；没有超时的话前端的按钮会永远停在「正在测试」。
+  const timeoutMs = Number(options.timeoutMs || 30000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let response;
+  try {
+    response = await fetch(path, { ...options, headers, cache: "no-store", credentials: "same-origin", signal: controller.signal });
+  } catch (error) {
+    if (error && error.name === "AbortError") {
+      const timeout = new Error(`请求超时（${Math.round(timeoutMs / 1000)} 秒没响应）`);
+      timeout.timeout = true;
+      throw timeout;
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
   const text = await response.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
@@ -3036,8 +3053,10 @@ const APPROVAL_TOOL_NAMES = {
   cron: "管理定时任务",
 };
 
-// arguments_summary 可能是 JSON 字符串（如 {"command":"cat ..."}）或自由文本，
-// 尽量解析出关键字段，逐行给中文标签；解析不了就原样展示。
+// arguments_summary 有三种形态，都得能翻成人话：
+//   1) JSON 字符串：{"command":"cat ..."}
+//   2) 内核自造的「键: 值」串：approved: false, command: cat SOUL.md; pwd; ls
+//   3) 自由文本（多半就是命令本身）
 function describeApprovalArgs(tool, summary) {
   const raw = String(summary || "").trim();
   if (!raw) return { title: "", lines: [] };
@@ -3060,6 +3079,12 @@ function describeApprovalArgs(tool, summary) {
     new_string: "改为",
     timeout_secs: "超时时间（秒）",
     timeout: "超时时间（秒）",
+    tool: "要调用的工具",
+    tool_name: "要调用的工具",
+    reason: "原因",
+    risk: "风险等级",
+    risk_level: "风险等级",
+    description: "说明",
   };
   if (obj && typeof obj === "object") {
     for (const [key, value] of Object.entries(obj)) {
@@ -3069,11 +3094,65 @@ function describeApprovalArgs(tool, summary) {
     }
     if (lines.length) return { title: "", lines };
   }
+  // 形态 2：内核的「键: 值, 键: 值」摘要。
+  // approved 是内核给出的审批标记，不是客户要看的参数，单独翻成一句人话放在最前面。
+  const kv = parseKeyValueSummary(raw);
+  if (kv) {
+    const { pairs, rest } = kv;
+    const out = [];
+    const approved = pairs.find(([k]) => k === "approved");
+    if (approved) {
+      const truthy = /^(true|yes|1)$/i.test(approved[1]);
+      out.push(truthy ? "这项操作已被标记为自动批准" : "这项操作需要你点头才能继续");
+    }
+    for (const [key, value] of pairs) {
+      if (key === "approved") continue;
+      const label = FIELD_LABELS[key] || FIELD_LABELS[key.replace(/_args$/, "")] || key;
+      out.push(`${label}：${value}`);
+    }
+    // 剩下的自由文本（命令里带逗号时会被截断）单独补一行，避免把命令显示残缺。
+    if (rest) out.push(rest);
+    if (out.length) return { title: "", lines: out };
+  }
   // shell 工具但摘要不是 JSON：整个摘要大概率就是命令本身
   if ((tool === "shell" || tool === "bash" || tool === "exec") && !/[a-zA-Z]{4,}\s*[:：]/.test(raw)) {
     return { title: "", lines: [`要运行的命令：${raw}`] };
   }
   return { title: raw, lines: [] };
+}
+
+// 解析内核的「键: 值」摘要：approved: false, command: cat SOUL.md; pwd; ls
+// 规则：只认小写开头的已知键名（键里可含下划线），值吃到下一个「, 键名: 」之前。
+// 这样命令里的逗号不会把后半截误当成新键。
+const SUMMARY_KEYS = new Set([
+  "approved", "command", "cmd", "path", "file_path", "cwd", "url", "pattern", "query",
+  "content", "old_string", "new_string", "timeout", "timeout_secs", "reason", "risk",
+  "risk_level", "tool", "tool_name", "description",
+]);
+function parseKeyValueSummary(raw) {
+  const text = String(raw || "");
+  const re = /(?:^|,\s*)([a-z][a-z0-9_]*)\s*:\s*/g;
+  const marks = [];
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    if (!SUMMARY_KEYS.has(m[1])) continue;
+    const keyStart = m.index + m[0].indexOf(m[1]);
+    // 键必须出现在摘要开头或逗号之后，不能是命令中间冒出来的词（如 "echo hi: there"）
+    if (keyStart > 0 && text[keyStart - 1] !== "," && !/\s/.test(text[keyStart - 1])) continue;
+    marks.push({ key: m[1], keyStart, valueStart: m.index + m[0].length });
+  }
+  if (!marks.length) return null;
+  const pairs = [];
+  for (let i = 0; i < marks.length; i += 1) {
+    const end = i + 1 < marks.length ? marks[i + 1].keyStart : text.length;
+    const value = text.slice(marks[i].valueStart, end).replace(/[\s,]+$/, "");
+    if (!value) continue;
+    pairs.push([marks[i].key, value]);
+  }
+  if (!pairs.length) return null;
+  // 第一个键之前的内容是自由文本前缀（很少见）
+  const prefix = text.slice(0, marks[0].keyStart).replace(/[\s,]+$/, "");
+  return { pairs, rest: prefix };
 }
 
 function renderApprovalCard(message, index) {
@@ -4544,7 +4623,7 @@ async function openModelManageOverlay(ref, row, onSaved) {
         btn.disabled = true;
         document.getElementById("mm-test-result").textContent = `正在测试 ${name}…`;
         try {
-          const result = await api("/auth/models/probe-model", { method: "POST", body: JSON.stringify({
+          const result = await api("/auth/models/probe-model", { method: "POST", timeoutMs: 45000, body: JSON.stringify({
             family, alias, uri: row.uriRaw, model: name,
           }) });
           probes.set(name, result);
@@ -4553,6 +4632,7 @@ async function openModelManageOverlay(ref, row, onSaved) {
           probes.set(name, { status: "offline", detail: error.message });
           document.getElementById("mm-test-result").textContent = `${name}：检测失败（${error.message}）`;
         }
+        // 按钮一定要恢复可点：请求挂住时这一行执行不到，客户就再也没法测第二次。
         btn.disabled = false;
         renderList();
       };
@@ -4599,24 +4679,34 @@ async function openModelManageOverlay(ref, row, onSaved) {
     renderList();
   };
 
+  let testAllRunning = false;
   document.getElementById("mm-test-all").onclick = async () => {
+    if (testAllRunning) { status("正在测试中，等这一轮跑完"); return; }
     if (!picked.size) { status("先勾选要测试的模型"); return; }
     const names = [...picked];
+    const testAllBtn = document.getElementById("mm-test-all");
+    testAllRunning = true;
+    testAllBtn.disabled = true;
     document.getElementById("mm-test-result").textContent = `正在测试 ${names.length} 个模型…`;
     let online = 0;
-    for (const name of names) {
-      try {
-        const result = await api("/auth/models/probe-model", { method: "POST", body: JSON.stringify({
-          family, alias, uri: row.uriRaw, model: name,
-        }) });
-        probes.set(name, result);
-        if (result.status === "online") online++;
-      } catch (error) {
-        probes.set(name, { status: "offline", detail: error.message });
+    try {
+      for (const name of names) {
+        try {
+          const result = await api("/auth/models/probe-model", { method: "POST", timeoutMs: 45000, body: JSON.stringify({
+            family, alias, uri: row.uriRaw, model: name,
+          }) });
+          probes.set(name, result);
+          if (result.status === "online") online++;
+        } catch (error) {
+          probes.set(name, { status: "offline", detail: error.message });
+        }
+        renderList();
       }
-      renderList();
+      document.getElementById("mm-test-result").textContent = `测试完成：${online}/${names.length} 可连接`;
+    } finally {
+      testAllRunning = false;
+      testAllBtn.disabled = false;
     }
-    document.getElementById("mm-test-result").textContent = `测试完成：${online}/${names.length} 可连接`;
   };
 
   saveBtn.onclick = async () => {

@@ -531,6 +531,24 @@ async function postUpstream(requestPath, headers, body, method = "POST") {
   throw lastError;
 }
 
+// 从内核 /api/config/list 的响应里取 entries 列表。
+// 内核返回的是顶层 {"entries":[...]}，没有 data 包装层；之前各处写 list.data.entries
+// 永远拿到 undefined → 空数组，于是：
+//   - probe 拿不到 wire_api，responses 协议的模型（OpenMinds 的 sol/astra）被判成
+//     「打 /chat/completions 失败」→ 测试红点，但模型其实完全可用；
+//   - sanitizeConfigForReload 读不到任何配置项，历史遗留（空凭据通道、悬空 peer_group）
+//     从来没被清理过。
+// 内核以后若改成 {"data":{"entries":[...]}} 也能兼容，两种结构都认。
+function configEntries(list) {
+  if (!list || typeof list !== "object") return [];
+  if (Array.isArray(list.entries)) return list.entries;
+  if (list.data && typeof list.data === "object") {
+    if (Array.isArray(list.data.entries)) return list.data.entries;
+    if (Array.isArray(list.data)) return list.data;
+  }
+  return [];
+}
+
 // 保存类操作后的「让配置生效」统一入口。
 // 内核 /admin/reload 会做整份配置校验，任何一处历史遗留（通道凭据空、peer_group 悬空、
 // 旧内核对新增字段更严）都会整份拒掉并返回 4xx/5xx。配置此时已经写进 config.toml，
@@ -560,7 +578,7 @@ async function applyConfigOrRecover(headers) {
 // peer_groups）。写配置触发 reload 前先清这两类残留，新机器开箱即用。
 async function sanitizeConfigForReload(headers) {
   const list = await postUpstream("/api/config/list", headers, "", "GET").catch(() => null);
-  const entries = (list && list.data && list.data.entries) || [];
+  const entries = configEntries(list);
   const get = (path) => {
     const e = entries.find((x) => x && x.path === path);
     return e && e.populated ? String(e.value ?? "") : undefined;
@@ -1401,6 +1419,33 @@ function downloadToFile(url, dest, redirects = 0) {
 // 渠道包走 `zeroclaw plugin install --channel-alias` 一条完成装+绑+建配置条目；
 // setup.js/setup.json 不进内核目录，落到 PLUGIN_SETUP_DIR 供 setup 执行器使用。
 
+// 内核 peer_groups 是 map（additionalProperties → PeerGroupConfig）。
+// 读 map 里的子键（peer_groups.<name>.external_peers）时，内核要求 <name> 这个
+// map key **已经存在**，否则返回 404 path_not_found——哪怕 schema 里明明有这个字段。
+// 建 map key 用 POST /api/config/map-key?path=<map>&key=<key>（PUT 会 405）。
+// 新装机器上模板里的 peer 组会被守卫清掉（所有通道默认禁用 → 组失去通道），
+// 于是第一次扫码写白名单必然 404。这里在读之前按需补建。
+async function ensureMapKey(mapPath, key, headers, defaults = {}) {
+  const created = await postUpstream(
+    `/api/config/map-key?path=${encodeURIComponent(mapPath)}&key=${encodeURIComponent(key)}`,
+    headers,
+    JSON.stringify({ value: defaults }),
+    "POST",
+  ).catch(() => null);
+  if (!created || created.status >= 300) return false;
+  const body = created.data && typeof created.data === "object" ? created.data : {};
+  return body.created !== false;
+}
+
+// peer_groups.<name>.* 这类路径：读之前先把 <name> 建出来。
+// 从路径里切出 map 路径与 key（peer_groups.qq_default.external_peers →
+// map=peer_groups、key=qq_default、子键=external_peers）。
+async function ensurePeerGroupKey(listPath, headers) {
+  const parts = String(listPath).split(".");
+  if (parts.length < 3 || parts[0] !== "peer_groups") return false;
+  return ensureMapKey("peer_groups", parts[1], headers, { channel: "qq" });
+}
+
 // 读/写内核配置里的字符串数组（agents.<agent>.channels、peer_groups.*.external_peers）。
 // 内核 schema 只认整表写，setup.js 无法自己读改写这类数组，由网关代为读改写。
 async function readConfigList(listPath, headers) {
@@ -1410,11 +1455,28 @@ async function readConfigList(listPath, headers) {
     "",
     "GET",
   );
+  if (cur.status === 404) {
+    // map 子键不存在：先补建 map key 再读一次。
+    const built = await ensurePeerGroupKey(listPath, headers);
+    if (built) {
+      const retry = await postUpstream(
+        `/api/config/prop?path=${encodeURIComponent(listPath)}`,
+        headers,
+        "",
+        "GET",
+      );
+      if (retry.status < 400) return parseConfigListValue(retry.data);
+    }
+  }
   if (cur.status >= 400) throw new Error(`读取 ${listPath} 失败（HTTP ${cur.status}）`);
-  const body = cur.data && typeof cur.data === "object" ? cur.data : {};
+  return parseConfigListValue(cur.data);
+}
+
+// 内核把 string-array 序列化成 JSON 字符串返回（如 "[\"a\",\"b\"]"）。
+// 直接当数组判断会读成空列表，后续整表写入就会抹掉机器上已有的条目。
+function parseConfigListValue(data) {
+  const body = data && typeof data === "object" ? data : {};
   let raw = body.value ?? body.data ?? [];
-  // 内核把 string-array 类型序列化成 JSON 字符串返回（如 "[\"a\",\"b\"]"）。
-  // 直接当数组判断会读成空列表，后续整表写入就会抹掉机器上已有的条目。
   if (typeof raw === "string") {
     const trimmed = raw.trim();
     if (!trimmed) return [];
@@ -2038,7 +2100,7 @@ async function collectProviderHardRefs(headers, family, alias) {
   }
   if (!refs.length) {
     const list = await postUpstream("/api/config/list?prefix=agents", headers, "", "GET").catch(() => null);
-    const entries = (list && list.data && list.data.entries) || [];
+    const entries = configEntries(list);
     for (const entry of entries) {
       const m = entry && entry.populated && String(entry.path || "").match(agentPathRe);
       if (m && String(entry.value ?? "") === target) {
@@ -2471,7 +2533,7 @@ async function handleDashboardModel(req, res, agentParam) {
       postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET"),
       postUpstream(`/api/config/prop?path=${encodeURIComponent(`agents.${agent}.model_provider`)}`, headers, "", "GET").catch(() => ({ data: {} })),
     ]);
-    const entries = (list.data && list.data.entries) || [];
+    const entries = configEntries(list);
     const providerValue = String((prop.data && (prop.data.value ?? prop.data.data)) || "").trim();
     if (!providerValue) return sendJson(res, 200, { agent, value: "", label: "", uri: "", status: "unconfigured", show: false });
     const info = providerEndpoint(entries, providerValue);
@@ -2550,7 +2612,7 @@ async function providerHasConfig(ref, headers) {
     let hasUri = false;
     let hasKey = false;
     let hasModel = false;
-    for (const entry of (list.data && list.data.entries) || []) {
+    for (const entry of configEntries(list)) {
       if (!entry || !entry.populated) continue;
       if (entry.path === `${prefix}uri`) hasUri = Boolean(String(entry.value || ""));
       if (entry.path === `${prefix}api_key`) hasKey = true;
@@ -2762,7 +2824,7 @@ async function handleModelsApi(req, res, action) {
       // delete-plan 是只读预览；老内核没这个接口时用 /api/config/list 兜底。
       const refs = await collectProviderHardRefs(headers, match[1], match[2]);
       const configList = await postUpstream("/api/config/list", headers, "", "GET").catch(() => null);
-      const entries = (configList && configList.data && configList.data.entries) || [];
+      const entries = configEntries(configList);
       const replacement = refs.length ? pickReplacementProvider(entries, requested, value) : "";
       if (refs.length && !replacement) {
         return sendJson(res, 400, { error: "删除失败：没有可用的默认模型，请先配置一个默认供应商" });
@@ -2817,7 +2879,7 @@ async function handleModelsApi(req, res, action) {
         const prefix = `providers.models.${mFamily}.${mAlias}.`;
         let mUri = "";
         let mModel = "";
-        for (const entry of (list.data && list.data.entries) || []) {
+        for (const entry of configEntries(list)) {
           if (!entry || !entry.populated) continue;
           if (entry.path === `${prefix}uri`) mUri = String(entry.value || "");
           if (entry.path === `${prefix}model`) mModel = String(entry.value || "");
@@ -2870,29 +2932,40 @@ async function handleModelsApi(req, res, action) {
       let uri = String(body.uri || "").trim();
       let model = String(body.model || "").trim();
       let wireApi = "";
+      let streamExtra = "";
       // 从配置里补出真实 uri/model/wire_api，避免探错地址或按错协议打。
       try {
         const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
         const prefix = `providers.models.${family}.${alias}.`;
-        for (const entry of (list.data && list.data.entries) || []) {
+        for (const entry of configEntries(list)) {
           if (!entry || !entry.populated) continue;
           if (entry.path === `${prefix}uri` && !uri) uri = String(entry.value || "");
           if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");
           if (entry.path === `${prefix}wire_api`) wireApi = String(entry.value || "");
+          if (entry.path === `${prefix}provider_extra`) streamExtra = String(entry.value || "");
         }
       } catch {}
       if (!/^https?:\/\//i.test(uri)) return sendJson(res, 200, { status: "unknown", ok: false, detail: "没有可探测的 http 地址" });
       const result = await probeEndpoint(uri, { apiKey: getModelKey(`${family}.${alias}`), model, wireApi });
       // 探测发现站点只收流式请求：直接把 provider_extra 写进内核配置并 reload，
       // 不等用户重新保存。写失败不拦绿点，只在 detail 里说明。
+      //
+      // 已经适配过的不要再写一遍：每次探测都 reload 内核会让内核短暂停止监听，
+      // 排在后面的请求全被拖住，前端的测试按钮一直停在「正在测试」——
+      // 客户看到的就是「测过一次就再也点不动了」。
       let streamAdapted = false;
       if (result.streamRequired && validAlias(alias) && alias !== "default" && !alias.startsWith("agent_")) {
-        const extra = await postUpstream("/api/config/prop", headers, JSON.stringify({
-          path: `providers.models.${family}.${alias}.provider_extra`, value: { stream: true },
-        }), "PUT");
-        if (extra.status >= 200 && extra.status < 300) {
+        const alreadyAdapted = /"stream"\s*:\s*true/.test(streamExtra);
+        if (alreadyAdapted) {
           streamAdapted = true;
-          await postUpstream("/admin/reload", headers, "").catch(() => {});
+        } else {
+          const extra = await postUpstream("/api/config/prop", headers, JSON.stringify({
+            path: `providers.models.${family}.${alias}.provider_extra`, value: { stream: true },
+          }), "PUT");
+          if (extra.status >= 200 && extra.status < 300) {
+            streamAdapted = true;
+            await postUpstream("/admin/reload", headers, "").catch(() => {});
+          }
         }
       }
       const detail = String(result.detail || "").slice(0, 300);
@@ -2923,7 +2996,7 @@ async function handleModelsApi(req, res, action) {
       if (list.status >= 300) return sendJson(res, list.status, list.data || { error: "读取配置失败" });
       const fields = { uri: "", wireApi: "", streamExtra: "", streamExtraObj: null };
       const srcPrefix = `providers.models.${srcFamily}.${srcAlias}.`;
-      for (const entry of (list.data && list.data.entries) || []) {
+      for (const entry of configEntries(list)) {
         if (!entry || !entry.populated) continue;
         if (entry.path === `${srcPrefix}uri`) fields.uri = String(entry.value || "");
         if (entry.path === `${srcPrefix}wire_api`) fields.wireApi = String(entry.value || "");
@@ -2939,7 +3012,7 @@ async function handleModelsApi(req, res, action) {
       // 已登记的同款（family+model+uri 都一样）不重复登记，否则对话选择器里
       // 同一个模型名会出现多行（别名不同但显示名相同）。
       const existing = new Map();
-      for (const entry of (list.data && list.data.entries) || []) {
+      for (const entry of configEntries(list)) {
         const match = entry && entry.populated && entry.path.match(/^providers\.models\.([^.]+)\.([^.]+)\.(model|uri|wire_api)$/);
         if (!match) continue;
         const [, fam, alias2, field] = match;
@@ -3021,7 +3094,7 @@ async function handleModelsApi(req, res, action) {
         try {
           const list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
           const prefix = `providers.models.${family}.${alias}.`;
-          for (const entry of (list.data && list.data.entries) || []) {
+          for (const entry of configEntries(list)) {
             if (!entry || !entry.populated) continue;
             if (entry.path === `${prefix}uri` && !uri) uri = String(entry.value || "");
             if (entry.path === `${prefix}model` && !model) model = String(entry.value || "");

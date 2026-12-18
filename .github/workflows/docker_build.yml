@@ -1,0 +1,81 @@
+name: Xiaoman Docker Build
+
+on:
+  push:
+    branches: [build/native-stream-kernel]
+    tags: ["docker-*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "镜像标签（留空用 VERSION）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  build:
+    name: Build image and export tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Read version
+        id: ver
+        working-directory: repo
+        run: echo "version=$(cat updates/VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          if [ -n "${{ github.event.inputs.tag }}" ]; then v="${{ github.event.inputs.tag }}"; fi
+          echo "tag=$v" >> "$GITHUB_OUTPUT"
+
+      # 镜像里的程序直接用仓库里这一版 updates/，不用从 Releases 拉旧 manifest，
+      # 这样镜像内容永远跟 main 一致。bin 两个大文件从 manifest 条目的 url 取。
+      - name: Build image
+        working-directory: repo/releases/docker
+        run: |
+          docker build \
+            -t "xiaoman:${{ steps.tag.outputs.tag }}" \
+            -f Dockerfile \
+            --build-arg UPDATES_URL="https://raw.githubusercontent.com/xiaomancv/xiaoman/${{ github.sha }}/updates" \
+            .
+
+      - name: Smoke test
+        run: |
+          docker run -d --name xm-smoke -p 42717:42717 "xiaoman:${{ steps.tag.outputs.tag }}"
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:42717/ >/dev/null 2>&1; then echo "gateway up"; break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:42717/ >/dev/null || { docker logs xm-smoke; exit 1; }
+          docker rm -f xm-smoke
+
+      - name: Export image tarball
+        run: |
+          docker save "xiaoman:${{ steps.tag.outputs.tag }}" | gzip -1 > "xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz"
+          ls -la "xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoman-docker-${{ steps.tag.outputs.tag }}
+          path: xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz
+          retention-days: 30
+
+      - name: Publish release asset
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            "xiaoman-docker-${{ steps.tag.outputs.tag }}.tar.gz" \
+            --clobber

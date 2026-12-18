@@ -8,6 +8,8 @@
 FROM debian:12-slim
 
 ARG UPDATES_URL=https://gitee.com/ikyz/xiaoman/raw/main/updates
+# 兜底用的 Release：manifest 里没有 bin 条目时才走这里。
+# x86-64 的 magpie 目前只有这个 tag 有产物；arm64 走 multiarch-assets-20261218。
 ARG RELEASE_TAG=20261211.1
 # 内核兜底（manifest 没带 bin/zeroclaw 时用）；默认 vision 内核，与 make-manifest 一致
 ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/native-qq-vision-kernel-20261217/zeroclaw-qq-vision-musl

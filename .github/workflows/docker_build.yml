@@ -121,12 +121,103 @@ jobs:
             -f ref="refs/tags/${RELEASE_TAG}" \
             -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
           # Release 不存在就建；建完再上传
-          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+          # 必须带 --repo：working-directory 是 repo 子目录，gh 会认子目录的 remote
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
               --target "${{ github.sha }}" \
               --title "${RELEASE_TAG}" \
               --notes "小满 Docker 镜像 ${{ steps.tag.outputs.tag }}"
           fi
-          gh release upload "${RELEASE_TAG}" "${ASSET}" --clobber
-          gh release view "${RELEASE_TAG}" --json url,assets \
+          gh release upload "${RELEASE_TAG}" "${ASSET}" --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url,assets \
             --jq '"发布完成: " + .url + " assets=" + (.assets|length|tostring)'
+
+  # arm64 镜像：主 job 只出 runner 架构（x86_64）的 tarball。
+  # arm64 机器用 buildx 交叉编译出对应镜像，避免客户自己在 arm64 上 build。
+  build-arm64:
+    name: Build image arm64
+    needs: [changed, build]
+    if: ${{ github.event_name == 'workflow_dispatch' || needs.changed.outputs.docker == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Read version
+        id: ver
+        working-directory: repo
+        run: echo "version=$(cat updates/VERSION)" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve tag
+        id: tag
+        run: |
+          v="${{ steps.ver.outputs.version }}"
+          if [ -n "${{ github.event.inputs.tag }}" ]; then v="${{ github.event.inputs.tag }}"; fi
+          echo "tag=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image arm64
+        working-directory: repo/releases/docker
+        run: |
+          docker buildx build \
+            --platform linux/arm64 \
+            -t "xiaoman:${{ steps.tag.outputs.tag }}-arm64" \
+            -f Dockerfile \
+            --build-arg UPDATES_URL="https://raw.githubusercontent.com/xiaomancv/xiaoman/${{ github.sha }}/updates" \
+            --load \
+            .
+
+      # arm64 镜像没法在 x86 runner 上直接冒烟，改成核对架构与内核里的 QQ 通道
+      # （debian:12-slim 没装 binutils，用 grep -a 直接在二进制里数符号）
+      - name: Verify image
+        run: |
+          set -euo pipefail
+          docker image inspect "xiaoman:${{ steps.tag.outputs.tag }}-arm64" --format '{{.Architecture}} {{.Os}}' | tee /dev/stderr | grep -q 'arm64 linux'
+          cnt=$(docker run --rm --platform linux/arm64 --entrypoint sh \
+            "xiaoman:${{ steps.tag.outputs.tag }}-arm64" \
+            -c 'grep -ac "zeroclaw_channels::qq" /opt/xiaoman/bin/zeroclaw || true')
+          echo "  QQ 通道符号命中: $cnt" | tee /dev/stderr
+          [ "$cnt" -gt 0 ]
+
+      - name: Export image tarball
+        run: |
+          docker save "xiaoman:${{ steps.tag.outputs.tag }}-arm64" | gzip -1 > "xiaoman-docker-${{ steps.tag.outputs.tag }}-arm64.tar.gz"
+          ls -la "xiaoman-docker-${{ steps.tag.outputs.tag }}-arm64.tar.gz"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiaoman-docker-${{ steps.tag.outputs.tag }}-arm64
+          path: xiaoman-docker-${{ steps.tag.outputs.tag }}-arm64.tar.gz
+          retention-days: 30
+
+      - name: Publish release asset
+        working-directory: repo
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: docker-${{ steps.tag.outputs.tag }}
+          ASSET: ../xiaoman-docker-${{ steps.tag.outputs.tag }}-arm64.tar.gz
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${RELEASE_TAG}" \
+            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+          if ! gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --repo "${GITHUB_REPOSITORY}" \
+              --target "${{ github.sha }}" \
+              --title "${RELEASE_TAG}" \
+              --notes "小满 Docker 镜像 ${{ steps.tag.outputs.tag }}"
+          fi
+          gh release upload "${RELEASE_TAG}" "${ASSET}" --repo "${GITHUB_REPOSITORY}" --clobber
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json url,assets \
+            --jq '"arm64 镜像发布完成: " + .url + " assets=" + (.assets|length|tostring)'

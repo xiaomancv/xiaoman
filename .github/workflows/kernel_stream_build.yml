@@ -79,3 +79,26 @@ jobs:
           path: zeroclaw-native-stream-musl
           if-no-files-found: error
           retention-days: 7
+
+      # 内核产物也发成 Release，客户端才能按固定 URL 下载。
+      # Release 名字固定 native-stream-kernel-<日期>，tag 与 Release 同名。
+      - name: Publish kernel release
+        if: github.ref == 'refs/heads/build/native-stream-kernel'
+        working-directory: kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: native-stream-kernel-${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" \
+            -f ref="refs/tags/${RELEASE_TAG}" \
+            -f sha="${{ github.sha }}" >/dev/null 2>&1 || true
+          if ! gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release create "${RELEASE_TAG}" \
+              --target "${{ github.sha }}" \
+              --title "${RELEASE_TAG}" \
+              --notes "小满 native stream 内核（x86_64-unknown-linux-musl）"
+          fi
+          gh release upload "${RELEASE_TAG}" ../zeroclaw-native-stream-musl --clobber
+          gh release view "${RELEASE_TAG}" --json url \
+            --jq '"发布完成: " + .url'

@@ -18,6 +18,9 @@ permissions:
 jobs:
   build:
     name: Build image and export tarball
+    # 提交信息里写 skip-docker 就跳过本 job：镜像构建要十几分钟，
+    # 只改内核脚本时没必要重打 350MB 的 tarball。
+    if: ${{ !contains(github.event.head_commit.message || '', 'skip-docker') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:

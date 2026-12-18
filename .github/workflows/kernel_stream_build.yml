@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     name: Build musl
+    # 提交信息里写 skip-x86 就跳过本 job：内核重编要半小时，
+    # 只改 manifest 时没必要把 x86 重编一遍。
+    if: ${{ !contains(github.event.head_commit.message || '', 'skip-x86') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -118,6 +121,8 @@ jobs:
   # 产物发到 multiarch-assets Release 的固定 URL 名（客户端按固定 URL 下载）。
   build-arm64:
     name: Build musl arm64
+    # 同上：提交信息里写 skip-arm64 就跳过本 job。
+    if: ${{ !contains(github.event.head_commit.message || '', 'skip-arm64') }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:

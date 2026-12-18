@@ -78,9 +78,11 @@ install_deps() {
     log "未检测到 Node，将安装 Node 20"; need_apt=1
   fi
   local missing=""
+  # 用 grep -F 不用 grep -q：-q 匹配到就提前关管道，ldconfig 输出超过管道缓冲时收 SIGPIPE 退 141，
+  # pipefail 下判定恒为假 → 明明装了库也报「缺少运行库」，白跑一轮 apt。
   for lib in libwayland-client.so.0 libgtk-3.so.0 libgdk-3.so.0 libwebkit2gtk-4.1.so.0 \
              libjavascriptcoregtk-4.1.so.0 libsoup-3.0.so.0 libX11.so.6; do
-    ldconfig -p 2>/dev/null | grep -q "$lib" || missing="$missing $lib"
+    ldconfig -p 2>/dev/null | grep -F "$lib" >/dev/null || missing="$missing $lib"
   done
   if [ -n "$missing" ]; then log "缺少 magpie 运行库：$missing"; need_apt=1
   else log "magpie 运行库齐全"; fi
@@ -111,7 +113,10 @@ install_deps
 # ---------- 2. 停掉旧实例（幂等重装：覆盖二进制前必须先停进程，否则 Text file busy） ----------
 stop_running() {
   command -v pkill >/dev/null 2>&1 || return 0
-  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman.service'; then
+  # 判定单元存在要靠 systemctl 自己的退出码，不能用「list-unit-files | grep -q」：
+  # grep -q 一匹配就提前关管道，systemctl 收到 SIGPIPE 退 141，pipefail 下判定恒为假，
+  # 于是 stop/restart 分支永远进不去，服务只能靠裸跑 start.sh 撑着（status 显示 inactive）。
+  if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 'xiaoman.service' >/dev/null 2>&1; then
     log "停止旧服务 xiaoman.service…"
     systemctl stop xiaoman.service >/dev/null 2>&1 || true
   fi
@@ -131,7 +136,7 @@ pick_port() {
   local base=$1 used=$2 p
   for i in $(seq 0 100); do
     p=$((base + i))
-    if ! echo "$used" | grep -qw "$p" && ! ss -ltn 2>/dev/null | awk '{print $4}' | grep -q ":$p\$"; then
+    if ! echo "$used" | grep -qw "$p" && ! (ss -ltn 2>/dev/null | awk '{print $4}' | grep ":$p\$" >/dev/null); then
       echo "$p"; return 0
     fi
   done
@@ -175,12 +180,23 @@ if [ -d "$APP_DIR" ] && [ ! -f "$APP_DIR/.xiaoman-installed" ]; then
   log "原目录非小满程序，已备份到 $BACKUP"
 fi
 mkdir -p "$APP_DIR"
-cp -a "$SOURCE_DIR"/bin/. "$APP_DIR"/bin/
-cp -a "$SOURCE_DIR"/gateway/. "$APP_DIR"/gateway/
-cp -a "$SOURCE_DIR"/web/. "$APP_DIR"/web/
-cp -a "$SOURCE_DIR"/scripts/. "$APP_DIR"/scripts/
-cp -f "$SOURCE_DIR/config.toml.example" "$APP_DIR"/ 2>/dev/null || true
-[ -f "$SOURCE_DIR/VERSION" ] && cp -f "$SOURCE_DIR/VERSION" "$APP_DIR"/
+# 原地重跑安装时 SOURCE_DIR 就是 APP_DIR，此时 cp 自己拷给自己会报
+# "are the same file"，set -e 会把脚本在这里中断——后面的 systemd 启动段
+# 根本执行不到，装完服务状态显示 inactive (dead) 而进程却活着。
+# 所以源目标同一个目录时跳过复制。
+copy_tree() {
+  local rel="$1"
+  [ "$SOURCE_DIR" = "$APP_DIR" ] && return 0
+  [ -d "$SOURCE_DIR/$rel" ] || return 0
+  mkdir -p "$APP_DIR/$rel"
+  cp -a "$SOURCE_DIR/$rel/." "$APP_DIR/$rel/"
+}
+copy_tree bin
+copy_tree gateway
+copy_tree web
+copy_tree scripts
+[ "$SOURCE_DIR" = "$APP_DIR" ] || cp -f "$SOURCE_DIR/config.toml.example" "$APP_DIR"/ 2>/dev/null || true
+[ "$SOURCE_DIR" = "$APP_DIR" ] || { [ -f "$SOURCE_DIR/VERSION" ] && cp -f "$SOURCE_DIR/VERSION" "$APP_DIR"/; } || true
 touch "$APP_DIR/.xiaoman-installed"
 
 # 流式代理：只收流式的上游（openminds 类）必需。放到 DATA_ROOT 而非 APP_DIR，
@@ -363,7 +379,7 @@ if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ] && [ -f "$
   # 记录重装前的启用/运行状态：重装不能把客户正在用的代理停掉，
   # 但全新安装（之前没这服务）就该保持未启用。
   SP_WAS_ENABLED=0; SP_WAS_ACTIVE=0
-  if systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman-stream-proxy.service'; then
+  if systemctl list-unit-files 'xiaoman-stream-proxy.service' >/dev/null 2>&1; then
     systemctl is-enabled --quiet xiaoman-stream-proxy 2>/dev/null && SP_WAS_ENABLED=1
     systemctl is-active --quiet xiaoman-stream-proxy 2>/dev/null && SP_WAS_ACTIVE=1
   fi
@@ -438,9 +454,28 @@ fi
 if [ "${XIAOMAN_NO_START:-0}" != "1" ]; then
   log "启动小满…"
   if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ] && \
-     systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman.service'; then
+     systemctl list-unit-files 'xiaoman.service' >/dev/null 2>&1; then
     # 交给 systemd 托管：status 能显示 active，挂了 systemd 自己拉起。
-    systemctl restart xiaoman.service >/dev/null 2>&1 || bash "$START"
+    # restart 的输出先落临时文件再判退出码——直接 `systemctl restart | sed` 的话，
+    # 管道退出码取自 sed（恒 0），失败会被静默吞掉。
+    SYSLOG_TMP="$(mktemp)"
+    systemctl restart xiaoman.service >"$SYSLOG_TMP" 2>&1
+    SYSRC=$?
+    [ -s "$SYSLOG_TMP" ] && sed 's/^/[xiaoman] systemd: /' "$SYSLOG_TMP"
+    rm -f "$SYSLOG_TMP"
+    if [ "$SYSRC" -ne 0 ]; then
+      log "systemd 启动失败（rc=$SYSRC），回退到直接跑 start.sh（开机自启仍由 systemd 负责）"
+      bash "$START"
+    fi
+    # 确认 systemd 真的接管了：显示 active 才算托管成功，
+    # 否则把状态打出来，别让客户对着 inactive 猜。
+    sleep 2
+    if systemctl is-active --quiet xiaoman.service; then
+      log "systemd 已接管（active (running)），崩溃会自动拉起"
+    else
+      log "注意：xiaoman.service 状态为 $(systemctl is-active xiaoman.service 2>/dev/null)，进程可能由 start.sh 直接拉起。"
+      log "想交给 systemd 托管就执行：systemctl enable --now xiaoman.service && systemctl status xiaoman.service"
+    fi
   else
     bash "$START"
   fi

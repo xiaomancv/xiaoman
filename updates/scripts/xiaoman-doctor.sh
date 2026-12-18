@@ -56,7 +56,7 @@ done
 head_ "2. 端口"
 check_port() {
   local port="$1" label="$2"
-  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${port}\$"; then
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -E "[:.]${port}\$" >/dev/null; then
     ok "$label 监听 $port"
   else
     bad "$label 未监听 $port"
@@ -181,7 +181,7 @@ fi
 head_ "7. 流式代理（openminds 类上游必需）"
 if [ -f "$DATA_ROOT/stream_proxy.py" ]; then
   ok "stream_proxy.py 存在"
-  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -qE "[:.]${SP_PORT}\$"; then
+  if ss -ltn 2>/dev/null | awk '{print $4}' | grep -E "[:.]${SP_PORT}\$" >/dev/null; then
     ok "流式代理监听 127.0.0.1:$SP_PORT"
   else
     # 没监听可能是因为服务默认 disabled（只填官方 API 的客户用不上）
@@ -252,7 +252,7 @@ fi
 # ---------- 11. systemd 托管状态 ----------
 head_ "11. systemd"
 if command -v systemctl >/dev/null 2>&1; then
-  if systemctl list-unit-files 2>/dev/null | grep -q 'xiaoman.service'; then
+  if systemctl list-unit-files 'xiaoman.service' >/dev/null 2>&1; then
     if systemctl is-enabled --quiet xiaoman.service 2>/dev/null; then
       ok "xiaoman.service 已设开机自启"
     else
@@ -274,7 +274,7 @@ if command -v systemctl >/dev/null 2>&1; then
   else
     warn "没有 xiaoman.service 单元 —— 执行 systemctl enable --now xiaoman.service 让 systemd 接管"
   fi
-  if systemctl list-unit-files 2>/dev/null | grep -q xiaoman-stream-proxy; then
+  if systemctl list-unit-files 'xiaoman-stream-proxy.service' >/dev/null 2>&1; then
     if systemctl is-enabled --quiet xiaoman-stream-proxy 2>/dev/null; then
       ok "xiaoman-stream-proxy.service 已启用"
     else

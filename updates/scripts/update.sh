@@ -452,7 +452,7 @@ case "$ACTION" in
     if [ -f "$STAGE/scripts/stream_proxy.py" ]; then
       cp -f "$STAGE/scripts/stream_proxy.py" "$DATA_ROOT/stream_proxy.py"
       chmod 755 "$DATA_ROOT/stream_proxy.py"
-      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 2>/dev/null | grep -q xiaoman-stream-proxy; then
+      if command -v systemctl >/dev/null 2>&1 && systemctl list-unit-files 'xiaoman-stream-proxy.service' >/dev/null 2>&1; then
         systemctl restart xiaoman-stream-proxy >/dev/null 2>&1 || true
       fi
     fi

@@ -1408,14 +1408,14 @@ function teamStatusLabel(s) {
 function teamTaskHtml(t) {
   const running = t.status === "Running";
   const when = t.finished_at || t.started_at || "";
-  return `<div class="card" style="padding:10px;margin-bottom:8px">
-    <div style="display:flex;justify-content:space-between;gap:8px;align-items:center">
-      <strong>${escapeHtml(String(t.id || t.task_id || "").slice(0, 18))}</strong>
-      <span style="font-size:12px;color:${running ? "#b8860b" : "#666"}">${escapeHtml(teamStatusLabel(t.status))}</span>
+  return `<div class="card team-task-card ${running ? "running" : ""}">
+    <div class="row">
+      <strong class="grow">${escapeHtml(String(t.id || t.task_id || "").slice(0, 18))}</strong>
+      <span class="tag ${running ? "on" : ""}">${escapeHtml(teamStatusLabel(t.status))}</span>
     </div>
-    <div class="muted" style="font-size:12px;margin-top:4px">代理 ${escapeHtml(t.agent || "-")} · ${escapeHtml(String(when).slice(0, 19))}</div>
-    ${t.error ? `<div style="font-size:12px;color:#b00;margin-top:4px">${escapeHtml(String(t.error).slice(0, 160))}</div>` : ""}
-    ${running ? `<button class="btn danger mini" style="margin-top:6px" data-team-cancel="${escapeHtml(t.id || t.task_id)}">取消任务</button>` : ""}
+    <div class="hint-inline">代理 ${escapeHtml(t.agent || "-")} · ${escapeHtml(String(when).slice(0, 19))}</div>
+    ${t.error ? `<div class="note danger">${escapeHtml(String(t.error).slice(0, 160))}</div>` : ""}
+    ${running ? `<div class="actions"><button class="btn danger mini" data-team-cancel="${escapeHtml(t.id || t.task_id)}">取消任务</button></div>` : ""}
   </div>`;
 }
 async function teamRefreshTasks() {
@@ -1447,13 +1447,13 @@ function teamClosePanel() {
 async function teamOpenPanel() {
   teamClosePanel();
   const el = document.createElement("div");
-  el.style.cssText = "position:fixed;top:52px;right:18px;width:min(420px,92vw);max-height:78vh;overflow:auto;background:#fff;border:1px solid #ddd;border-radius:12px;box-shadow:0 12px 40px #0003;z-index:9999;padding:14px";
-  el.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
-      <strong>团队 / 后台任务</strong>
-      <div><button class="btn mini" id="team-open-setting">设置</button> <button class="btn mini" id="team-close">关闭</button></div>
+  el.className = "team-panel";
+  el.innerHTML = `<div class="row">
+      <strong class="grow">团队 / 后台任务</strong>
+      <div class="row-actions"><button class="btn mini" id="team-open-setting">设置</button> <button class="btn mini" id="team-close">关闭</button></div>
     </div>
-    <div class="muted" style="font-size:12px;margin-bottom:8px">这里显示小满派给子代理的任务。取消后让小满按新要求重派即可。</div>
-    <div id="team-task-list"><div class="muted">加载中…</div></div>`;
+    <div class="hint-inline">这里显示小满派给子代理的任务。取消后让小满按新要求重派即可。</div>
+    <div id="team-task-list"><div class="loading">加载中…</div></div>`;
   document.body.appendChild(el);
   teamPanelEl = el;
   el.querySelector("#team-close").onclick = teamClosePanel;
@@ -1477,17 +1477,19 @@ async function renderTeamTab() {
   box.innerHTML = `<div class="card">
     <div class="card-title">团队 / 子代理</div>
     <div class="muted">开启后，小满可以把耗时任务交给后台成员，自己继续跟你回话；结果会自动回投 QQ。</div>
-    <div class="field" style="margin-top:12px"><label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="team-enabled" ${cfg.enabled ? "checked" : ""}>启用后台委派</label></div>
-    <div class="field"><label>当前成员</label><div>${members}</div></div>
-    <div class="field"><label>任务进展</label><div class="muted">对话页顶部「团队」按钮可查看/取消后台任务。</div></div>
-    <div id="team-msg" class="muted" style="margin-top:8px"></div>
-    <button class="btn primary" id="team-save">保存设置</button>
+    <div class="form-section">
+      <label class="form-check"><input type="checkbox" id="team-enabled" ${cfg.enabled ? "checked" : ""}>启用后台委派</label>
+      <div class="field"><label>当前成员</label><div>${members}</div></div>
+      <div class="field"><label>任务进展</label><div class="hint-inline">对话页顶部「团队」按钮可查看/取消后台任务。</div></div>
+      <div class="hint-inline" id="team-msg"></div>
+      <div class="actions"><button class="btn primary" id="team-save">保存设置</button></div>
+    </div>
   </div>
   <div class="card">
     <div class="card-title">规则（写在人设里，给小满看）</div>
-    <div class="muted">这里可以自己改写规则，保存后立即生效，无需重启。小满会按这里的规则决定什么时候派活、怎么改任务。</div>
-    <textarea id="team-rules-text" style="width:100%;min-height:200px;box-sizing:border-box;font-size:12px;line-height:1.6;padding:8px;border:1px solid #ddd;border-radius:6px">${escapeHtml(cfg.ruleContent || "")}</textarea>
-    <div style="margin-top:8px">
+    <div class="hint-inline">这里可以自己改写规则，保存后立即生效，无需重启。小满会按这里的规则决定什么时候派活、怎么改任务。</div>
+    <textarea id="team-rules-text" class="code-area">${escapeHtml(cfg.ruleContent || "")}</textarea>
+    <div class="actions">
       <button class="btn primary" id="team-rules-save">保存规则</button>
       <button class="btn" id="team-rules-reset">重置为默认规则</button>
     </div>
@@ -1666,35 +1668,34 @@ async function loginView(message = "", extra = null) {
   }
   const code = pairCodeFromUrl();
   // 服务端给的「下一步怎么做」：提示 + 可复制的命令。
-  const hint = extra && extra.hint ? `<p class="hint" style="margin-top:12px">${escapeHtml(extra.hint)}</p>` : "";
+  const hint = extra && extra.hint ? `<p class="hint-inline">${escapeHtml(extra.hint)}</p>` : "";
   const cmd = extra && extra.command
     ? `<div class="field"><label for="fix-command">在服务器执行</label>
-        <textarea id="fix-command" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(extra.command)}</textarea>
-        <button class="btn" id="copy-command" style="margin-top:8px">复制命令</button></div>`
+        <textarea id="fix-command" class="code-input" rows="2" readonly>${escapeHtml(extra.command)}</textarea>
+        <div class="actions"><button class="btn" id="copy-command">复制命令</button></div></div>`
     : "";
   // 首次进入：主路径是安装码（装完终端里打印的 8 位字符，不会过期）。
   // 内核的一次性配对码 10 分钟就过期、服务没起还取不出来，只作为兜底折叠在下面。
   const setupBlock = status.configured ? "" : `
           <div class="field">
             <label for="setup-code">安装码</label>
-            <input id="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
-                   style="text-transform:uppercase;letter-spacing:2px"
+            <input id="setup-code" class="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
                    placeholder="安装结束时终端里打印的那 8 位字符">
-            <p class="hint" style="margin-top:6px">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
+            <p class="hint-inline">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
           </div>
-          <details style="margin:14px 0 4px">
-            <summary style="cursor:pointer;color:#888;font-size:13px">安装码找不到？各情况的取码命令都在这里（可复制）</summary>
-            <div class="field" style="margin-top:10px">
+          <details class="setup-details">
+            <summary class="details-toggle">安装码找不到？各情况的取码命令都在这里（可复制）</summary>
+            <div class="field">
               <label for="pair-code">一次性配对码</label>
               <input id="pair-code" type="text" autocomplete="off" spellcheck="false"
                      placeholder="内核的一次性配对码（10 分钟内有效）">
             </div>
-            <p class="hint" style="margin-top:10px">按你的安装方式，SSH 到服务器复制对应命令执行。安装码不会过期，配对码 10 分钟有效。</p>
+            <p class="hint-inline">按你的安装方式，SSH 到服务器复制对应命令执行。安装码不会过期，配对码 10 分钟有效。</p>
             ${RECOVER_CMDS.map((r, i) => `
-            <div class="field" style="margin-top:10px">
+            <div class="field">
               <label for="recover-cmd-${i}">${escapeHtml(r.label)}</label>
-              <textarea id="recover-cmd-${i}" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(r.cmd)}</textarea>
-              <button class="btn" id="copy-recover-${i}" style="margin-top:8px">复制命令</button>
+              <textarea id="recover-cmd-${i}" class="code-input" rows="2" readonly>${escapeHtml(r.cmd)}</textarea>
+              <div class="actions"><button class="btn" id="copy-recover-${i}">复制命令</button></div>
             </div>`).join("")}
           </details>`;
   app.innerHTML = `
@@ -1710,8 +1711,8 @@ async function loginView(message = "", extra = null) {
           <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 8 位，之后在任意设备用" }">
         </div>
         ${setupBlock}
-        <button class="btn primary" id="login-btn" style="width:100%">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
-        <p class="hint" style="margin-top:18px">
+        <button class="btn primary block" id="login-btn">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
+        <p class="hint-inline">
           ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次填安装码设密码，以后换设备只用密码。密码只存在服务端加密文件里。"}
         </p>
       </div>
@@ -1907,7 +1908,7 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
     const wrap = document.getElementById("update-progress-wrap");
     const bar = document.getElementById("update-progress-bar");
     const label = document.getElementById("update-progress-label");
-    if (wrap) wrap.style.display = "block";
+    if (wrap) wrap.hidden = false;
     if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
     if (label) label.textContent = `${Math.max(0, Math.min(100, pct))}% · ${msg || ""} · 速度 ${fmtSpeed(speed)}`;
     if (setOutput && detail != null) setOutput(detail);
@@ -2143,8 +2144,8 @@ async function renderDashboard() {
   let dashModel = null;
   try { dashModel = await api(`/auth/dashboard/model?agent=${encodeURIComponent(state.agent)}`); } catch {}
   const modelCell = !dashModel || !dashModel.value
-    ? `<span class="hint">未接入模型</span>`
-    : `${reachBadge(dashModel.status)} ${escapeHtml(dashModel.label)}<span class="tag ${dashModel.status === "online" ? "on" : dashModel.status === "offline" ? "off" : ""}" style="margin-left:6px">${dashModel.status === "online" ? "在线" : dashModel.status === "offline" ? "离线" : dashModel.status === "needkey" ? "缺 Key" : "未连"}</span>`;
+    ? `<span class="hint-inline">未接入模型</span>`
+    : `${reachBadge(dashModel.status)} ${escapeHtml(dashModel.label)}<span class="tag ${dashModel.status === "online" ? "on" : dashModel.status === "offline" ? "off" : ""}">${dashModel.status === "online" ? "在线" : dashModel.status === "offline" ? "离线" : dashModel.status === "needkey" ? "缺 Key" : "未连"}</span>`;
   const channels = status.channels || {};
   const channelCount = Object.values(channels).filter(Boolean).length;
   const components = status.health?.components || {};
@@ -2159,15 +2160,15 @@ async function renderDashboard() {
       <div class="card"><div class="card-title">记忆条数</div><div class="card-value">${memory.length}</div></div>
       <div class="card"><div class="card-title">今日费用</div><div class="card-value">$${Number(cost.daily_cost_usd || 0).toFixed(4)}</div></div>
       <div class="card"><div class="card-title">请求数</div><div class="card-value">${cost.request_count || 0}</div></div>
-      <div class="card"><div class="card-title">异常组件</div><div class="card-value" style="color:${errors ? "var(--danger)" : "var(--accent)"}">${errors}</div></div>
+      <div class="card"><div class="card-title">异常组件</div><div class="card-value ${errors ? "text-danger" : "text-accent"}">${errors}</div></div>
     </div>
-    <div class="grid two" style="margin-top:14px">
+    <div class="grid two">
       <div class="card">
         <div class="card-title">通道</div>
         <div class="list">${Object.entries(channels).slice(0, 30).map(([name, enabled]) => `
           <div class="row"><span class="status-dot ${enabled ? "ok" : ""}"></span><span class="grow">${escapeHtml(name)}</span><span class="tag ${enabled ? "on" : "off"}">${enabled ? "启用" : "关闭"}</span></div>
         `).join("") || `<div class="empty">没有通道</div>`}</div>
-        <div class="hint" style="margin-top:10px">启用 ${channelCount} / ${Object.keys(channels).length}</div>
+        <div class="hint-inline">启用 ${channelCount} / ${Object.keys(channels).length}</div>
       </div>
       <div class="card">
         <div class="card-title">最近日志</div>
@@ -3196,7 +3197,7 @@ function openPermissionRequest({ tool, summary, reason }) {
   overlay.id = "perm-req-overlay";
   overlay.className = "msg-full-overlay";
   overlay.innerHTML = `
-    <div class="msg-full perm-req-panel" style="max-width:420px">
+    <div class="msg-full perm-req-panel">
       <div class="msg-full-head"><span>申请权限</span>
         <div class="msg-full-head-actions"><button class="btn" id="perm-req-close">关闭</button></div>
       </div>
@@ -3205,7 +3206,7 @@ function openPermissionRequest({ tool, summary, reason }) {
         <p>目标：${escapeHtml(toolName)}</p>
         ${cmdRaw ? `<pre class="approval-summary">${escapeHtml(cmdRaw)}</pre>` : ""}
         <p class="approval-hint">全权限档会预置常用命令与工具，无需逐条授权；被策略拦时用「加入允许清单」。</p>
-        <div class="approval-actions" style="flex-direction:column;align-items:stretch">
+        <div class="approval-actions approval-actions-stacked">
           <button class="approval-btn primary" data-perm-act="always" data-perm-tool="${escapeHtml(toolKey || tool || "")}">始终允许该工具（写入配置）</button>
           ${toolKey === "shell" || toolKey === "bash" || toolKey === "exec"
             ? `<button class="approval-btn" data-perm-act="allow-cmd" data-perm-arg="${escapeHtml(cmdRaw)}">把该命令加入允许清单</button>` : ""}
@@ -4291,19 +4292,19 @@ async function openPluginQrSetup(pluginName, action) {
   overlay.dataset.pluginName = pluginName;
   overlay.dataset.cancelAction = action.cancelAction || "cancel";
   overlay.innerHTML = `
-    <div class="msg-full" style="max-width:480px">
+    <div class="msg-full narrow">
       <div class="msg-full-head"><span>${escapeHtml(action.title || "扫码绑定")}</span><button class="btn" id="plugin-qr-close">关闭</button></div>
-      <div class="msg-full-body" style="white-space:normal;text-align:center">
+      <div class="msg-full-body text-center">
         <div id="plugin-qr-stage" class="setup-qr-stage">
           <div class="muted">正在生成二维码…</div>
         </div>
-        <div class="muted" id="plugin-qr-status" style="margin-top:12px">准备中…</div>
-        <div style="margin-top:14px">
+        <div class="hint-inline" id="plugin-qr-status">准备中…</div>
+        <div class="actions" style="justify-content:center">
           <button class="btn" id="plugin-qr-refresh">重新生成二维码</button>
         </div>
-        <div class="setup-qr-help" style="margin-top:16px;text-align:left">
+        <div class="setup-qr-help">
           <div class="card-title">操作说明</div>
-          <ol style="margin:8px 0 0;padding-left:20px;line-height:1.8">
+          <ol class="help-list">
             ${(Array.isArray(action.help) ? action.help : []).map((h) => `<li>${escapeHtml(h)}</li>`).join("")}
           </ol>
         </div>
@@ -4426,7 +4427,7 @@ function renderSetupCards(setups) {
       const form = actions.find((a) => a && a.type === "form");
       if (!qr && !form) return "";
       return `
-    <div class="card setup-card" style="margin-top:14px">
+    <div class="card setup-card">
       <div class="card-title">${escapeHtml(setup.title || pluginName)}</div>
       ${qr ? `
       <div class="setup-hero">
@@ -4437,9 +4438,9 @@ function renderSetupCards(setups) {
         <button class="btn primary" data-setup-qr="${escapeHtml(pluginName)}">${escapeHtml(qr.button || "扫码绑定")}</button>
       </div>` : ""}
       ${form ? `
-      <details class="setup-manual" style="margin-top:14px">
-        <summary class="muted" style="cursor:pointer">${escapeHtml(form.summary || "手动配置")}</summary>
-        <form data-setup-form="${escapeHtml(pluginName)}" style="margin-top:14px">
+      <details class="setup-manual">
+        <summary class="details-toggle">${escapeHtml(form.summary || "手动配置")}</summary>
+        <form data-setup-form="${escapeHtml(pluginName)}">
           ${(Array.isArray(form.fields) ? form.fields : []).map((f) => f && f.type === "checkbox" ? `
             <label class="row" style="cursor:pointer">
               <input type="checkbox" name="${escapeHtml(f.name || "")}" ${f.checked ? "checked" : ""}>
@@ -4449,22 +4450,22 @@ function renderSetupCards(setups) {
               <label>${escapeHtml((f && f.label) || (f && f.name) || "")}</label>
               <input name="${escapeHtml((f && f.name) || "")}" type="${f && f.type === "password" ? "password" : "text"}" placeholder="${escapeHtml((f && f.placeholder) || "")}" autocomplete="off">
             </div>`).join("")}
-          <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
+          <div class="actions">
             <button class="btn primary" type="submit">保存</button>
-            <span class="muted" data-setup-form-status></span>
+            <span class="hint-inline" data-setup-form-status></span>
           </div>
         </form>
       </details>` : ""}
       ${/qq/i.test(pluginName) ? `
-      <div class="qq-peers" style="margin-top:16px;border-top:1px solid var(--line,#444);padding-top:14px">
+      <div class="qq-peers">
         <div class="card-title">QQ 用户白名单</div>
-        <div class="muted" style="margin:6px 0 10px">只有列表里的 openid 能跟机器人私聊；留空表示任何人都可以。扫码绑定时会自动加入你的 openid。</div>
-        <div data-qq-peers-list style="margin-bottom:10px">加载中…</div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <input data-qq-peer-input type="text" placeholder="粘贴 openid 或群 group_openid" style="flex:1;min-width:180px">
+        <div class="hint-inline">只有列表里的 openid 能跟机器人私聊；留空表示任何人都可以。扫码绑定时会自动加入你的 openid。</div>
+        <div class="list" data-qq-peers-list>加载中…</div>
+        <div class="form-inline">
+          <input data-qq-peer-input type="text" placeholder="粘贴 openid 或群 group_openid">
           <button class="btn primary" data-qq-peer-add>加入白名单</button>
         </div>
-        <div class="muted" data-qq-peers-status style="margin-top:8px"></div>
+        <div class="hint-inline" data-qq-peers-status></div>
       </div>` : ""}
     </div>`;
     }).join("");
@@ -4478,8 +4479,8 @@ async function loadQqPeers() {
   catch (error) { peers = []; }
   nodes.forEach((node) => {
     node.innerHTML = peers.length
-      ? peers.map((p) => `<div class="row" style="padding:4px 0"><span class="grow" style="word-break:break-all">${escapeHtml(p)}</span><button class="btn" data-qq-peer-remove="${escapeHtml(p)}">移除</button></div>`).join("")
-      : `<span class="muted">当前为空（任何人可私聊）</span>`;
+      ? peers.map((p) => `<div class="row"><span class="grow">${escapeHtml(p)}</span><button class="btn" data-qq-peer-remove="${escapeHtml(p)}">移除</button></div>`).join("")
+      : `<div class="empty">当前为空（任何人可私聊）</div>`;
     node.querySelectorAll("[data-qq-peer-remove]").forEach((btn) => {
       btn.onclick = async () => {
         try {
@@ -4573,28 +4574,18 @@ async function renderPluginInstalled(box, data) {
   // 原生通道不需要 wasm 插件系统：没有真 wasm 插件时，隐藏插件系统统计、插件目录、加载问题。
   const statsHtml = hasWasm ? `
     <div class="grid cards">
-      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
-      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
+      <div class="card"><div class="card-title">插件系统</div><div class="card-value ${enabled ? "text-accent" : "text-warn"}">${enabled ? "已启用" : "未启用"}</div></div>
+      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value ${wasm ? "text-accent" : "text-muted"}">${wasm ? "可用" : "不可用"}</div></div>
       <div class="card"><div class="card-title">已安装插件</div><div class="card-value">${plugins.length + packagePlugins.length}</div></div>
-      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
+      <div class="card"><div class="card-title">问题</div><div class="card-value ${issues.length ? "text-danger" : "text-accent"}">${issues.length}</div></div>
     </div>
-    <div class="card" style="margin-top:14px">
+    <div class="card">
       <div class="card-title">插件目录</div>
       <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
     </div>` : "";
   box.innerHTML = `
     ${statsHtml}
-    <div class="grid two" style="margin-top:14px">    <div class="grid cards">
-      <div class="card"><div class="card-title">插件系统</div><div class="card-value" style="color:${enabled ? "var(--accent)" : "var(--warn)"}">${enabled ? "已启用" : "未启用"}</div></div>
-      <div class="card"><div class="card-title">WASM 支持</div><div class="card-value" style="color:${wasm ? "var(--accent)" : "var(--muted)"}">${wasm ? "可用" : "不可用"}</div></div>
-      <div class="card"><div class="card-title">已安装插件</div><div class="card-value">${plugins.length + packagePlugins.length}</div></div>
-      <div class="card"><div class="card-title">问题</div><div class="card-value" style="color:${issues.length ? "var(--danger)" : "var(--accent)"}">${issues.length}</div></div>
-    </div>
-    <div class="card" style="margin-top:14px">
-      <div class="card-title">插件目录</div>
-      <div class="code">${escapeHtml(data.plugins_dir || "-")}</div>
-    </div>
-    <div class="grid two" style="margin-top:14px">
+    <div class="grid two">
       <div class="card">
         <div class="card-title">插件列表</div>
         <div class="list">
@@ -4706,15 +4697,15 @@ async function renderPluginMarket(box, localData) {
     overlay.className = "msg-full-overlay";
     overlay.id = "msg-full-overlay";
     overlay.innerHTML = `
-      <div class="msg-full" style="max-width:560px">
+      <div class="msg-full narrow-wide">
         <div class="msg-full-head"><span>导入插件</span><button class="btn" id="plugin-import-close">关闭</button></div>
-        <form class="msg-full-body" id="plugin-import-form" style="white-space:normal">
+        <form class="msg-full-body text-normal" id="plugin-import-form">
           <div class="field"><label for="plugin-import-url">插件地址</label><input id="plugin-import-url" type="text" placeholder="https://…/my-plugin.wasm 或 /root/my-plugin.wasm" autocomplete="off"></div>
           <div class="field"><label for="plugin-import-sha">SHA256（可选，用于校验完整性）</label><input id="plugin-import-sha" type="text" placeholder="64 位十六进制，留空跳过校验" autocomplete="off"></div>
-          <div class="muted">填插件包的 HTTP(S) 地址或服务器本机路径（.wasm 文件），可选填 SHA256 校验值。</div>
-          <div style="display:flex;gap:10px;align-items:center;margin-top:14px">
+          <div class="hint-inline">填插件包的 HTTP(S) 地址或服务器本机路径（.wasm 文件），可选填 SHA256 校验值。</div>
+          <div class="actions">
             <button class="btn primary" type="submit" id="plugin-import-btn">确认导入</button>
-            <span class="muted" id="plugin-import-modal-msg"></span>
+            <span class="hint-inline" id="plugin-import-modal-msg"></span>
           </div>
         </form>
       </div>`;
@@ -4808,36 +4799,45 @@ async function renderSettingContent() {
       box.innerHTML = `
         <div class="card">
           <div class="card-title">自动备份</div>
-          <div class="muted">每天 04:00 UTC 自动打包到本机 state/backups，保留最近若干份。gitee 是异地副本，本地副本始终保留。</div>
-          <div class="field" style="margin-top:12px"><label>备份内容</label>
-            <div>${items.map(([key, label]) => `<label style="display:inline-flex;gap:6px;align-items:center;margin-right:14px"><input type="checkbox" data-inc="${key}" ${selected.includes(key) ? "checked" : ""}>${label}</label>`).join("")}</div>
+          <div class="hint-inline">每天 04:00 UTC 自动打包到本机 state/backups，保留最近若干份。gitee 是异地副本，本地副本始终保留。</div>
+          <div class="form-section" style="margin-top:14px">
+            <div class="field"><label>备份内容</label>
+              <div class="check-list">${items.map(([key, label]) => `<label class="form-check"><input type="checkbox" data-inc="${key}" ${selected.includes(key) ? "checked" : ""}>${label}</label>`).join("")}</div>
+            </div>
+            <div class="form-grid">
+              <div class="field"><label for="bk-retain">保留份数</label><input id="bk-retain" type="number" min="1" max="60" value="${Number(s.retain) || 7}"></div>
+              <div class="field"><label for="bk-hour">推送时间（UTC 小时，0-23）</label><input id="bk-hour" type="number" min="0" max="23" value="${Number.isInteger(s.pushHour) ? s.pushHour : 4}"></div>
+            </div>
+            <label class="form-check"><input type="checkbox" id="bk-auto" ${s.autoPush ? "checked" : ""}>每日自动推送 gitee</label>
+            <div class="hint-inline">${s.lastPush ? `上次推送 ${escapeHtml(formatTime(s.lastPush))} · ${escapeHtml(s.lastPushStatus || "")}` : "尚无自动推送记录"}</div>
+            <div class="actions"><button class="btn primary" id="bk-save">保存设置</button></div>
           </div>
-          <div class="field"><label for="bk-retain">保留份数</label><input id="bk-retain" type="number" min="1" max="60" value="${Number(s.retain) || 7}"></div>
-          <div class="field"><label style="display:inline-flex;gap:8px;align-items:center"><input type="checkbox" id="bk-auto" ${s.autoPush ? "checked" : ""}>每日自动推送 gitee</label></div>
-          <div class="field"><label for="bk-hour">推送时间（UTC 小时，0-23）</label><input id="bk-hour" type="number" min="0" max="23" value="${Number.isInteger(s.pushHour) ? s.pushHour : 4}"></div>
-          <div class="muted">${s.lastPush ? `上次推送 ${escapeHtml(formatTime(s.lastPush))} · ${escapeHtml(s.lastPushStatus || "")}` : "尚无自动推送记录"}</div>
-          <button class="btn primary" id="bk-save">保存设置</button>
         </div>
         <div class="card">
           <div class="card-title">gitee 私有仓库同步</div>
-          <div class="muted">仓库必须是私有。令牌只用于推送备份文件，加密存储，页面只显示首尾字符。</div>
-          <div class="field"><label for="bk-repo">仓库地址（https）</label><input id="bk-repo" type="text" placeholder="https://gitee.com/owner/repo.git" value="${escapeHtml(s.repo || "")}"></div>
-          <div class="field"><label for="bk-token">私人令牌 ${s.hasToken ? "（已保存，留空不改）" : ""}</label><input id="bk-token" type="password" placeholder="${s.hasToken ? "留空保持不变" : "粘贴 gitee 私人令牌"}"></div>
-          <div class="field"><label for="bk-password">打包密码 ${s.encrypted ? "（已设置，留空不改）" : "（可选，设置后备份文件用 AES-256 加密）"}</label><input id="bk-password" type="password" placeholder="${s.encrypted ? "留空保持不变" : "设置打包密码"}"></div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
-            <button class="btn" id="bk-save-gitee">保存凭证</button>
-            ${s.hasToken ? `<button class="btn" id="bk-clear-token">清除令牌</button>` : ""}
-            ${s.encrypted ? `<button class="btn" id="bk-clear-password">清除打包密码</button>` : ""}
+          <div class="hint-inline">仓库必须是私有。令牌只用于推送备份文件，加密存储，页面只显示首尾字符。</div>
+          <div class="form-section" style="margin-top:14px">
+            <div class="field"><label for="bk-repo">仓库地址（https）</label><input id="bk-repo" type="text" placeholder="https://gitee.com/owner/repo.git" value="${escapeHtml(s.repo || "")}"></div>
+            <div class="form-grid">
+              <div class="field"><label for="bk-token">私人令牌 ${s.hasToken ? "（已保存，留空不改）" : ""}</label><input id="bk-token" type="password" placeholder="${s.hasToken ? "留空保持不变" : "粘贴 gitee 私人令牌"}"></div>
+              <div class="field"><label for="bk-password">打包密码 ${s.encrypted ? "（已设置，留空不改）" : "（可选，AES-256 加密）"}</label><input id="bk-password" type="password" placeholder="${s.encrypted ? "留空保持不变" : "设置打包密码"}"></div>
+            </div>
+            <div class="actions">
+              <button class="btn" id="bk-save-gitee">保存凭证</button>
+              ${s.hasToken ? `<button class="btn" id="bk-clear-token">清除令牌</button>` : ""}
+              ${s.encrypted ? `<button class="btn" id="bk-clear-password">清除打包密码</button>` : ""}
+            </div>
+            <div class="note">清除打包密码后，之前加密的备份仍需原密码才能恢复。</div>
           </div>
-          <div class="muted" style="margin-top:8px">清除打包密码后，之前加密的备份仍需原密码才能恢复。</div>
         </div>
         <div class="card">
           <div class="card-title">立即备份</div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <div class="hint-inline">打包当前配置、记忆、模型与 magpie 配置，可只存本地或同时推送到 gitee。</div>
+          <div class="actions" style="margin-top:14px">
             <button class="btn primary" id="bk-now">备份（本地）</button>
             <button class="btn" id="bk-now-push" ${s.hasToken && s.repo ? "" : "disabled"}>备份并推送 gitee</button>
           </div>
-          <pre class="json" id="bk-output" style="margin-top:12px">操作结果显示在这里</pre>
+          <pre class="json" id="bk-output">操作结果显示在这里</pre>
         </div>
         <div class="card">
           <div class="card-title">已有备份（${(data.backups || []).length}）</div>
@@ -4845,10 +4845,10 @@ async function renderSettingContent() {
             ${(data.backups || []).map((b) => `
               <div class="row">
                 <div class="grow"><div>${escapeHtml(b.name)}</div><div class="muted">${(b.size / 1024).toFixed(1)} KB · ${escapeHtml(formatTime(b.mtime))}</div></div>
-                <button class="btn" data-restore="${escapeHtml(b.name)}">恢复</button>
+                <div class="row-actions"><button class="btn" data-restore="${escapeHtml(b.name)}">恢复</button></div>
               </div>`).join("") || `<div class="empty">暂无备份</div>`}
           </div>
-          <div class="muted" style="margin-top:8px">恢复会覆盖当前 config / 记忆 / 会话，操作前会二次确认，并保留现场副本。</div>
+          <div class="note danger">恢复会覆盖当前 config / 记忆 / 会话，操作前会二次确认，并保留现场副本。</div>
         </div>`;
 
       const includeNow = () => Array.from(document.querySelectorAll("[data-inc]:checked")).map((el) => el.dataset.inc);
@@ -4980,31 +4980,29 @@ async function renderAboutTab(box) {
   box.innerHTML = `
     <div class="card">
       <div class="card-title">小满版本与更新</div>
-      <div class="muted">${statusText}</div>
-      <div style="display:grid;gap:8px;margin-top:14px">
+      <div class="hint-inline">${statusText}</div>
+      <div class="list" style="margin-top:14px">
         <div class="row"><span class="grow">当前版本</span><span class="tag">${escapeHtml(info.current || "-")}</span></div>
         <div class="row"><span class="grow">可更新版本</span><span class="tag">${escapeHtml(info.remote || "-")}</span></div>
         <div class="row"><span class="grow">更新状态</span><span class="tag">${escapeHtml(info.state || "idle")}</span></div>
         <div class="row"><span class="grow">说明</span><span>${escapeHtml(info.message || "-")}</span></div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+      <div class="actions">
         <button class="btn" id="about-check">检查更新</button>
       </div>
     </div>
     <div class="card">
       <div class="card-title">更新源</div>
-      <div class="muted">选一个源去查有没有新版。进这个页面会自动探一次（只拉 VERSION，比版本号，几十秒内出结果）；也可以点「检查更新」手动再探。</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">${sourceButtons}</div>
+      <div class="hint-inline">选一个源去查有没有新版。进这个页面会自动探一次（只拉 VERSION，比版本号，几十秒内出结果）；也可以点「检查更新」手动再探。</div>
+      <div class="actions" style="margin-top:10px">${sourceButtons}</div>
       <div class="field" style="margin-top:10px"><label for="about-update-url">自定义更新源地址（留空用上面选中的）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates"></div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
-      <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
-      <div id="update-progress-wrap" style="display:none;margin-top:12px">
-        <div class="muted" id="update-progress-label" style="margin-bottom:6px">准备下载…</div>
-        <div style="background:var(--border,rgba(127,127,127,.25));border-radius:6px;height:12px;overflow:hidden">
-          <div id="update-progress-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .4s ease"></div>
-        </div>
+      <div class="actions">${actions}${applying}</div>
+      <div class="hint-inline" id="about-update-msg">${escapeHtml(state.updateMessage || "")}</div>
+      <div id="update-progress-wrap" class="update-progress" hidden>
+        <div class="hint-inline" id="update-progress-label">准备下载…</div>
+        <div class="progress-track"><div id="update-progress-bar" class="progress-bar"></div></div>
       </div>
-      <pre class="json" id="about-update-output" style="margin-top:10px">${escapeHtml(state.updateOutput || "操作结果显示在这里")}</pre>
+      <pre class="json" id="about-update-output">${escapeHtml(state.updateOutput || "操作结果显示在这里")}</pre>
     </div>`;
   const setMsg = (text) => {
     state.updateMessage = text;
@@ -5160,13 +5158,13 @@ async function renderPersonaEditor() {
         ${current ? `
           <div class="field"><label for="persona-title">标题</label><input id="persona-title" value="${escapeHtml(current.title)}" placeholder="例如：编程"></div>
           <div class="field"><label for="persona-content">人设提示词（写给模型看的话）</label>
-            <textarea id="persona-content" style="width:100%;min-height:220px;box-sizing:border-box;font-size:13px;line-height:1.7;padding:10px" placeholder="你是一名资深后端工程师……">${escapeHtml(current.content)}</textarea></div>
-          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <textarea id="persona-content" class="persona-textarea" placeholder="你是一名资深后端工程师……">${escapeHtml(current.content)}</textarea></div>
+          <div class="actions">
             <button class="btn primary" id="persona-save">保存</button>
             <button class="btn danger" id="persona-delete">删除</button>
-            <span class="muted" id="persona-msg"></span>
+            <span class="hint-inline" id="persona-msg"></span>
           </div>
-          <div class="muted" style="margin-top:8px">人设是加在模型 system prompt 之上的一层角色设定，不替换系统本身的人设。切换后下一条消息生效，同一人设不会反复注入，历史里只留一份。</div>
+          <div class="hint-inline">人设是加在模型 system prompt 之上的一层角色设定，不替换系统本身的人设。切换后下一条消息生效，同一人设不会反复注入，历史里只留一份。</div>
         ` : `<div class="empty">左边点「新建」建一个人设。</div>`}
       </div>
     </div>`;
@@ -5251,25 +5249,25 @@ async function openModelManageOverlay(ref, row, onSaved) {
   overlay.className = "msg-full-overlay";
   overlay.id = "model-manage-overlay";
   overlay.innerHTML = `
-    <div class="msg-full" style="max-width:560px">
+    <div class="msg-full narrow-wide">
       <div class="msg-full-head"><span>管理模型 <code>${escapeHtml(ref)}</code></span><button class="btn" id="mm-close">关闭</button></div>
-      <div class="msg-full-body" style="white-space:normal">
-        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <div class="msg-full-body text-normal">
+        <div class="actions">
           <button class="btn primary" id="mm-fetch">获取模型</button>
           <button class="btn" id="mm-select-all">全选</button>
           <button class="btn" id="mm-select-none">反选</button>
           <button class="btn" id="mm-test-all">测试已选</button>
-          <span class="muted" id="mm-status"></span>
+          <span class="hint-inline" id="mm-status"></span>
         </div>
-        <div class="muted" style="margin-top:6px">从接口拉取可用模型列表，勾选一个或多个。勾选的每个模型都会登记到这家供应商名下并启用，出现在对话页切换器里。</div>
-        <div class="field" style="margin-top:10px"><label for="mm-manual">接口没开放模型列表时手填（回车添加）</label>
+        <div class="hint-inline">从接口拉取可用模型列表，勾选一个或多个。勾选的每个模型都会登记到这家供应商名下并启用，出现在对话页切换器里。</div>
+        <div class="field"><label for="mm-manual">接口没开放模型列表时手填（回车添加）</label>
           <input id="mm-manual" placeholder="例如 gpt-4o-mini 或 qwen2.5:14b"></div>
-        <div class="list" id="mm-list" style="margin-top:10px;max-height:46vh;overflow:auto">
+        <div class="list list-scroll" id="mm-list">
           <div class="empty">还没获取。点「获取模型」拉取这家服务商的可用列表。</div>
         </div>
-        <div class="muted" id="mm-test-result" style="margin-top:8px"></div>
-        <button class="btn primary" id="mm-save" style="margin-top:12px" disabled>添加并启用勾选的模型</button>
-        <span class="muted" id="mm-save-status"></span>
+        <div class="hint-inline" id="mm-test-result"></div>
+        <div class="actions"><button class="btn primary" id="mm-save" disabled>添加并启用勾选的模型</button>
+        <span class="hint-inline" id="mm-save-status"></span></div>
       </div>
     </div>`;
   document.body.appendChild(overlay);
@@ -5428,9 +5426,9 @@ function openGroupOverlay(allModels, groups, onSaved) {
   overlay.id = "group-overlay";
   const picked = new Set();
   overlay.innerHTML = `
-    <div class="msg-full" style="max-width:560px">
+    <div class="msg-full narrow-wide">
       <div class="msg-full-head"><span>新建分组</span><button class="btn" id="go-close">关闭</button></div>
-      <div class="msg-full-body" style="white-space:normal">
+      <div class="msg-full-body text-normal">
         <div class="field"><label for="go-name">分组名（英文/数字/短横线）</label><input id="go-name" placeholder="例如 my-fallback"></div>
         <div class="field"><label for="go-routing">切换策略</label><select id="go-routing">
           <option value="order">order：按勾选顺序，前一个失败换下一个</option>
@@ -5438,14 +5436,14 @@ function openGroupOverlay(allModels, groups, onSaved) {
           <option value="free">free：优先免费额度</option>
           <option value="cheap">cheap：优先便宜</option>
         </select></div>
-        <div class="muted" style="margin-top:8px">成员模型（按切换顺序勾选，至少 2 个）</div>
-        <div class="list" id="go-list" style="margin-top:6px;max-height:46vh;overflow:auto">
+        <div class="hint-inline">成员模型（按切换顺序勾选，至少 2 个）</div>
+        <div class="list list-scroll" id="go-list">
           ${allModels.map((m) => `
             <label class="row"><input type="checkbox" data-go-member="${escapeHtml(m.value)}"><div class="grow"><div>${escapeHtml(m.providerName)} · ${escapeHtml(m.model)}</div><div class="muted">${escapeHtml(m.value)}</div></div></label>`).join("") || `<div class="empty">还没有可用模型，先在供应商的「模型」弹窗里添加</div>`}
         </div>
-        <div class="muted" style="margin-top:8px">已有分组：${groups.length ? groups.map((g) => escapeHtml(g.name || g.id)).join("、") : "无"}</div>
-        <button class="btn primary" id="go-save" style="margin-top:12px">创建分组</button>
-        <span class="muted" id="go-status"></span>
+        <div class="hint-inline">已有分组：${groups.length ? groups.map((g) => escapeHtml(g.name || g.id)).join("、") : "无"}</div>
+        <div class="actions"><button class="btn primary" id="go-save">创建分组</button>
+        <span class="hint-inline" id="go-status"></span></div>
       </div>
     </div>`;
   document.body.appendChild(overlay);
@@ -5557,8 +5555,8 @@ async function renderModelsTab() {
   box.innerHTML = `
     <div class="card">
       <div class="card-title">添加模型供应商</div>
-      <div class="muted">填服务商的接口地址和 Key。添加后点它的「模型」按钮拉取模型列表，勾选启用。</div>
-      <form id="custom-model-form" style="margin-top:12px">
+      <div class="hint-inline">填服务商的接口地址和 Key。添加后点它的「模型」按钮拉取模型列表，勾选启用。</div>
+      <form id="custom-model-form">
         <div class="field"><label for="cm-family">类型</label><select id="cm-family">
           <option value="openai">OpenAI 兼容（本地/第三方）</option>
           <option value="anthropic">Anthropic 兼容</option>
@@ -5566,33 +5564,32 @@ async function renderModelsTab() {
         </select></div>
         <div class="field"><label for="cm-alias">供应商名（小写字母/数字/下划线）</label><input id="cm-alias" placeholder="例如 myapi" required></div>
         <div class="field"><label for="cm-uri">接口地址（填服务商给的 Base URL）</label><input id="cm-uri" placeholder="https://api.example.com/v1" required></div>
-        <div class="muted" style="margin-top:-6px">填 <code>https://xxx/v1</code> 即可。Chat Completions 和 Responses 协议会自动识别。</div>
+        <div class="hint-inline">填 <code>https://xxx/v1</code> 即可。Chat Completions 和 Responses 协议会自动识别。</div>
         <div class="field"><label for="cm-key">API Key（可选，保存后不回显）</label><input id="cm-key" type="password" placeholder="本地模型可留空"></div>
-        <button class="btn primary" type="submit">添加供应商</button>
-        <span class="muted" id="cm-status"></span>
+        <div class="actions"><button class="btn primary" type="submit">添加供应商</button>
+        <span class="hint-inline" id="cm-status"></span></div>
       </form>
     </div>
-    <div class="card" id="edit-model-card" style="margin-top:14px;display:none">
+    <div class="card" id="edit-model-card" hidden>
       <div class="card-title">编辑供应商 <code id="em-ref"></code></div>
-      <div class="muted">名称和类型不允许修改。API Key 留空表示保持原值。模型在「模型」弹窗里管理。</div>
-      <form id="edit-model-form" style="margin-top:12px">
+      <div class="hint-inline">名称和类型不允许修改。API Key 留空表示保持原值。模型在「模型」弹窗里管理。</div>
+      <form id="edit-model-form">
         <div class="field"><label>名称 / 类型</label><input id="em-family" disabled></div>
         <div class="field"><label for="em-uri">接口地址（Base URL 或完整地址）</label><input id="em-uri" placeholder="https://api.example.com/v1" required></div>
         <div class="field"><label for="em-key">API Key（留空保持原值）</label><input id="em-key" type="password" placeholder="留空则不修改"></div>
-        <button class="btn primary" type="submit">保存修改</button>
+        <div class="actions"><button class="btn primary" type="submit">保存修改</button>
         <button class="btn" type="button" id="em-cancel">取消</button>
-        <span class="muted" id="em-status"></span>
+        <span class="hint-inline" id="em-status"></span></div>
       </form>
     </div>
-    <div class="card" style="margin-top:14px">
-      <div class="card-title" style="display:flex;align-items:center;justify-content:space-between">
-        <span>模型供应商</span>
+    <div class="card">
+      <div class="card-title card-head"><span>模型供应商</span>
         <button class="btn" type="button" id="open-group-overlay">新建分组</button>
       </div>
-      <div class="muted">勾选=启用这家供应商的模型（出现在对话页切换器），取消勾选=旗下模型全部禁用。点「模型」管理旗下模型列表。</div>
-      <div class="list pick-list" style="margin-top:14px">${providerList}</div>
-      ${groupList ? `<div class="muted" style="margin-top:16px">路由组</div><div class="list pick-list" style="margin-top:8px">${groupList}</div>` : ""}
-      <div class="muted" style="margin-top:10px">当前对话模型：<code>${escapeHtml(current || "-")}</code></div>
+      <div class="hint-inline">勾选=启用这家供应商的模型（出现在对话页切换器），取消勾选=旗下模型全部禁用。点「模型」管理旗下模型列表。</div>
+      <div class="list pick-list">${providerList}</div>
+      ${groupList ? `<div class="hint-inline">路由组</div><div class="list pick-list">${groupList}</div>` : ""}
+      <div class="hint-inline">当前对话模型：<code>${escapeHtml(current || "-")}</code></div>
     </div>`;
   const setStatus = (id, text) => { const el = document.getElementById(id); if (el) el.textContent = text; };
   document.getElementById("custom-model-form").onsubmit = async (event) => {
@@ -5704,7 +5701,7 @@ async function renderModelsTab() {
       const [family, alias] = value.split(".");
       editingRef = value;
       const card = document.getElementById("edit-model-card");
-      card.style.display = "";
+      card.hidden = false;
       document.getElementById("em-ref").textContent = value;
       document.getElementById("em-family").value = `${family} / ${alias}`;
       document.getElementById("em-uri").value = button.dataset.uri || "";
@@ -5735,7 +5732,7 @@ async function renderModelsTab() {
     };
   }
   const editCancel = document.getElementById("em-cancel");
-  if (editCancel) editCancel.onclick = () => { document.getElementById("edit-model-card").style.display = "none"; editingRef = ""; };
+  if (editCancel) editCancel.onclick = () => { document.getElementById("edit-model-card").hidden = true; editingRef = ""; };
   document.querySelectorAll("[data-remove-model]").forEach((button) => {
     button.onclick = async (event) => {
       event.preventDefault();

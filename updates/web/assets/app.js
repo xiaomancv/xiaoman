@@ -5072,6 +5072,60 @@ async function renderAboutTab(box) {
       cancel.disabled = false;
     }
   };
+  // 切走页面再回来时，如果后台还在下载，恢复进度条显示并继续轮询到完成。
+  // 下载本身是 setsid 后台进程，跟页面无关；这里只恢复「看」的部分。
+  resumeUpdateProgress(box, setMsg, setOutput);
+}
+
+// 回到「关于」页时恢复进度显示：后台下载不依赖页面，但前端轮询会随页面切走停止。
+// 查一次 progress，downloading 就起定时器持续刷新，done/error 时停表并刷新状态。
+async function resumeUpdateProgress(box, setMsg, setOutput) {
+  let p;
+  try { p = await api("/auth/update/progress", { timeoutMs: 15000 }); } catch { return; }
+  if (!p || p.status !== "downloading") return;
+  if (window._xmProgressTimer) clearInterval(window._xmProgressTimer);
+  const fmtSpeed = (bps) => {
+    const n = Number(bps) || 0;
+    if (n <= 0) return "计算中…";
+    if (n < 1024) return `${Math.round(n)} B/s`;
+    if (n < 1048576) return `${(n / 1024).toFixed(0)} KB/s`;
+    return `${(n / 1048576).toFixed(1)} MB/s`;
+  };
+  const paint = (q) => {
+    const wrap = document.getElementById("update-progress-wrap");
+    const bar = document.getElementById("update-progress-bar");
+    const label = document.getElementById("update-progress-label");
+    const pct = Math.max(0, Math.min(100, Number(q.pct) || 0));
+    if (wrap && wrap.isConnected) {
+      wrap.style.display = "block";
+      if (bar) bar.style.width = `${pct}%`;
+      if (label) label.textContent = `${pct}% · ${q.message || "下载中"} · 速度 ${fmtSpeed(q.speed)}`;
+    }
+    if (setOutput && q.total > 0) {
+      const done = Number(q.done) || 0, total = Number(q.total) || 0;
+      const speed = Number(q.speed) || 0;
+      let eta = "";
+      if (speed > 0 && total > done) {
+        const sec = Math.round((total - done) / speed);
+        eta = sec >= 60 ? ` · 还需约 ${Math.ceil(sec / 60)} 分钟` : ` · 还需约 ${sec} 秒`;
+      }
+      setOutput(`已下载 ${(done/1048576).toFixed(1)} / ${(total/1048576).toFixed(1)} MB\n下载速度 ${fmtSpeed(speed)}${eta}\n${q.message || ""}\n文件：${q.file || ""}`);
+    }
+  };
+  paint(p);
+  window._xmProgressTimer = setInterval(async () => {
+    let q;
+    try { q = await api("/auth/update/progress", { timeoutMs: 15000 }); } catch { return; }
+    paint(q);
+    if (q.status === "done" || q.status === "error") {
+      clearInterval(window._xmProgressTimer);
+      window._xmProgressTimer = null;
+      if (setMsg) setMsg(q.status === "done"
+        ? `新版 ${q.pending || ""} 已下载校验，点击「重启生效」才会中断服务。`
+        : `下载失败：${q.message || "详情见 download.log"}`);
+      try { await renderAboutTab(box); } catch {}
+    }
+  }, 2000);
 }
 
 async function renderConfigTab() {

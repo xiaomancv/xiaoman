@@ -10,7 +10,7 @@ FROM debian:12-slim
 ARG UPDATES_URL=https://gitee.com/ikyz/xiaoman/raw/main/updates
 # 兜底用的 Release：manifest 里没有 bin 条目时才走这里。
 # x86-64 的 magpie 目前只有这个 tag 有产物；arm64 走 multiarch-assets-20261218。
-ARG RELEASE_TAG=magpie-20261218.29
+ARG RELEASE_TAG=magpie-20261218.30
 # 内核兜底（manifest 没带 bin/zeroclaw 时用）；默认 vision 内核，与 make-manifest 一致
 ARG KERNEL_URL=https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl
 ARG KERNEL_SHA256=e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4
@@ -59,12 +59,12 @@ RUN set -eux; mkdir -p /opt/xiaoman/bin; \
     if [ ! -s /opt/xiaoman/bin/magpie ]; then \
       if [ "$ARCH" = arm64 ]; then \
         curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/magpie \
-          "https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.29/magpie-linux-arm64"; \
-        echo "bdc4b7911e604406ab7710e68b021fd5125e77939609f113fc7ae7e6f6237255  /opt/xiaoman/bin/magpie" | sha256sum -c -; \
+          "https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.30/magpie-linux-arm64"; \
+        echo "c783c3345fb46b28664d82ba95d22d1e9b2cfa838e5feeaa88dc2f0fc7059933  /opt/xiaoman/bin/magpie" | sha256sum -c -; \
       else \
         curl -fsSL --retry 5 --max-time 1800 -o /opt/xiaoman/bin/magpie \
           "https://github.com/xiaomancv/xiaoman/releases/download/${RELEASE_TAG}/magpie-linux-amd64"; \
-        echo "20c3e511dac49d7fff14fe2547124aac4890b1a862b2511f0010de31ee21922a  /opt/xiaoman/bin/magpie" | sha256sum -c -; \
+        echo "14bb869cf04ee27cd0dab5754366e61c3745346cb6681d110c88f9488958a884  /opt/xiaoman/bin/magpie" | sha256sum -c -; \
       fi; \
     fi; \
     chmod +x /opt/xiaoman/bin/*

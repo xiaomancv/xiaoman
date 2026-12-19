@@ -292,19 +292,24 @@ button { cursor: pointer; }
   background-size: 4px 4px, 4px 4px; background-repeat: no-repeat;
 }
 .composer-select.model-select { max-width: 110px; }
-// 会话页「团队」旁边的人设下拉框：跟工具栏齐平，窄一点不抢标题的位置。
+/* 会话页「团队」旁边的人设下拉框：胶囊样式，跟工具栏齐平。 */
 .persona-select {
   max-width: 130px; min-width: 82px; text-overflow: ellipsis;
-  padding: 6px 22px 6px 8px; appearance: none; font-size: 12px;
+  padding: 6px 24px 6px 12px; appearance: none; font-size: 12px; cursor: pointer;
+  border-radius: 999px; border: 1px solid var(--border);
+  background-color: #fff; color: var(--text);
   background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
-  background-position: calc(100% - 11px) 12px, calc(100% - 7px) 12px;
+  background-position: calc(100% - 13px) 50%, calc(100% - 9px) 50%;
   background-size: 4px 4px, 4px 4px; background-repeat: no-repeat;
 }
-.persona-select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
-// 人设编辑器：左边人设列表，右边编辑框。
+.persona-select:hover { border-color: var(--accent); }
+.persona-select:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none; }
+/* 人设编辑器：左边人设列表，右边编辑框。 */
 .persona-layout { display: flex; gap: 14px; align-items: flex-start; }
 .persona-list { display: flex; flex-direction: column; gap: 6px; min-width: 128px; max-width: 168px; }
-.persona-list .btn { width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* .btn.mini 默认是绝对定位（给会话行的删除按钮用的），人设列表里必须回到常规流，
+   否则「新建」和每个人设按钮全叠在右上角，看着像没有按钮。 */
+.persona-list .btn { position: static; width: 100%; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .persona-editor { flex: 1; min-width: 0; }
 .upload-hint { color: var(--muted); font-size: 12px; margin-left: auto; }
 .send-round {

@@ -1345,6 +1345,11 @@ const state = {
   updateInfo: null,
   updateBusy: false,
   updateMessage: "",
+  // 「关于」页的提示与输出结果。重渲染（renderAboutTab）会重建整块 HTML，
+  // 直接往 DOM 里写的文字会被冲掉 —— 所以放 state，模板从 state 读。
+  updateOutput: "",
+  // 「关于」页自动探测正在进行中，防止重渲染时重复触发探测。
+  updateProbing: false,
   updateSource: localStorage.getItem(UPDATE_SOURCE_KEY) || "",
   // 会话自定义名称：内核会话 id → 名字。存网关侧（跨浏览器也能看到）。
   sessionNames: {},
@@ -1870,7 +1875,13 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
     const r = await api("/auth/update/download", { method: "POST", body: { url } });
     if (setMsg) setMsg("新版已下载校验，点击「重启生效」才会中断服务。");
     if (setOutput) setOutput(r.output || "完成");
-    state.updateInfo = null;
+    // 下载完状态变成 pending，要重新拉一次才能拿到 pending 版本号；
+    // 直接清空 updateInfo 会让横条和「重启生效」按钮一起消失。
+    try {
+      state.updateInfo = await api("/auth/update/status");
+    } catch {
+      state.updateInfo = null;
+    }
     await refreshUpdateBanner();
     if (after) await after();
   } catch (error) {
@@ -1982,6 +1993,8 @@ async function refreshUpdateBanner() {
     state.setting = "about";
     await renderApp();
   });
+  // 横条是全局提示，下载结果也写到全局 state，
+  // 这样跳到「关于」页后仍能看到「已下载，点击重启生效」。
   const apply = document.getElementById("update-apply-top");
   if (apply) apply.onclick = applyUpdateWithConfirm;
 }
@@ -2004,17 +2017,18 @@ async function renderApp() {
     }
     return;
   }
-  if (!state.updateInfo && !state.updateStatusBusy) {
+  if (!state.updateInfo && !state.updateStatusBusy && !state.updateProbing) {
     // 静默拉一次更新状态：带 probe，这样首页横条能提示「发现新版」。
     // 后端 probe 走 check-fast（只拉 VERSION 比版本号），慢源也就多等一会儿，
     // 而且是异步的，不阻塞首屏渲染。
     state.updateStatusBusy = true;
+    state.updateProbing = true;
     const src = state.updateSource || "";
     api(`/auth/update/status?probe=1${src ? `&source=${encodeURIComponent(src)}` : ""}`, { timeoutMs: 120000 })
       .then((info) => {
         state.updateInfo = info || null;
         refreshUpdateBanner();
-      }).catch(() => {}).finally(() => { state.updateStatusBusy = false; });
+      }).catch(() => {}).finally(() => { state.updateStatusBusy = false; state.updateProbing = false; });
   }
   if (state.page === "conversation" && (!state.settingsLoaded || state.settingsAgent !== state.agent)) {
     // 不阻塞首屏：先出页面，设置回来再局部刷新下拉与按钮
@@ -4763,6 +4777,19 @@ async function renderAboutTab(box) {
   }
   state.updateInfo = info;
   await refreshUpdateBanner();
+  // 进「关于」页时如果还没探测过，后台异步探一次。探测完「下载更新」按钮
+  // 自动出现 —— 之前只有「检查更新」，用户得自己点才知道有没有新版。
+  if (info.available && !info.probed && !state.updateProbing) {
+    state.updateProbing = true;
+    const src = state.updateSource || "";
+    api(`/auth/update/status?probe=1${src ? `&source=${encodeURIComponent(src)}` : ""}`, { timeoutMs: 300000 })
+      .then((probe) => {
+        state.updateInfo = probe || null;
+        return renderAboutTab(box);
+      })
+      .catch(() => {})
+      .finally(() => { state.updateProbing = false; });
+  }
   const sources = Array.isArray(info.sources) ? info.sources : [];
   const currentSource = state.updateSource || (sources[0] && sources[0].id) || "";
   const statusText = info.state === "pending"
@@ -4771,7 +4798,7 @@ async function renderAboutTab(box) {
       ? `可更新到 ${escapeHtml(info.remote || "")}`
       : info.probed
         ? "当前已是最新版本"
-        : info.available ? "点「检查更新」查看有没有新版" : "本版本未安装热更新组件";
+        : info.available ? "正在查有没有新版…" : "本版本未安装热更新组件";
   const actions = info.available && info.state !== "pending" && info.hasUpdate
     ? `<button class="btn primary" id="about-download">下载更新</button>`
     : "";
@@ -4798,15 +4825,23 @@ async function renderAboutTab(box) {
     </div>
     <div class="card">
       <div class="card-title">更新源</div>
-      <div class="muted">选一个源去查有没有新版。默认不自动检查——检查要连源上拉文件清单，源慢的时候页面会一直转圈，所以改成你点了才查。</div>
+      <div class="muted">选一个源去查有没有新版。进这个页面会自动探一次（只拉 VERSION，比版本号，几十秒内出结果）；也可以点「检查更新」手动再探。</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">${sourceButtons}</div>
       <div class="field" style="margin-top:10px"><label for="about-update-url">自定义更新源地址（留空用上面选中的）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
       <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
-      <pre class="json" id="about-update-output" style="margin-top:10px">操作结果显示在这里</pre>
+      <pre class="json" id="about-update-output" style="margin-top:10px">${escapeHtml(state.updateOutput || "操作结果显示在这里")}</pre>
     </div>`;
-  const setMsg = (text) => { const el = document.getElementById("about-update-msg"); if (el) el.textContent = text; };
-  const setOutput = (text) => { const el = document.getElementById("about-update-output"); if (el) el.textContent = text; };
+  const setMsg = (text) => {
+    state.updateMessage = text;
+    const el = document.getElementById("about-update-msg");
+    if (el) el.textContent = text;
+  };
+  const setOutput = (text) => {
+    state.updateOutput = text;
+    const el = document.getElementById("about-update-output");
+    if (el) el.textContent = text;
+  };
   // 选中的源 id：优先用户点的按钮，其次 localStorage 记住的上次选择。
   const sourceId = currentSource;
   const sourceUrl = (sources.find((s) => s.id === sourceId) || {}).url || "";

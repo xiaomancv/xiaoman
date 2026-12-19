@@ -1890,10 +1890,21 @@ function updateBannerHtml() {
 
 // 下载新版。「关于」页和首页横条共用：地址优先取「关于」页输入框里的自定义地址，
 // 没有就取当前选中的源预设。
+// 下载改成后台任务：POST 立即返回，轮询 /auth/update/progress 画进度条。
+// 慢镜像下 120MB 要几十分钟，同步等必然超时；进度条让客户知道还在下、下了多少。
 async function runUpdateDownload(button, setMsg, setOutput, after) {
   button.disabled = true;
   button.textContent = "下载中…";
-  if (setMsg) setMsg("正在下载并校验新版，服务不会中断。");
+  if (setMsg) setMsg("正在后台下载并校验新版，服务不会中断，可看下方进度条。");
+  const showProgress = (pct, msg, detail) => {
+    const wrap = document.getElementById("update-progress-wrap");
+    const bar = document.getElementById("update-progress-bar");
+    const label = document.getElementById("update-progress-label");
+    if (wrap) wrap.style.display = "block";
+    if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    if (label) label.textContent = `${Math.max(0, Math.min(100, pct))}% · ${msg || ""}`;
+    if (setOutput && detail != null) setOutput(detail);
+  };
   try {
     const custom = document.getElementById("about-update-url");
     const sources = (state.updateInfo && state.updateInfo.sources) || [];
@@ -1901,8 +1912,33 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
     const preset = (sources.find((s) => s.id === current) || {}).url || "";
     const url = (custom && custom.value.trim()) || preset;
     const r = await api("/auth/update/download", { method: "POST", body: { url } });
-    if (setMsg) setMsg("新版已下载校验，点击「重启生效」才会中断服务。");
-    if (setOutput) setOutput(r.output || "完成");
+    if (setOutput) setOutput(r.output || "已在后台开始下载");
+    // 轮询进度：每 2 秒一次，直到终态（done/error）。不限总时长，慢源想下多久就下多久。
+    let idleCount = 0;
+    for (;;) {
+      let p;
+      try {
+        p = await api("/auth/update/progress", { timeoutMs: 15000 });
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        continue;
+      }
+      const pct = Number(p.pct) || 0;
+      const detail = p.total > 0
+        ? `已下载 ${(Number(p.done) / 1048576).toFixed(1)} / ${(Number(p.total) / 1048576).toFixed(1)} MB\n${p.message || ""}\n文件：${p.file || ""}`
+        : (p.message || "准备下载…");
+      showProgress(pct, p.message || "下载中", detail);
+      if (p.status === "done") {
+        if (setMsg) setMsg(`新版 ${p.pending || ""} 已下载校验，点击「重启生效」才会中断服务。`);
+        break;
+      }
+      if (p.status === "error") {
+        throw new Error(p.message || "下载失败，详情见 download.log");
+      }
+      if (p.status === "idle" && ++idleCount > 10) throw new Error("下载任务未启动");
+      if (p.status !== "idle") idleCount = 0;
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
     // 下载完状态变成 pending，要重新拉一次才能拿到 pending 版本号；
     // 直接清空 updateInfo 会让横条和「重启生效」按钮一起消失。
     try {
@@ -4947,6 +4983,12 @@ async function renderAboutTab(box) {
       <div class="field" style="margin-top:10px"><label for="about-update-url">自定义更新源地址（留空用上面选中的）</label><input id="about-update-url" type="text" placeholder="https://gitee.com/ikyz/xiaoman/raw/main/updates"></div>
       <div style="display:flex;gap:8px;flex-wrap:wrap">${actions}${applying}</div>
       <div class="muted" id="about-update-msg" style="margin-top:10px">${escapeHtml(state.updateMessage || "")}</div>
+      <div id="update-progress-wrap" style="display:none;margin-top:12px">
+        <div class="muted" id="update-progress-label" style="margin-bottom:6px">准备下载…</div>
+        <div style="background:var(--border,rgba(127,127,127,.25));border-radius:6px;height:12px;overflow:hidden">
+          <div id="update-progress-bar" style="height:100%;width:0%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .4s ease"></div>
+        </div>
+      </div>
       <pre class="json" id="about-update-output" style="margin-top:10px">${escapeHtml(state.updateOutput || "操作结果显示在这里")}</pre>
     </div>`;
   const setMsg = (text) => {

@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 # 小满热更新（两段式）：download 只下载校验并暂存，apply 才停服覆盖重启。
 # 前端「关于」页调用：下载 → 客户自己点重启 → 才执行 apply。
-# 用法：bash update.sh check | check-fast | download [url] | apply | status | cancel | run-all [--force]
+# 用法：bash update.sh check | check-fast | download [url] | download-async [url] | progress | apply | status | cancel | run-all [--force]
 #   check    只检查有没有新版，输出 UPDATE_AVAILABLE <old> <new> / NO_UPDATE
 #            （会逐个探测 manifest 里 21 个文件，慢源上要几分钟）
 #   check-fast  只拉 VERSION 比版本号，几十秒出结果（「关于」页用这个）
-#   download [url]  下载新版、逐个 SHA256 校验、备份当前程序、暂存；不重启（url 可覆盖更新源）
+#   download [url]  前台下载新版、逐个 SHA256 校验、备份当前程序、暂存；不重启（url 可覆盖更新源）
+#   download-async [url]  后台下载，立即返回；进度写 download-progress.json 供前端轮询显示进度条
+#   progress 输出下载进度 JSON（供网关/前端读取）
 #   apply    用已暂存的新版停服覆盖重启；失败自动回滚
 #   status   输出当前版本与待应用版本（JSON，供网关读取）
 #   cancel   丢弃暂存，不重启
@@ -17,11 +19,34 @@ APP_DIR="${XIAOMAN_APP_DIR:-$DATA_ROOT/app}"
 CONF="$DATA_ROOT/update.conf"
 STAGE="$DATA_ROOT/update-staged"
 STATE="$DATA_ROOT/update-state.json"
+PROGRESS="$DATA_ROOT/download-progress.json"
 ACTION="${1:-check}"; shift || true
 ARG_URL="${1:-}"
 
 log() { echo "[xiaoman-update] $*"; }
 die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
+
+# 进度文件：后台下载时前端轮询它显示进度条。原子写（先写临时再 mv），
+# 避免前端读到写了一半的 JSON。
+DL_TOTAL=0
+DL_DONE=0
+DL_FILE=""
+write_progress() {
+  local status="${1:-downloading}" msg="${2:-}"
+  [ -z "$PROGRESS" ] && return 0
+  PROGRESS_FILE="$PROGRESS" PROGRESS_STATUS="$status" PROGRESS_MSG="$msg" \
+  PROGRESS_TOTAL="$DL_TOTAL" PROGRESS_DONE="$DL_DONE" PROGRESS_CUR="$DL_FILE" node -e '
+    const fs=require("fs");
+    const total=Number(process.env.PROGRESS_TOTAL)||0;
+    const done=Number(process.env.PROGRESS_DONE)||0;
+    const pct=total>0?Math.min(100,Math.round(done*100/total)):0;
+    const o={status:process.env.PROGRESS_STATUS,message:process.env.PROGRESS_MSG||"",
+      total,done,pct,file:process.env.PROGRESS_CUR||"",updated_at:new Date().toISOString()};
+    const tmp=process.env.PROGRESS_FILE+".tmp";
+    fs.writeFileSync(tmp,JSON.stringify(o));
+    fs.renameSync(tmp,process.env.PROGRESS_FILE);
+  ' 2>/dev/null || true
+}
 [ -f "$CONF" ] && source "$CONF" || true
 # 下载失败时依次尝试的镜像前缀（可被 update.conf 的 XIAOMAN_MIRRORS 覆盖，空格分隔）。
 # 用 ${VAR-default} 而非 :-：显式设成空串表示强制直连，不能回退到默认镜像（镜像缓存旧 manifest 的坑）。
@@ -72,11 +97,30 @@ write_state() {
 fetch_url() {
   local u="$1" dst="$2"
   if [[ "$u" =~ ^https?:// ]]; then
-    # 停滞检测：连上但不传数据时（raw.githubusercontent 偶发卡死）20 秒无 1KB/s 就放弃，
-    # 否则 --max-time 1800 会让整轮下载挂 30 分钟。
-    # 慢速检测：平均低于 20KB/s 持续 30 秒也中断——镜像半死不活时（能连上但挤牙膏），
-    # 早断早换下一个候选，比硬撑到 --max-time 快得多。
-    curl -fsSL --retry 1 --connect-timeout 15 --speed-limit 20480 --speed-time 30 --max-time 600 -o "$dst" "$u"
+    # 不限总下载时长：慢镜像下 120MB 可能要几十分钟，让用户看进度条自己决定等不等。
+    # 只保留两个保护：连不上 20 秒换源；连上后连续 10 分钟一个字节都不传才换源
+    # （纯 hang 兜底，不影响任何正常慢速）。-C - 支持断点续传，中断重跑能接着下。
+    # 下载期间起 watchdog 每 2 秒把已下字节写进进度文件，前端据此画进度条。
+    curl -fsSL --retry 1 --connect-timeout 20 --speed-limit 1024 --speed-time 600 -C - -o "$dst" "$u" &
+    local curl_pid=$!
+    local wd_pid=""
+    if [ -n "${PROGRESS:-}" ]; then
+      (
+        while kill -0 "$curl_pid" 2>/dev/null; do
+          local cur=0
+          [ -f "$dst" ] && cur="$(stat -c %s "$dst" 2>/dev/null || echo 0)"
+          DL_DONE=$(( ${DL_BASE:-0} + cur )) DL_FILE="${DL_CUR_NAME:-}" \
+            write_progress downloading "正在下载 ${DL_CUR_NAME:-文件}"
+          sleep 2
+        done
+      ) &
+      wd_pid=$!
+    fi
+    set +e
+    wait "$curl_pid"; local rc=$?
+    set -e
+    [ -n "$wd_pid" ] && { kill "$wd_pid" 2>/dev/null || true; wait "$wd_pid" 2>/dev/null || true; }
+    return $rc
   else
     [ -f "$u" ] || return 1
     cp -f "$u" "$dst"
@@ -398,6 +442,15 @@ case "$ACTION" in
     filelist "$TMP/manifest.json" > "$TMP/filelist"
     [ -s "$TMP/filelist" ] || die "manifest 里没有文件"
     log "下载版本 $OLD_VER -> $NEW_VER"
+    # 进度条分母：所有需要下载的文件 size 之和（本地已有同 sha 的不算）。
+    DL_TOTAL=0; DL_DONE=0
+    while IFS=$'\t' read -r rel sum size furl mirrors; do
+      [ -n "$rel" ] || continue
+      if [ -s "$APP_DIR/$rel" ] && [ "$(sha256sum "$APP_DIR/$rel" | cut -d' ' -f1)" = "$sum" ]; then continue; fi
+      case "$size" in ''|*[!0-9]*) size=0;; esac
+      DL_TOTAL=$((DL_TOTAL + size))
+    done < "$TMP/filelist"
+    write_progress downloading "准备下载"
     # 下载前先测速镜像池：抽风的镜像直接踢掉，能用的按速度排序。
     # 拿清单里第一个 GitHub 大文件当探测目标（真实测速，避免拿小文件测出假速度）。
     PROBE_TARGET="$(awk -F'\t' '$4 ~ /^https?:\/\// && $4 ~ /github/ {print $4; exit}' "$TMP/filelist")"
@@ -415,8 +468,17 @@ case "$ACTION" in
         log "跳过未变文件：$rel"
         mkdir -p "$TMP/new/$(dirname "$rel")"
         cp -f "$APP_DIR/$rel" "$TMP/new/$rel"
+        case "$size" in ''|*[!0-9]*) size=0;; esac
+        DL_DONE=$((DL_DONE + size))
+        write_progress downloading "已跳过未变文件 $rel"
         continue
       fi
+      # 断点续传：若上次中断留下半成品，从已有字节接着下。
+      DL_BASE=0
+      mkdir -p "$TMP/new/$(dirname "$rel")"
+      [ -f "$TMP/new/$rel" ] && DL_BASE="$(stat -c %s "$TMP/new/$rel" 2>/dev/null || echo 0)"
+      DL_CUR_NAME="$rel"
+      write_progress downloading "正在下载 $rel"
       # 候选顺序：manifest 的 url/mirrors → 更新源目录 → 全局镜像前缀
       # 条目自带 mirrors（如 GitHub Releases 的镜像前缀）时优先插到候选最前
       SAVED_MIRRORS="$XM_MIRRORS"
@@ -432,6 +494,9 @@ case "$ACTION" in
       XM_CANDS="$SAVED_CANDS"
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
+      case "$size" in ''|*[!0-9]*) size=0;; esac
+      DL_DONE=$((DL_DONE + size))
+      write_progress downloading "已完成 $rel"
     done < "$TMP/filelist"
     # 备份当前程序（apply 失败时回滚用）
     rm -rf "$STAGE"
@@ -443,7 +508,32 @@ case "$ACTION" in
     cp -f "$TMP/VERSION" "$STAGE/VERSION"
     XM_BACKUP_PATH="$STAGE/.backup-path" XM_BACKUP="$BACKUP" node -e 'const fs=require("fs");fs.writeFileSync(process.env.XM_BACKUP_PATH,process.env.XM_BACKUP)'
     write_state pending "$NEW_VER" "新版 $NEW_VER 已下载校验，等待重启生效"
+    write_progress done "新版 $NEW_VER 已下载校验，点击重启生效"
     log "已暂存到 $STAGE，未重启。备份 $BACKUP"
+    ;;
+  download-async)
+    # 后台下载：立即返回，真正的下载丢到独立进程，进度写 PROGRESS 文件供前端轮询。
+    # 用 setsid 脱离网关进程的 cgroup，避免网关重启把下载一起杀掉。
+    # 先清掉旧进度与上一次的半成品，防止残留状态误导前端。
+    if [ -f "$PROGRESS" ]; then
+      running="$(PROGRESS_FILE="$PROGRESS" node -e 'const fs=require("fs");try{const o=JSON.parse(fs.readFileSync(process.env.PROGRESS_FILE,"utf8"));process.stdout.write(o.status==="downloading"?"1":"0")}catch{process.stdout.write("0")}' 2>/dev/null || echo 0)"
+      [ "$running" = "1" ] && die "已有更新正在下载中"
+    fi
+    write_progress downloading "准备下载"
+    LOGF="$DATA_ROOT/download.log"
+    : > "$LOGF"
+    setsid env XIAOMAN_DATA_ROOT="$DATA_ROOT" XIAOMAN_APP_DIR="$APP_DIR" \
+      XIAOMAN_UPDATE_URL="${XIAOMAN_UPDATE_URL:-}" HOME="${HOME:-/root}" \
+      bash "$0" _download-bg "${ARG_URL:-}" >"$LOGF" 2>&1 < /dev/null &
+    log "下载已在后台启动，日志 $LOGF"
+    ;;
+  _download-bg)
+    # 内部动作：跑真正的下载，成功/失败都写进度状态。前端只认这里的终态。
+    if bash "$0" download "${ARG_URL:-}"; then
+      : # download 内部已写 done
+    else
+      write_progress error "下载失败，详情见 $DATA_ROOT/download.log"
+    fi
     ;;
   apply)
     # 两个坑必须一起处理：
@@ -512,7 +602,12 @@ case "$ACTION" in
     fi
     ;;
   cancel)
-    rm -rf "$STAGE"; write_state idle "" "已取消更新"; log "已取消待应用更新"
+    pkill -f "bash $0 _download-bg" 2>/dev/null || true
+    rm -rf "$STAGE"; rm -f "$PROGRESS"; write_state idle "" "已取消更新"; log "已取消待应用更新"
+    ;;
+  progress)
+    if [ -f "$PROGRESS" ]; then cat "$PROGRESS"
+    else echo '{"status":"idle","total":0,"done":0,"pct":0,"message":""}'; fi
     ;;
   run-all)
     FORCE="${1:-}"
@@ -524,5 +619,5 @@ case "$ACTION" in
     bash "$0" download "${ARG_URL:-}" || die "下载阶段失败"
     bash "$0" apply || die "应用阶段失败"
     ;;
-  *) die "未知操作：$ACTION（check|check-fast|download|apply|status|cancel|run-all）" ;;
+  *) die "未知操作：$ACTION（check|check-fast|download|download-async|progress|apply|status|cancel|run-all）" ;;
 esac

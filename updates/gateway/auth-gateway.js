@@ -1578,13 +1578,27 @@ async function handleUpdateApi(req, res, action, url) {
       if (url && !/^https?:\/\//i.test(url) && !url.startsWith("/")) {
         return sendJson(res, 400, { error: "更新地址必须是 http(s):// 开头或本机绝对路径" });
       }
-      // URL 可临时覆盖：写入临时环境变量给子进程
-      const r = await runFile("bash", [XIAOMAN_UPDATE_SCRIPT, "download", url], {
-        env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
-        timeout: 300000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
+      // 后台下载：立即返回，前端轮询 /auth/update/progress 显示进度条。
+      // 慢源下 120MB 要几十分钟，同步等必然触发前端/网关超时。
+      try {
+        const r = await runFile("bash", [XIAOMAN_UPDATE_SCRIPT, "download-async", url], {
+          env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
+          timeout: 60000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
+      } catch (e) {
+        // download-async 自身很快返回，只在「已有下载正在进行」时报错。
+        return sendJson(res, 409, { ok: false, error: String((e && e.stderr) || (e && e.message) || e).slice(0, 300) });
+      }
+    }
+    if (action === "progress" && req.method === "GET") {
+      const progressFile = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "download-progress.json");
+      let p = { status: "idle", total: 0, done: 0, pct: 0, message: "" };
+      try { p = JSON.parse(fs.readFileSync(progressFile, "utf8")); } catch {}
+      // 下载完成后一并返回待应用版本，前端据此切到「重启生效」按钮。
+      const st = readUpdateState();
+      return sendJson(res, 200, { ...p, pending: st.pending || "", state: st.status || "idle" });
     }
     if (action === "apply" && req.method === "POST") {
       const state = readUpdateState();

@@ -1278,6 +1278,31 @@ const UPDATE_SOURCE_KEY = "custom_ui_update_source";
 // 内核那码 10 分钟就过期，所以它不是主路径。
 const PAIRCODE_CMD = "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new";
 const SETUP_CODE_CMD = "cat /opt/xiaoman/auth-gateway/setup-code.json";
+// 登录页「每种情况怎么取码」的说明：按安装方式给可直接复制的命令。
+// 裸机（install.sh / systemd）程序在 /opt/xiaoman/app；Docker 在容器里，
+// 宿主机上没有这个路径，必须 docker exec 进容器跑。
+const RECOVER_CMDS = [
+  {
+    label: "裸机安装（install.sh / systemd），查安装码",
+    cmd: "cat /opt/xiaoman/auth-gateway/setup-code.json",
+  },
+  {
+    label: "裸机安装，生成 10 分钟有效的一次性配对码",
+    cmd: "cd /opt/xiaoman/app && HOME=/opt/xiaoman ./bin/zeroclaw gateway get-paircode --new",
+  },
+  {
+    label: "Docker 安装，查安装码（在容器里执行）",
+    cmd: 'docker exec xiaoman cat /opt/xiaoman-data/auth-gateway/setup-code.json',
+  },
+  {
+    label: "Docker 安装，生成 10 分钟有效的一次性配对码",
+    cmd: "docker exec xiaoman bash -lc 'cd /opt/xiaoman && HOME=/opt/xiaoman-data/.zeroclaw ./bin/zeroclaw --config-dir /opt/xiaoman-data/.zeroclaw gateway get-paircode --new --port 42617'",
+  },
+  {
+    label: "密码忘了，重置登录密码（裸机与 Docker 通用）",
+    cmd: "docker exec xiaoman bash -lc 'cd /opt/xiaoman && HOME=/opt/xiaoman-data/.zeroclaw ./bin/zeroclaw --config-dir /opt/xiaoman-data/.zeroclaw gateway reset-password'  # 裸机去掉 docker exec 前缀，改用 PAIRCODE_CMD 同款路径",
+  },
+];
 localStorage.removeItem("zeroclaw_token");
 const state = {
   token: "",
@@ -1658,17 +1683,19 @@ async function loginView(message = "", extra = null) {
             <p class="hint" style="margin-top:6px">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
           </div>
           <details style="margin:14px 0 4px">
-            <summary style="cursor:pointer;color:#888;font-size:13px">安装码找不到？改用内核一次性配对码</summary>
+            <summary style="cursor:pointer;color:#888;font-size:13px">安装码找不到？各情况的取码命令都在这里（可复制）</summary>
             <div class="field" style="margin-top:10px">
               <label for="pair-code">一次性配对码</label>
               <input id="pair-code" type="text" autocomplete="off" spellcheck="false"
                      placeholder="内核的一次性配对码（10 分钟内有效）">
-              <div class="field" style="margin-top:10px">
-                <label for="gen-paircode">在服务器执行（生成配对码）</label>
-                <textarea id="gen-paircode" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(PAIRCODE_CMD)}</textarea>
-                <button class="btn" id="copy-paircode" style="margin-top:8px">复制命令</button>
-              </div>
             </div>
+            <p class="hint" style="margin-top:10px">按你的安装方式，SSH 到服务器复制对应命令执行。安装码不会过期，配对码 10 分钟有效。</p>
+            ${RECOVER_CMDS.map((r, i) => `
+            <div class="field" style="margin-top:10px">
+              <label for="recover-cmd-${i}">${escapeHtml(r.label)}</label>
+              <textarea id="recover-cmd-${i}" rows="2" readonly style="font-family:monospace;font-size:13px">${escapeHtml(r.cmd)}</textarea>
+              <button class="btn" id="copy-recover-${i}" style="margin-top:8px">复制命令</button>
+            </div>`).join("")}
           </details>`;
   app.innerHTML = `
     <div class="login-wrap">
@@ -1699,16 +1726,17 @@ async function loginView(message = "", extra = null) {
       catch { copyBtn.textContent = "请手动复制"; }
     };
   }
-  const copyPairBtn = document.getElementById("copy-paircode");
-  if (copyPairBtn) {
-    copyPairBtn.onclick = async () => {
-      const box = document.getElementById("gen-paircode");
+  RECOVER_CMDS.forEach((r, i) => {
+    const btn = document.getElementById(`copy-recover-${i}`);
+    if (!btn) return;
+    btn.onclick = async () => {
+      const box = document.getElementById(`recover-cmd-${i}`);
       if (!box) return;
       box.select();
-      try { await navigator.clipboard.writeText(box.value); copyPairBtn.textContent = "已复制"; }
-      catch { copyPairBtn.textContent = "请手动复制"; }
+      try { await navigator.clipboard.writeText(box.value); btn.textContent = "已复制"; }
+      catch { btn.textContent = "请手动复制"; }
     };
-  }
+  });
   document.getElementById("login-btn").onclick = async () => {
     const password = document.getElementById("login-password").value;
     if (!password) { loginView("请填写密码。"); return; }

@@ -5095,7 +5095,7 @@ async function resumeUpdateProgress(box, setMsg, setOutput) {
     const label = document.getElementById("update-progress-label");
     const pct = Math.max(0, Math.min(100, Number(q.pct) || 0));
     if (wrap && wrap.isConnected) {
-      wrap.style.display = "block";
+      wrap.hidden = false;
       if (bar) bar.style.width = `${pct}%`;
       if (label) label.textContent = `${pct}% · ${q.message || "下载中"} · 速度 ${fmtSpeed(q.speed)}`;
     }

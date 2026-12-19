@@ -1668,62 +1668,61 @@ async function loginView(message = "", extra = null) {
   }
   const code = pairCodeFromUrl();
   // 服务端给的「下一步怎么做」：提示 + 可复制的命令。
-  const hint = extra && extra.hint ? `<p class="hint-inline">${escapeHtml(extra.hint)}</p>` : "";
+  const hint = extra && extra.hint ? `<div class="login-note">${escapeHtml(extra.hint)}</div>` : "";
   const cmd = extra && extra.command
-    ? `<div class="field"><label for="fix-command">在服务器执行</label>
-        <textarea id="fix-command" class="code-input" rows="2" readonly>${escapeHtml(extra.command)}</textarea>
-        <div class="actions"><button class="btn" id="copy-command">复制命令</button></div></div>`
+    ? `<div class="login-note"><div class="login-note-label">在服务器执行</div>
+        <div class="login-cmd-row"><code>${escapeHtml(extra.command)}</code><button class="btn btn-sm" id="copy-command" type="button">复制</button></div></div>`
     : "";
-  // 首次进入：主路径是安装码（装完终端里打印的 8 位字符，不会过期）。
-  // 内核的一次性配对码 10 分钟就过期、服务没起还取不出来，只作为兜底折叠在下面。
+  // 首次进入分两步引导：① 设密码 ② 填安装码授权。分开展示比一长串表单好填，
+  // 安装码来源（容器日志/裸机终端）按安装方式给出可复制的取码命令，折叠收纳。
   const setupBlock = status.configured ? "" : `
-          <div class="field">
-            <label for="setup-code">安装码</label>
-            <input id="setup-code" class="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
-                   placeholder="安装结束时终端里打印的那 8 位字符">
-            <p class="hint-inline">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
-          </div>
-          <details class="setup-details">
-            <summary class="details-toggle">安装码找不到？各情况的取码命令都在这里（可复制）</summary>
-            <div class="field">
-              <label for="pair-code">一次性配对码</label>
-              <input id="pair-code" type="text" autocomplete="off" spellcheck="false"
-                     placeholder="内核的一次性配对码（10 分钟内有效）">
+          <div class="login-steps">
+            <div class="login-step">
+              <div class="login-step-head"><span class="login-step-no">1</span>设置登录密码</div>
+              <input id="login-password" type="password" autocomplete="new-password" placeholder="至少 8 位，之后在任意设备用它登录">
             </div>
-            <p class="hint-inline">按你的安装方式，SSH 到服务器复制对应命令执行。安装码不会过期，配对码 10 分钟有效。</p>
-            ${RECOVER_CMDS.map((r, i) => `
-            <div class="field">
-              <label for="recover-cmd-${i}">${escapeHtml(r.label)}</label>
-              <textarea id="recover-cmd-${i}" class="code-input" rows="2" readonly>${escapeHtml(r.cmd)}</textarea>
-              <div class="actions"><button class="btn" id="copy-recover-${i}">复制命令</button></div>
-            </div>`).join("")}
-          </details>`;
+            <div class="login-step">
+              <div class="login-step-head"><span class="login-step-no">2</span>填安装码授权本机</div>
+              <input id="setup-code" class="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                     placeholder="8 位大写字母数字，不会过期">
+              <details class="login-more">
+                <summary>装在哪里、安装码去哪找</summary>
+                <p class="login-more-hint">安装码在安装结束时打印：裸机看终端，Docker 用 <code>docker logs xiaoman</code> 往后翻。找不到就按下面命令取：</p>
+                ${RECOVER_CMDS.map((r, i) => `
+                <div class="login-cmd-block"><div class="login-note-label">${escapeHtml(r.label)}</div>
+                  <div class="login-cmd-row"><code>${escapeHtml(r.cmd)}</code><button class="btn btn-sm" id="copy-recover-${i}" type="button">复制</button></div></div>`).join("")}
+                <div class="login-cmd-block"><div class="login-note-label">手上有一次性配对码（10 分钟有效）也可以用</div>
+                  <input id="pair-code" type="text" autocomplete="off" spellcheck="false" placeholder="没有就不用管，留空即可">
+                </div>
+              </details>
+            </div>
+          </div>`;
   app.innerHTML = `
     <div class="login-wrap">
       <div class="login-card">
-        <h1>小满控制台</h1>
-        <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：填安装码，设一个密码。"}</p>
+        <div class="login-brand">
+          <span class="login-logo" aria-hidden="true">小</span>
+          <h1>小满控制台</h1>
+        </div>
+        <p class="login-sub">${status.configured ? "输入密码进入，换设备也能用。" : "首次进入，两步完成设置。之后换设备只用密码。"}</p>
         ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
         ${hint}
         ${cmd}
+        ${status.configured ? `
         <div class="field">
           <label for="login-password">登录密码</label>
-          <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 8 位，之后在任意设备用" }">
-        </div>
-        ${setupBlock}
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="输入密码">
+        </div>` : setupBlock}
         <button class="btn primary block" id="login-btn">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
-        <p class="hint-inline">
-          ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次填安装码设密码，以后换设备只用密码。密码只存在服务端加密文件里。"}
-        </p>
+        <p class="login-foot">${status.configured ? "密码在服务端校验，浏览器不保存明文。" : "密码只存在服务端加密文件里；安装码证明你就在这台服务器上。"}</p>
       </div>
     </div>`;
   const copyBtn = document.getElementById("copy-command");
   if (copyBtn) {
     copyBtn.onclick = async () => {
-      const box = document.getElementById("fix-command");
+      const box = copyBtn.closest(".login-cmd-row").querySelector("code");
       if (!box) return;
-      box.select();
-      try { await navigator.clipboard.writeText(box.value); copyBtn.textContent = "已复制"; }
+      try { await navigator.clipboard.writeText(box.textContent); copyBtn.textContent = "已复制"; }
       catch { copyBtn.textContent = "请手动复制"; }
     };
   }
@@ -1731,10 +1730,9 @@ async function loginView(message = "", extra = null) {
     const btn = document.getElementById(`copy-recover-${i}`);
     if (!btn) return;
     btn.onclick = async () => {
-      const box = document.getElementById(`recover-cmd-${i}`);
+      const box = btn.closest(".login-cmd-row").querySelector("code");
       if (!box) return;
-      box.select();
-      try { await navigator.clipboard.writeText(box.value); btn.textContent = "已复制"; }
+      try { await navigator.clipboard.writeText(box.textContent); btn.textContent = "已复制"; }
       catch { btn.textContent = "请手动复制"; }
     };
   });

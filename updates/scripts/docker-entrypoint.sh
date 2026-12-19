@@ -30,7 +30,27 @@ GW_PORT="$(pick_port "$GW_PORT_BASE" "$USED")"; USED="$USED $GW_PORT"
 echo "[xiaoman] ports kernel=$ZC_PORT magpie=$MAGPIE_PORT gateway=$GW_PORT"
 
 # od 读定长字节，不用 tr|head（pipefail 下 head 提前关管道会让 tr 收 SIGPIPE 退 141 带崩容器）
-MAGPIE_KEY="${MAGPIE_WEB_KEY:-$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')}"
+# MAGPIE_WEB_KEY 持久化到数据卷 .env：首次生成写入，之后重启/重建容器都复用同一个 key，
+# 用户浏览器登录一次即可，不用每次容器重建都重新登录 magpie。
+# 显式传入 -e MAGPIE_WEB_KEY=xxx 时以传入值为准并同步回写 .env。
+MAGPIE_ENV_FILE="$DATA/.env"
+MAGPIE_KEY="${MAGPIE_WEB_KEY:-}"
+if [ -z "$MAGPIE_KEY" ] && [ -f "$MAGPIE_ENV_FILE" ]; then
+  MAGPIE_KEY="$(sed -n 's/^export MAGPIE_WEB_KEY="\?\([0-9a-f]\{24,\}\)"\?$/\1/p' "$MAGPIE_ENV_FILE" | head -1)"
+fi
+if [ -z "$MAGPIE_KEY" ]; then
+  MAGPIE_KEY="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+fi
+if [ -f "$MAGPIE_ENV_FILE" ]; then
+  if grep -q '^export MAGPIE_WEB_KEY=' "$MAGPIE_ENV_FILE"; then
+    sed -i "s#^export MAGPIE_WEB_KEY=.*#export MAGPIE_WEB_KEY=\"$MAGPIE_KEY\"#" "$MAGPIE_ENV_FILE"
+  else
+    printf 'export MAGPIE_WEB_KEY="%s"\n' "$MAGPIE_KEY" >> "$MAGPIE_ENV_FILE"
+  fi
+else
+  printf 'export MAGPIE_WEB_KEY="%s"\n' "$MAGPIE_KEY" > "$MAGPIE_ENV_FILE"
+  chmod 600 "$MAGPIE_ENV_FILE"
+fi
 ZC_HOME_DIR="$DATA/.zeroclaw"
 export HOME="$ZC_HOME_DIR"
 export MAGPIE_WEB_KEY="$MAGPIE_KEY"
@@ -65,31 +85,30 @@ HOME="$HOME" MAGPIE_HOST=127.0.0.1 MAGPIE_PORT="$MAGPIE_PORT" MAGPIE_PASSTHROUGH
 
 echo "[xiaoman] gateway http://0.0.0.0:$GW_PORT  magpie web 已就绪"
 
-# 首次启动把配对码直接打到容器日志，行为对齐裸机 install.sh；码过期可用 README 手动重生成。
-PAIRCODE_FLAG="$DATA/auth-gateway/.paircode_printed"
-if [ ! -f "$PAIRCODE_FLAG" ]; then
-  for _ in $(seq 1 30); do
-    if [ -f "$ZC_HOME_DIR/data/gateway-admin.token" ]; then
-      break
-    fi
-    sleep 1
+# 首次启动把「安装码」打到容器日志——它不过期，是首次设密码的主凭据。
+# 裸机 install.sh 在装完时打印它；容器模式装完只看得到 docker logs，所以这里补上。
+# 旧版打的是 10 分钟过期的一次性配对码，客户来不及抄就失效，改成安装码为主。
+SETUPCODE_FLAG="$DATA/auth-gateway/.setupcode_printed"
+if [ ! -f "$SETUPCODE_FLAG" ]; then
+  for _ in $(seq 1 45); do
+    [ -s "$DATA/auth-gateway/setup-code.json" ] && break
+    sleep 2
   done
-  if [ -f "$ZC_HOME_DIR/data/gateway-admin.token" ]; then
-    PAIRCODE_OUT="$(cd "$BASE" && HOME="$ZC_HOME_DIR" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" gateway get-paircode --new --port "$ZC_PORT" 2>&1 || true)"
-    case "$PAIRCODE_OUT" in
-      *X-Pairing-Code:*)
-        echo "===== 小满首次登录配对码（10 分钟内有效）====="
-        echo "$PAIRCODE_OUT"
-        echo "=============================================="
-        : > "$PAIRCODE_FLAG"
-        ;;
-      *)
-        echo "[xiaoman] 配对码生成失败，请用 README 的手动命令重试" >&2
-        echo "$PAIRCODE_OUT" >&2
-        ;;
-    esac
+  if [ -s "$DATA/auth-gateway/setup-code.json" ]; then
+    SC_OUT="$(grep -oE '"code"[[:space:]]*:[[:space:]]*"[A-Za-z0-9]+"' "$DATA/auth-gateway/setup-code.json" | head -1 | sed 's/.*"\([A-Za-z0-9]\{6,\}\)".*/\1/')"
+    if [ -n "$SC_OUT" ]; then
+      echo "=============================================="
+      echo "  小满控制台安装码（首次设密码用，不会过期）："
+      echo ""
+      echo "          $SC_OUT"
+      echo ""
+      echo "  打开 http://<主机IP>:$GW_PORT 填入上面安装码并设置密码。"
+      echo "  忘了可在服务器执行：docker exec xiaoman cat $DATA/auth-gateway/setup-code.json"
+      echo "=============================================="
+      : > "$SETUPCODE_FLAG"
+    fi
   else
-    echo "[xiaoman] 等待内核管理令牌超时，配对码请用 README 的手动命令获取" >&2
+    echo "[xiaoman] 安装码还没生成（网关未就绪），稍后执行：docker exec xiaoman cat $DATA/auth-gateway/setup-code.json"
   fi
 fi
 

@@ -1,6 +1,6 @@
 {
   "version": "20261218.41",
-  "generated": "2026-12-19T14:08:37Z",
+  "generated": "2026-12-19T14:11:55Z",
   "files": [
     {"path":"VERSION","sha256":"63fb4720c092ee6e42bb440cfa11383726efbacd52017b45f0ddb5798906f03c","size":11},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
@@ -15,12 +15,12 @@
     {"path":"scripts/xiaoman-doctor.sh","sha256":"a0ad09f2d9dc8ce70fe9755721954e592b4b6da8fd13d6a7e3328753b8c4d739","size":11244},
     {"path":"web/_app/assets/app.js","sha256":"333c6c39f2d32578575e2795e07c0f59c1379cd5f1dc4f0accabc00bd3b0319b","size":253219},
     {"path":"web/_app/assets/styles.css","sha256":"88ca99e13996533b1c5ebd68d5bcdaf935fa59a4720789c54a460a3b5845eae3","size":34434},
-    {"path":"web/_app/index.html","sha256":"ed31ffa8d5ebe3566908d4d716534ce7e6d46d538b821660f2b44d55156122cf","size":371},
+    {"path":"web/_app/index.html","sha256":"8aea4f93dc83f24e024a36b9fa2b2a583ae5b064d9be4703ed2e51f5f6d28837","size":371},
     {"path":"web/app.js","sha256":"333c6c39f2d32578575e2795e07c0f59c1379cd5f1dc4f0accabc00bd3b0319b","size":253219},
     {"path":"web/assets/app.js","sha256":"333c6c39f2d32578575e2795e07c0f59c1379cd5f1dc4f0accabc00bd3b0319b","size":253219},
-    {"path":"web/assets/index.html","sha256":"ed31ffa8d5ebe3566908d4d716534ce7e6d46d538b821660f2b44d55156122cf","size":371},
+    {"path":"web/assets/index.html","sha256":"8aea4f93dc83f24e024a36b9fa2b2a583ae5b064d9be4703ed2e51f5f6d28837","size":371},
     {"path":"web/assets/styles.css","sha256":"88ca99e13996533b1c5ebd68d5bcdaf935fa59a4720789c54a460a3b5845eae3","size":34434},
-    {"path":"web/index.html","sha256":"ed31ffa8d5ebe3566908d4d716534ce7e6d46d538b821660f2b44d55156122cf","size":371},
+    {"path":"web/index.html","sha256":"8aea4f93dc83f24e024a36b9fa2b2a583ae5b064d9be4703ed2e51f5f6d28837","size":371},
     {"path":"web/styles.css","sha256":"88ca99e13996533b1c5ebd68d5bcdaf935fa59a4720789c54a460a3b5845eae3","size":34434},
     {"path":"bin/zeroclaw","sha256":"e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4","size":123197136,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/"],"alts":[{"arch":"arm64","sha256":"66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd","size":86340312,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl"}]},
     {"path":"bin/magpie","sha256":"a565d6cbf9e94ac8c0f0a0aa250a3e4657467aabcc6569c3567ce06692878c80","size":119461016,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-amd64","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/"],"alts":[{"arch":"arm64","sha256":"4068f32d0499849acfd5b1af01f1a6cd2501ac6c3fd3271a9713f98309ed5972","size":109922368,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-arm64"}]}

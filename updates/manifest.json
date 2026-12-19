@@ -1,6 +1,6 @@
 {
   "version": "20261218.34",
-  "generated": "2026-12-19T04:47:27Z",
+  "generated": "2026-12-19T06:15:34Z",
   "files": [
     {"path":"VERSION","sha256":"1396e278b302a317423992ebb37c6abd6ad5608c85dddb0898613dbb921964f7","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
@@ -13,11 +13,11 @@
     {"path":"scripts/stream_proxy.py","sha256":"5e8a6e2ad2c185ec4ae17f9a8c6f7b04524a8d1f6c2613c44124a85220b32f17","size":7547},
     {"path":"scripts/update.sh","sha256":"7980ae5e3ac4a1907fb1bc30bc880decb1079d3be812a95ac951d207178869e3","size":25391},
     {"path":"scripts/xiaoman-doctor.sh","sha256":"a0ad09f2d9dc8ce70fe9755721954e592b4b6da8fd13d6a7e3328753b8c4d739","size":11244},
-    {"path":"web/_app/assets/app.js","sha256":"72794dbaa3423bd869d343eefd50e2639813bd76504c53432b7bce627abe56d2","size":243918},
+    {"path":"web/_app/assets/app.js","sha256":"8260f2e8a6040248e1a235e89ea50fa1f0eafb6bf4701ea725a103235e23cc78","size":245523},
     {"path":"web/_app/assets/styles.css","sha256":"c36fdbea94616524ae97e43f96db05772045b588aee6be5aab99c995ea9f7cca","size":29279},
     {"path":"web/_app/index.html","sha256":"2e155786fb7e10feec6b1bdff9be791fe8dbc551caaa667ef32fcdb0fb0b2cdf","size":371},
-    {"path":"web/app.js","sha256":"72794dbaa3423bd869d343eefd50e2639813bd76504c53432b7bce627abe56d2","size":243918},
-    {"path":"web/assets/app.js","sha256":"72794dbaa3423bd869d343eefd50e2639813bd76504c53432b7bce627abe56d2","size":243918},
+    {"path":"web/app.js","sha256":"8260f2e8a6040248e1a235e89ea50fa1f0eafb6bf4701ea725a103235e23cc78","size":245523},
+    {"path":"web/assets/app.js","sha256":"8260f2e8a6040248e1a235e89ea50fa1f0eafb6bf4701ea725a103235e23cc78","size":245523},
     {"path":"web/assets/index.html","sha256":"2e155786fb7e10feec6b1bdff9be791fe8dbc551caaa667ef32fcdb0fb0b2cdf","size":371},
     {"path":"web/assets/styles.css","sha256":"c36fdbea94616524ae97e43f96db05772045b588aee6be5aab99c995ea9f7cca","size":29279},
     {"path":"web/index.html","sha256":"2e155786fb7e10feec6b1bdff9be791fe8dbc551caaa667ef32fcdb0fb0b2cdf","size":371},

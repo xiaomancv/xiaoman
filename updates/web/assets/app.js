@@ -4903,19 +4903,9 @@ async function renderAboutTab(box) {
 async function renderConfigTab() {
   const box = document.getElementById("config-tab-content");
   if (!box) return;
-  // 配置页不再分二级目录：直接给人设编辑 + 只读配置总览。
-  // 记忆 / 原始数据 / 日志这些调试用的子页已按要求去掉。
+  // 配置页只留人设编辑。只读配置总览、记忆 / 原始数据 / 日志这些调试子页已按要求去掉。
   box.innerHTML = `
-    <div class="card" id="persona-card"><div class="card-title">人设</div><div id="persona-editor">加载中…</div></div>
-    <div class="card"><div class="card-title">只读查看，敏感字段已由服务端遮盖</div><pre class="json" id="config-json">加载中…</pre></div>`;
-  try {
-    const data = await api("/api/config");
-    const json = document.getElementById("config-json");
-    if (json) json.textContent = JSON.stringify(data, null, 2);
-  } catch (error) {
-    const json = document.getElementById("config-json");
-    if (json) json.textContent = `读取失败：${error.message}`;
-  }
+    <div class="card" id="persona-card"><div class="card-title">人设</div><div id="persona-editor">加载中…</div></div>`;
   await renderPersonaEditor();
 }
 

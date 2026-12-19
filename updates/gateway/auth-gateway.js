@@ -15,6 +15,42 @@ const MAGPIE_HOST = process.env.MAGPIE_HOST || "127.0.0.1";
 const MAGPIE_PORT = Number(process.env.MAGPIE_PORT || 4430);
 const MAGPIE_PREFIX = "/magpie-web";
 const magpieCookieName = `magpie_web_${MAGPIE_PORT}`;
+// magpie 自带的前端在不支持 :is() 的老 WebView 上会抛
+// "querySelectorAll ':is(#providers, …) > .row.provider' is not a valid selector"，
+// 页面底部弹一条红色报错。这段垫片随 magpie 的 HTML 一起下发：把带 :is() 的查询
+// 拆成若干条等价查询取并集，原查询本来能过就原样返回，一行行为都不改。
+const MAGPIE_SHIM = `<script>(function(){
+var qsa=Element.prototype.querySelectorAll,qS=Element.prototype.querySelector;
+var dqsa=document.querySelectorAll,dqS=document.querySelector;
+function splitTop(s){var o=[],d=0,c="",i,ch;for(i=0;i<s.length;i++){ch=s[i];
+if(ch==="(")d++;else if(ch===")")d--;if(ch===","&&d===0){o.push(c);c="";}else c+=ch;}
+o.push(c);return o.map(function(x){return x.replace(/^\s+|\s+$/g,"");}).filter(Boolean);}
+function expand(sel){var i=sel.indexOf(":is(");if(i<0)return [sel];
+var d=1,j;for(j=i+4;j<sel.length;j++){if(sel[j]==="(")d++;else if(sel[j]===")"){d--;if(!d)break;}}
+if(j>=sel.length)return [sel];
+var pre=sel.slice(0,i),inner=sel.slice(i+4,j),post=sel.slice(j+1);
+var opts=splitTop(inner),out=[],k,sub,m;
+for(k=0;k<opts.length;k++){sub=expand(pre+opts[k]+post);for(m=0;m<sub.length;m++)out.push(sub[m]);}
+return out;}
+function wrap(fn,all){return function(sel){
+try{return fn.call(this,sel);}catch(e){
+if(typeof sel!=="string"||sel.indexOf(":is(")<0)throw e;
+var list=expand(sel),acc=[],seen=[],i,r,arr,k;
+for(i=0;i<list.length;i++){try{r=fn.call(this,list[i]);}catch(e2){continue;}
+if(!r)continue;arr=r.nodeType===1?[r]:Array.prototype.slice.call(r);
+for(k=0;k<arr.length;k++){if(seen.indexOf(arr[k])<0){seen.push(arr[k]);acc.push(arr[k]);}}}
+return all?acc:(acc[0]||null);}};}
+Element.prototype.querySelectorAll=wrap(qsa,true);
+Element.prototype.querySelector=wrap(qS,false);
+Document.prototype.querySelectorAll=wrap(dqsa,true);
+Document.prototype.querySelector=wrap(dqS,false);
+})();</script>`;
+function withMagpieShim(html) {
+  if (html.indexOf("Element.prototype.querySelectorAll=wrap") >= 0) return html;
+  if (/<head[^>]*>/i.test(html)) return html.replace(/<head([^>]*)>/i, `<head$1>${MAGPIE_SHIM}`);
+  if (/<body[^>]*>/i.test(html)) return html.replace(/<body([^>]*)>/i, `<body$1>${MAGPIE_SHIM}`);
+  return MAGPIE_SHIM + html;
+}
 const magpieCookieHas = (req) => new RegExp(`(?:^|;\\s*)${magpieCookieName}=`).test(String(req.headers.cookie || ""));
 // 把 magpie 的 key cookie 补进请求头（浏览器侧只能看到网关这一层，magpie 的登录 cookie
 // 由网关代为持有；浏览器 cookie 丢失时才会走到这里，值从 magpie 运行时取）。
@@ -818,6 +854,7 @@ function proxyHttp(req, res) {
             // 前缀只加一次：别人二次处理时不会再叠成 /magpie-web/api/magpie-web/api/
             body = body.replace(/\/api\//g, `${MAGPIE_PREFIX}/api/`);
             body = body.replace(/\.get\("([a-z][\w-]*)"\)/g, `.get("${MAGPIE_PREFIX}/api/$1")`);
+            body = withMagpieShim(body);
             res.writeHead(200, out);
             res.end(body);
           });
@@ -915,6 +952,7 @@ function proxyHttp(req, res) {
           }
           body = body.replace(/\/api\//g, `${MAGPIE_PREFIX}/api/`);
           body = body.replace(/\.get\("([a-z][\w-]*)"\)/g, `.get("${MAGPIE_PREFIX}/api/$1")`);
+          if (isHtml) body = withMagpieShim(body);
           res2.writeHead(response.statusCode || 502, responseHeaders);
           res2.end(body);
         });
@@ -3923,13 +3961,20 @@ function teamModelLabel(txt, agent) {
   }
   return name || provider;
 }
+const TEAM_RULE_BODY = [
+  "- 用户要求查看后台任务进度时，用 `delegate` 的 `list_results` / `check_result` 查，不要猜。",
+  "- 用户要求改任务/插话（新目标、换方向、停掉）时，按 `list_results` → `cancel_task` → 重新 `delegate` 执行；旧任务不要再本地重复做。",
+  "- 只有用户明说「你自己做/别派」时才本地做；用户没说时按默认。",
+].join("\n");
 function teamRulesBody() {
+  // 文件里还没有「团队工作规则」这一节时，控制台要显示默认规则，
+  // 不能给用户一个空框（他看不出该填什么，也以为功能坏了）。
   const rules = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "";
   const i = rules.indexOf("## 团队工作规则");
-  if (i < 0) return "";
+  if (i < 0) return TEAM_RULE_BODY;
   const j = rules.indexOf("\n## ", i + 3);
   const section = j >= 0 ? rules.slice(i, j) : rules.slice(i);
-  return section.replace(/^## 团队工作规则[^\n]*\n?/, "").trim();
+  return section.replace(/^## 团队工作规则[^\n]*\n?/, "").trim() || TEAM_RULE_BODY;
 }
 function teamConfigView() {
   const txt = fs.existsSync(TEAM_CONFIG_FILE) ? fs.readFileSync(TEAM_CONFIG_FILE, "utf8") : "";
@@ -3950,7 +3995,7 @@ function teamConfigView() {
   };
 }
 
-const TEAM_RULE_TEXT = "## 团队工作规则（后台任务）\n\n- 用户要求查看后台任务进度时，用 `delegate` 的 `list_results` / `check_result` 查，不要猜。\n- 用户要求改任务/插话（新目标、换方向、停掉）时，按 `list_results` → `cancel_task` → 重新 `delegate` 执行；旧任务不要再本地重复做。\n- 只有用户明说「你自己做/别派」时才本地做；用户没说时按默认。\n";
+const TEAM_RULE_TEXT = "## 团队工作规则（后台任务）\n\n" + TEAM_RULE_BODY + "\n";
 function teamWriteRules() {
   const original = fs.existsSync(TEAM_AGENT_RULES) ? fs.readFileSync(TEAM_AGENT_RULES, "utf8") : "# AGENTS.md\n";
   const i = original.indexOf("## 团队工作规则");

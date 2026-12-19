@@ -1,10 +1,10 @@
 {
-  "version": "20261218.35",
-  "generated": "2026-12-19T09:38:22Z",
+  "version": "20261218.36",
+  "generated": "2026-12-19T12:35:24Z",
   "files": [
-    {"path":"VERSION","sha256":"9a85912c02d1ae2ff1eadb6103b6918e046b6362b12ad12d85e96bf8b884d6ab","size":12},
+    {"path":"VERSION","sha256":"c8a5e4b43d1bf8f2e6e8dca7fcd54b4e9f3c52e6223836c5629b096112c7a865","size":12},
     {"path":"config.toml.example","sha256":"9ed669c299c592314141a4623919721fd037468f5957167363a12ec087968c1c","size":16368},
-    {"path":"gateway/auth-gateway.js","sha256":"ba4e159f65ef8639e8fc20191cade9d2d3bae5b6160576a31a7a6a18007e0991","size":212265},
+    {"path":"gateway/auth-gateway.js","sha256":"0c2abebb10c13c0d19f116e5a6ac53ab5f09a00307f17b325285932353f1afe2","size":212269},
     {"path":"scripts/backup.sh","sha256":"2e63811b668f4072887e84b430ead53efc73071bec25973e7cd7508f5cdfdfdc","size":9406},
     {"path":"scripts/docker-entrypoint.sh","sha256":"d3051a652a6dcc8f5cd1f445201058ec746069b50249d15f654b670ea36d12cb","size":4397},
     {"path":"scripts/install.sh","sha256":"77a6ef143cea523d4bb1ffc743368b6ac2451cd3d0ca8ec230d05d4c0c673461","size":23387},
@@ -22,7 +22,7 @@
     {"path":"web/assets/styles.css","sha256":"c36fdbea94616524ae97e43f96db05772045b588aee6be5aab99c995ea9f7cca","size":29279},
     {"path":"web/index.html","sha256":"ed31ffa8d5ebe3566908d4d716534ce7e6d46d538b821660f2b44d55156122cf","size":371},
     {"path":"web/styles.css","sha256":"c36fdbea94616524ae97e43f96db05772045b588aee6be5aab99c995ea9f7cca","size":29279},
-    {"path":"bin/zeroclaw","sha256":"e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4","size":123197136,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://gh-proxy.net/"],"alts":[{"arch":"arm64","sha256":"66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd","size":86340312,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl"}]},
-    {"path":"bin/magpie","sha256":"a565d6cbf9e94ac8c0f0a0aa250a3e4657467aabcc6569c3567ce06692878c80","size":119461016,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-amd64","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://gh-proxy.net/"],"alts":[{"arch":"arm64","sha256":"4068f32d0499849acfd5b1af01f1a6cd2501ac6c3fd3271a9713f98309ed5972","size":109922368,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-arm64"}]}
+    {"path":"bin/zeroclaw","sha256":"e1817758bd3ad837cd1ce94947f0d7dea5d8c5b063c21f291d9494a9f3fc57c4","size":123197136,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-x86-15/zeroclaw-native-stream-musl","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd","size":86340312,"url":"https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl"}]},
+    {"path":"bin/magpie","sha256":"a565d6cbf9e94ac8c0f0a0aa250a3e4657467aabcc6569c3567ce06692878c80","size":119461016,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-amd64","mirrors":["https://gh-proxy.com/","https://ghproxy.net/","https://ghproxy.cfd/","https://ghfast.top/"],"alts":[{"arch":"arm64","sha256":"4068f32d0499849acfd5b1af01f1a6cd2501ac6c3fd3271a9713f98309ed5972","size":109922368,"url":"https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-arm64"}]}
   ]
 }

@@ -1896,13 +1896,20 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
   button.disabled = true;
   button.textContent = "下载中…";
   if (setMsg) setMsg("正在后台下载并校验新版，服务不会中断，可看下方进度条。");
-  const showProgress = (pct, msg, detail) => {
+  const fmtSpeed = (bps) => {
+    const n = Number(bps) || 0;
+    if (n <= 0) return "计算中…";
+    if (n < 1024) return `${Math.round(n)} B/s`;
+    if (n < 1048576) return `${(n / 1024).toFixed(0)} KB/s`;
+    return `${(n / 1048576).toFixed(1)} MB/s`;
+  };
+  const showProgress = (pct, msg, speed, detail) => {
     const wrap = document.getElementById("update-progress-wrap");
     const bar = document.getElementById("update-progress-bar");
     const label = document.getElementById("update-progress-label");
     if (wrap) wrap.style.display = "block";
     if (bar) bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
-    if (label) label.textContent = `${Math.max(0, Math.min(100, pct))}% · ${msg || ""}`;
+    if (label) label.textContent = `${Math.max(0, Math.min(100, pct))}% · ${msg || ""} · 速度 ${fmtSpeed(speed)}`;
     if (setOutput && detail != null) setOutput(detail);
   };
   try {
@@ -1924,10 +1931,18 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
         continue;
       }
       const pct = Number(p.pct) || 0;
-      const detail = p.total > 0
-        ? `已下载 ${(Number(p.done) / 1048576).toFixed(1)} / ${(Number(p.total) / 1048576).toFixed(1)} MB\n${p.message || ""}\n文件：${p.file || ""}`
-        : (p.message || "准备下载…");
-      showProgress(pct, p.message || "下载中", detail);
+      const speed = Number(p.speed) || 0;
+      const doneB = Number(p.done) || 0, totalB = Number(p.total) || 0;
+      const fmtB = (b) => `${(b / 1048576).toFixed(1)} MB`;
+      let eta = "";
+      if (speed > 0 && totalB > doneB) {
+        const sec = Math.round((totalB - doneB) / speed);
+        eta = sec >= 60 ? ` · 还需约 ${Math.ceil(sec / 60)} 分钟` : ` · 还需约 ${sec} 秒`;
+      }
+      const detail = totalB > 0
+        ? `已下载 ${fmtB(doneB)} / ${fmtB(totalB)}\n下载速度 ${fmtSpeed(speed)}${eta}\n${p.message || ""}\n文件：${p.file || ""}`
+        : `${p.message || "准备下载…"}\n下载速度 ${fmtSpeed(speed)}`;
+      showProgress(pct, p.message || "下载中", speed, detail);
       if (p.status === "done") {
         if (setMsg) setMsg(`新版 ${p.pending || ""} 已下载校验，点击「重启生效」才会中断服务。`);
         break;

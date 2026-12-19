@@ -30,18 +30,22 @@ die() { echo "[xiaoman-update] 错误：$*" >&2; exit 1; }
 # 避免前端读到写了一半的 JSON。
 DL_TOTAL=0
 DL_DONE=0
+DL_PREV_DONE=0
 DL_FILE=""
+DL_SPEED=0
 write_progress() {
   local status="${1:-downloading}" msg="${2:-}"
   [ -z "$PROGRESS" ] && return 0
   PROGRESS_FILE="$PROGRESS" PROGRESS_STATUS="$status" PROGRESS_MSG="$msg" \
-  PROGRESS_TOTAL="$DL_TOTAL" PROGRESS_DONE="$DL_DONE" PROGRESS_CUR="$DL_FILE" node -e '
+  PROGRESS_TOTAL="$DL_TOTAL" PROGRESS_DONE="$DL_DONE" PROGRESS_CUR="$DL_FILE" \
+  PROGRESS_SPEED="$DL_SPEED" node -e '
     const fs=require("fs");
     const total=Number(process.env.PROGRESS_TOTAL)||0;
     const done=Number(process.env.PROGRESS_DONE)||0;
     const pct=total>0?Math.min(100,Math.round(done*100/total)):0;
     const o={status:process.env.PROGRESS_STATUS,message:process.env.PROGRESS_MSG||"",
-      total,done,pct,file:process.env.PROGRESS_CUR||"",updated_at:new Date().toISOString()};
+      total,done,pct,speed:Number(process.env.PROGRESS_SPEED)||0,
+      file:process.env.PROGRESS_CUR||"",updated_at:new Date().toISOString()};
     const tmp=process.env.PROGRESS_FILE+".tmp";
     fs.writeFileSync(tmp,JSON.stringify(o));
     fs.renameSync(tmp,process.env.PROGRESS_FILE);
@@ -106,10 +110,21 @@ fetch_url() {
     local wd_pid=""
     if [ -n "${PROGRESS:-}" ]; then
       (
+        local last_bytes=0 last_ts="" speed=0 now_ts cur
+        # 断点续传时目标文件已有 DL_BASE 字节，第一次采样从它起算，速度不会虚高。
+        last_bytes="${DL_BASE:-0}"
         while kill -0 "$curl_pid" 2>/dev/null; do
-          local cur=0
-          [ -f "$dst" ] && cur="$(stat -c %s "$dst" 2>/dev/null || echo 0)"
-          DL_DONE=$(( ${DL_BASE:-0} + cur )) DL_FILE="${DL_CUR_NAME:-}" \
+          cur="$last_bytes"
+          [ -f "$dst" ] && cur="$(stat -c %s "$dst" 2>/dev/null || echo "$last_bytes")"
+          case "$cur" in ''|*[!0-9]*) cur="$last_bytes";; esac
+          now_ts="$(date +%s%N)"
+          if [ -n "$last_ts" ] && [ "$now_ts" -gt "$last_ts" ]; then
+            # 速度 = 两次采样字节差 / 秒数。跨采样点算平均，平滑掉单秒抖动。
+            speed=$(awk -v d="$((cur - last_bytes))" -v ns="$((now_ts - last_ts))" \
+              'BEGIN{ if (ns>0 && d>=0) printf "%d", d*1000000000/ns; else printf "0" }')
+          fi
+          last_bytes="$cur"; last_ts="$now_ts"
+          DL_DONE=$(( ${DL_PREV_DONE:-0} + cur )) DL_SPEED="$speed" DL_FILE="${DL_CUR_NAME:-}" \
             write_progress downloading "正在下载 ${DL_CUR_NAME:-文件}"
           sleep 2
         done
@@ -469,7 +484,8 @@ case "$ACTION" in
         mkdir -p "$TMP/new/$(dirname "$rel")"
         cp -f "$APP_DIR/$rel" "$TMP/new/$rel"
         case "$size" in ''|*[!0-9]*) size=0;; esac
-        DL_DONE=$((DL_DONE + size))
+        DL_PREV_DONE=$((DL_PREV_DONE + size))
+        DL_DONE=$DL_PREV_DONE
         write_progress downloading "已跳过未变文件 $rel"
         continue
       fi
@@ -495,7 +511,8 @@ case "$ACTION" in
       got="$(sha256sum "$TMP/new/$rel" | cut -d' ' -f1)"
       [ "$got" = "$sum" ] || die "校验失败：$rel"
       case "$size" in ''|*[!0-9]*) size=0;; esac
-      DL_DONE=$((DL_DONE + size))
+      DL_PREV_DONE=$((DL_PREV_DONE + size))
+      DL_DONE=$DL_PREV_DONE
       write_progress downloading "已完成 $rel"
     done < "$TMP/filelist"
     # 备份当前程序（apply 失败时回滚用）

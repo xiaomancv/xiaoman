@@ -3243,7 +3243,7 @@ async function handleModelsApi(req, res, action) {
       // 真实上游地址写在代理的 PROXY_UPSTREAM 里，由代理注入 stream=true。
       let streamAdapted = false;
       let streamDetail = "";
-      if (!isProviderPlaceholder && effectiveKey && wireApi) {
+      if (effectiveKey && wireApi) {
         const probe = await probeEndpoint(baseUri, { apiKey: effectiveKey, model: isProviderPlaceholder ? "" : model, wireApi }).catch(() => null);
         if (probe && probe.streamRequired) {
           const enabled = await enableStreamProxy(baseUri).catch((e) => ({ ok: false, detail: String(e && e.message || e) }));
@@ -4196,10 +4196,10 @@ if (require.main === module) {
   ensureLocalPairing();
   // 启动后修一次坏配置（model_provider 指向没有 model 名的供应商等）。
   setTimeout(() => { healConfigOnBoot().catch(() => {}); }, 6000);
-  // 只收流式请求的站点（如 OpenMinds）：开机与定期各扫一遍，直连的自动接入
-  // 本机流式代理——不能指望客户进控制台重新保存一次模型。
+  // 只收流式请求的站点（如 OpenMinds）：开机扫一遍，直连的自动接入本机流式
+  // 代理——不能指望客户进控制台重新保存一次模型。新建/编辑模型时的探测由
+  // 保存动作自带（POST custom 的 streamRequired 分支），不做定时轮询。
   setTimeout(() => { healStreamProxyOnBoot().catch(() => {}); }, 20000);
-  setInterval(() => { healStreamProxyOnBoot().catch(() => {}); }, 10 * 60 * 1000);
   // 内核可能晚于网关启动，或中途重启；定期补一次配对，安装码也就有了。
   setInterval(() => { ensureLocalPairing().catch(() => {}); }, 60 * 1000);
   // 启动后立刻检查一次内核，别等 15 秒的定时器——客户打开控制台时内核就该在。

@@ -193,10 +193,27 @@ fetch() {
   echo "下载失败：$path" >&2; return 1
 }
 echo "==> 拉取 VERSION 与 manifest.json"
-fetch VERSION "$WORK/VERSION" || { echo "拉取 VERSION 失败" >&2; exit 1; }
-fetch manifest.json "$WORK/manifest.json" || { echo "拉取 manifest.json 失败" >&2; exit 1; }
+# VERSION 和 manifest 分两次请求拉取，发版推送与 CDN 缓存刷新之间会拿到
+# 「旧 manifest + 新文件」，逐文件 sha 必然对不上（安装中途撞上发版就炸）。
+# 两边 version 字段一致才继续，不一致就整对重拉。
+fetch_meta() {
+  local n v mver
+  for n in 1 2 3 4 5 6; do
+    fetch VERSION "$WORK/VERSION" || { echo "拉取 VERSION 失败" >&2; return 1; }
+    fetch manifest.json "$WORK/manifest.json" || { echo "拉取 manifest.json 失败" >&2; return 1; }
+    v="$(tr -d '\r\n' < "$WORK/VERSION")"
+    mver="$(sed -n 's/^[[:space:]]*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$WORK/manifest.json" | head -1)"
+    [ -n "$v" ] && [ "$v" = "$mver" ] && return 0
+    echo "  VERSION($v) 与 manifest($mver) 不一致，重拉 ($n/6)" >&2
+    sleep 2
+  done
+  echo "VERSION 与 manifest 始终不一致" >&2
+  return 1
+}
+fetch_meta || exit 1
 
 command -v python3 >/dev/null 2>&1 || { echo "缺少 python3，请先安装" >&2; exit 1; }
+gen_files() {
 python3 - "$WORK/manifest.json" "$ARCH_TOKEN" > "$WORK/files.txt" <<'PY'
 import json, sys
 arch = sys.argv[2] if len(sys.argv) > 2 else "x86"
@@ -212,9 +229,9 @@ for f in d["files"]:
             break
     print("\t".join([f["path"], sha, size, url, mirrors]))
 PY
-[ -s "$WORK/files.txt" ] || { echo "manifest 文件列表为空" >&2; exit 1; }
-N="$(wc -l < "$WORK/files.txt")"
-echo "==> 版本 $(cat "$WORK/VERSION")，共 $N 个文件，开始下载并校验（含大文件，慢速网络请耐心）"
+  [ -s "$WORK/files.txt" ] || { echo "manifest 文件列表为空" >&2; return 1; }
+}
+gen_files || exit 1
 
 # 测速镜像池：抽风的镜像直接踢掉，能用的按实测速度排前面。
 # 拿清单里第一个 GitHub 大文件当探测目标（真实测速，避免拿小文件测出假速度）。
@@ -226,10 +243,22 @@ if [ -n "$PROBE_TARGET" ]; then
 fi
 
 mkdir -p "$WORK/pkg"
+# 单个文件连续 3 次校验不符 → 多半是安装中途撞上发版（manifest 旧、文件新），
+# 重拉一对 VERSION+manifest 后整轮重来（最多 2 次），已校验过的文件不重下。
+RESTARTS=0
+DL_DONE=0
+while [ "$DL_DONE" -eq 0 ]; do
+N="$(wc -l < "$WORK/files.txt")"
+echo "==> 版本 $(cat "$WORK/VERSION")，共 $N 个文件，开始下载并校验（含大文件，慢速网络请耐心）"
+NEED_RESTART=0
 i=0
 while IFS=$'\t' read -r rel sha size furl mirrors; do
   i=$((i+1))
   mkdir -p "$WORK/pkg/$(dirname "$rel")"
+  if [ -f "$WORK/pkg/$rel" ] && [ "$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)" = "$sha" ]; then
+    printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"
+    continue
+  fi
   attempt=0
   while :; do
     attempt=$((attempt+1))
@@ -250,10 +279,26 @@ while IFS=$'\t' read -r rel sha size furl mirrors; do
       if [ "$act" = "$sha" ]; then printf '  [%d/%d] %s ok\n' "$i" "$N" "$rel"; break; fi
       echo "  校验不符 $rel（期望 ${sha:0:12} 实际 ${act:0:12}），重下" >&2
     fi
-    if [ "$attempt" -ge 3 ]; then echo "下载或校验失败：$rel" >&2; exit 1; fi
+    if [ "$attempt" -ge 3 ]; then
+      if [ "$RESTARTS" -lt 2 ]; then
+        RESTARTS=$((RESTARTS+1))
+        echo "  $rel 连续校验失败，重拉 VERSION+manifest 后整轮重来 ($RESTARTS/2)" >&2
+        NEED_RESTART=1
+        break
+      fi
+      echo "下载或校验失败：$rel" >&2; exit 1
+    fi
     sleep 2
   done
+  if [ "$NEED_RESTART" -eq 1 ]; then break; fi
 done < "$WORK/files.txt"
+if [ "$NEED_RESTART" -eq 1 ]; then
+  fetch_meta || exit 1
+  gen_files || exit 1
+  continue
+fi
+DL_DONE=1
+done
 
 # 下载得到的二进制/脚本默认是 644，内部 install.sh 要求可执行
 chmod +x "$WORK/pkg/bin/zeroclaw" "$WORK/pkg/bin/magpie" 2>/dev/null || true

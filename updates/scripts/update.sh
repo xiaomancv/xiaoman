@@ -208,15 +208,22 @@ fetch() {
       cands+=("$base|$target")
     done
   fi
-  local entry prefix plain
+  local entry prefix plain url
   for entry in "${cands[@]}"; do
-    prefix="${entry%%|*}"; plain="${entry#*|}"
+    # 候选格式 "<镜像前缀>|<完整URL>"；无 | 的是自建源整串。前缀必须拼到 URL 上，
+    # 否则镜像候选退化成直连（2026-12-19 实测推理机 23KB/s 直连 123MB 内核的根因）。
+    if [ "${entry#*|}" != "$entry" ]; then
+      prefix="${entry%%|*}"; plain="${entry#*|}"
+      if [ -n "$prefix" ]; then url="${prefix%/}/$plain"; else url="$plain"; fi
+    else
+      prefix=""; plain="$entry"; url="$entry"
+    fi
     if [ "$filter_test" = 1 ]; then
       # 必须带 -L：Gitee raw 会 302 重定向到带签名的 raw.giteeusercontent.com 地址，
       # 不跟随重定向拿到的是 302，会被误判成「文件不存在」。
-      code="$(curl -sSL --range 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 60 "$plain" 2>/dev/null || true)"
+      code="$(curl -sSL --range 0-0 -o /dev/null -w '%{http_code}' --connect-timeout 10 --max-time 60 "$url" 2>/dev/null || true)"
       case "$code" in 200|206) return 0;; esac
-    elif fetch_url "$plain" "$dst"; then
+    elif fetch_url "$url" "$dst"; then
       return 0
     fi
     # 这个镜像前缀刚试过且不通 → 本轮后续文件不再试它

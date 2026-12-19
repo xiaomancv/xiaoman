@@ -2295,6 +2295,33 @@ const AUTONOMY_LEVELS = [
   ["readonly", "只读"], ["supervised", "监督"], ["full", "全权限"],
 ];
 
+// 档位预设：切档时连白名单和工具一起写，避免「全权限」后还要逐条授权命令。
+// 参考 Claude Code 的三档语义：只读=禁写禁命令；监督=常用命令+工具放行，其余审批；
+// 全权限=常用命令与工具全放行，免审批。
+const AUTONOMY_PRESETS = {
+  readonly: {
+    commands: [],
+    tools: [],
+  },
+  supervised: {
+    commands: ["ls", "cat", "git", "pwd", "echo", "find", "grep", "head", "tail", "wc", "date", "which", "whoami", "curl", "python3", "node", "bash", "sh", "mkdir", "cp", "mv", "touch", "chmod", "rm"],
+    tools: ["shell", "memory", "file_read", "file_write", "browser", "web_search"],
+  },
+  full: {
+    commands: ["ls", "cat", "git", "pwd", "echo", "find", "grep", "head", "tail", "wc", "date", "which", "whoami", "cd", "curl", "wget", "python", "python3", "pip", "pip3", "node", "npm", "bun", "bash", "sh", "mkdir", "cp", "mv", "touch", "chmod", "chown", "rm", "rmdir", "tee", "sed", "awk", "tar", "unzip", "zip", "gzip", "systemctl", "service", "ps", "kill", "pkill", "ss", "netstat", "ping", "ssh", "scp", "rsync", "docker", "make", "gcc", "cargo", "go", "jq", "sort", "uniq", "xargs", "env", "export", "source", "sleep", "printf", "test", "true", "false"],
+    tools: ["shell", "memory", "file_read", "file_write", "browser", "web_search", "web_fetch", "image", "code_execution"],
+  },
+};
+
+async function applyAutonomyPreset(rp, level) {
+  const preset = AUTONOMY_PRESETS[level] || AUTONOMY_PRESETS.supervised;
+  await writeChatSetting(`risk_profiles.${rp}.level`, level);
+  await writeChatSetting(`risk_profiles.${rp}.allowed_commands`, JSON.stringify(preset.commands));
+  await writeChatSetting(`risk_profiles.${rp}.auto_approve`, JSON.stringify(preset.tools));
+  state.allowedCommands = preset.commands.slice();
+  state.autoApprove = preset.tools.slice();
+}
+
 function modelGroup(value) {
   const v = String(value || "");
   // 只认 magpie 自己的端点（magpie:// 协议、/magpie 路径、3425 网关端口），
@@ -2390,6 +2417,13 @@ async function loadChatSettings() {
   state.autonomyLevel = AUTONOMY_LEVELS.some(([value]) => value === autonomyLevel) ? autonomyLevel : "supervised";
   state.autoApprove = parseStrArray(chat.auto_approve);
   state.allowedCommands = parseStrArray(chat.allowed_commands);
+  // 老配置只把 level 改成 full 而白名单还是初始几条时，自动补齐预设，免得逐条授权。
+  if (state.autonomyLevel === "full" && state.allowedCommands.length < AUTONOMY_PRESETS.full.commands.length) {
+    const merged = [...new Set([...state.allowedCommands, ...AUTONOMY_PRESETS.full.commands])];
+    applyAutonomyPreset(state.riskProfile, "full").catch(() => {});
+    state.allowedCommands = merged;
+    state.autoApprove = [...new Set([...state.autoApprove, ...AUTONOMY_PRESETS.full.tools])];
+  }
   state.alwaysAsk = parseStrArray(chat.always_ask);
   // 打开页面就带上真实窗口，避免一直落在 32000 兜底
   const maxCtx = Number(chat.max_context_tokens || 0);
@@ -2831,13 +2865,13 @@ function renderConversation() {
         state.autoApprove = parseStrArray(fresh.chat.auto_approve);
         state.allowedCommands = parseStrArray(fresh.chat.allowed_commands);
       }
-      await writeChatSetting(`risk_profiles.${rp}.level`, value);
+      await applyAutonomyPreset(rp, value);
       state.autonomyLevel = value;
       const label = autonomyLabel(value);
       const tips = {
         readonly: "只读档：不执行写操作与命令。",
-        supervised: "监督档：命令需审批，且只跑允许清单内的。",
-        full: "全权限：免审批，但仍受命令白名单约束。",
+        supervised: "监督档：常用命令与工具已放行，其余需审批。",
+        full: "全权限：常用命令与工具已全部放行，免审批，无需逐条授权。",
       };
       appendMessage("system", `权限已切换为「${label}」。${tips[value] || ""}`);
     } catch (error) {
@@ -3119,7 +3153,7 @@ function openPermissionRequest({ tool, summary, reason }) {
         <p>当前档位：<b>${escapeHtml(autonomyLabel())}</b>（${escapeHtml(state.riskProfile)}）</p>
         <p>目标：${escapeHtml(toolName)}</p>
         ${cmdRaw ? `<pre class="approval-summary">${escapeHtml(cmdRaw)}</pre>` : ""}
-        <p class="approval-hint">全权限只免审批，命令白名单仍然生效。被策略拦时用「加入允许清单」。</p>
+        <p class="approval-hint">全权限档会预置常用命令与工具，无需逐条授权；被策略拦时用「加入允许清单」。</p>
         <div class="approval-actions" style="flex-direction:column;align-items:stretch">
           <button class="approval-btn primary" data-perm-act="always" data-perm-tool="${escapeHtml(toolKey || tool || "")}">始终允许该工具（写入配置）</button>
           ${toolKey === "shell" || toolKey === "bash" || toolKey === "exec"
@@ -3150,12 +3184,12 @@ async function runPermissionAction(action, tool, arg) {
       return;
     }
     if (action === "full") {
-      await writeChatSetting(`risk_profiles.${state.riskProfile}.level`, "full");
+      await applyAutonomyPreset(state.riskProfile, "full");
       state.autonomyLevel = "full";
       const sel = document.getElementById("autonomy-select");
       if (sel) sel.value = "full";
       document.getElementById("perm-req-overlay")?.remove();
-      appendMessage("system", "权限已切换为「全权限」。免审批，但白名单仍约束可执行命令。");
+      appendMessage("system", "权限已切换为「全权限」。常用命令与工具已全部放行，免审批，无需逐条授权。");
       return;
     }
     if (action === "focus-level") {
@@ -4370,8 +4404,62 @@ function renderSetupCards(setups) {
           </div>
         </form>
       </details>` : ""}
+      ${/qq/i.test(pluginName) ? `
+      <div class="qq-peers" style="margin-top:16px;border-top:1px solid var(--line,#444);padding-top:14px">
+        <div class="card-title">QQ 用户白名单</div>
+        <div class="muted" style="margin:6px 0 10px">只有列表里的 openid 能跟机器人私聊；留空表示任何人都可以。扫码绑定时会自动加入你的 openid。</div>
+        <div data-qq-peers-list style="margin-bottom:10px">加载中…</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input data-qq-peer-input type="text" placeholder="粘贴 openid 或群 group_openid" style="flex:1;min-width:180px">
+          <button class="btn primary" data-qq-peer-add>加入白名单</button>
+        </div>
+        <div class="muted" data-qq-peers-status style="margin-top:8px"></div>
+      </div>` : ""}
     </div>`;
     }).join("");
+}
+
+async function loadQqPeers() {
+  const nodes = document.querySelectorAll("[data-qq-peers-list]");
+  if (!nodes.length) return;
+  let peers = [];
+  try { peers = (await api("/auth/chat/peers")).peers || []; }
+  catch (error) { peers = []; }
+  nodes.forEach((node) => {
+    node.innerHTML = peers.length
+      ? peers.map((p) => `<div class="row" style="padding:4px 0"><span class="grow" style="word-break:break-all">${escapeHtml(p)}</span><button class="btn" data-qq-peer-remove="${escapeHtml(p)}">移除</button></div>`).join("")
+      : `<span class="muted">当前为空（任何人可私聊）</span>`;
+    node.querySelectorAll("[data-qq-peer-remove]").forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          const r = await api("/auth/chat/peers", { method: "POST", body: JSON.stringify({ remove: [btn.dataset.qqPeerRemove] }) });
+          appendMessage("system", `已从 QQ 白名单移除：${btn.dataset.qqPeerRemove}`);
+          await loadQqPeers();
+        } catch (error) { appendMessage("system", `移除失败：${error.message}`); }
+      };
+    });
+  });
+}
+
+function bindQqPeers() {
+  const input = document.querySelector("[data-qq-peer-input]");
+  const addBtn = document.querySelector("[data-qq-peer-add]");
+  if (!input || !addBtn) return;
+  addBtn.onclick = async () => {
+    const openid = input.value.trim();
+    if (!openid) return;
+    const status = document.querySelector("[data-qq-peers-status]");
+    try {
+      await api("/auth/chat/peers", { method: "POST", body: JSON.stringify({ add: [openid] }) });
+      input.value = "";
+      if (status) status.textContent = "已加入并生效";
+      appendMessage("system", `已把 ${openid} 加入 QQ 白名单。`);
+      await loadQqPeers();
+    } catch (error) {
+      if (status) status.textContent = `失败：${error.message}`;
+    }
+  };
+  loadQqPeers();
 }
 
 function bindSetupCards(setups) {
@@ -4498,6 +4586,7 @@ async function renderPluginInstalled(box, data) {
     };
   });
   bindSetupCards(setups);
+  bindQqPeers();
   document.querySelectorAll("[data-plugin-uninstall]").forEach((button) => {
     button.onclick = async () => {
       const name = button.dataset.pluginUninstall;

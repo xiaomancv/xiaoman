@@ -3041,6 +3041,39 @@ async function handleChatSetting(req, res) {
   }
 }
 
+// QQ 用户白名单：控制台直接增减 peer_groups.qq_default.external_peers，
+// 不用回插件页重填 AppSecret 再去后台改配置。
+const QQ_PEERS_PATH = "peer_groups.qq_default.external_peers";
+async function handleChatPeers(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    if (req.method === "GET") {
+      const list = await readConfigList(QQ_PEERS_PATH, headers);
+      return sendJson(res, 200, { ok: true, peers: list });
+    }
+    if (req.method === "POST") {
+      const body = await readJson(req);
+      const asList = (v) => Array.isArray(v) ? v.map(String).filter(Boolean)
+        : String(v || "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      const add = asList(body && body.add);
+      const remove = asList(body && body.remove);
+      if (!add.length && !remove.length) return sendJson(res, 400, { error: "没有要增删的 openid" });
+      const list = await readConfigList(QQ_PEERS_PATH, headers);
+      const next = list.filter((v) => !remove.includes(v));
+      for (const item of add) if (item && !next.includes(item)) next.push(item);
+      await writeConfigList(QQ_PEERS_PATH, next, headers);
+      await sanitizeConfigForReload(headers);
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, peers: next, applied: applied.via });
+    }
+    return sendJson(res, 405, { error: "只支持 GET / POST" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "白名单操作失败" });
+  }
+}
+
 // provider 是否带 model 名。内核解析 model_provider 时必须有 model，
 // 缺了会在初始化 agent 时直接失败。
 async function providerHasModel(ref, headers) {
@@ -4171,6 +4204,7 @@ c.commit(); print(cur.rowcount)
     return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));
   }
   if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
+  if (url.pathname === "/auth/chat/peers") return handleChatPeers(req, res);
   const modelProxy = url.pathname.match(/^\/model-proxy\/([A-Za-z0-9_-]+)\/v1\/chat\/completions\/?$/);
   if (modelProxy && req.method === "POST") {
     return handleResponsesProxy(req, res, modelProxy[1], url.searchParams.get("up") || "");

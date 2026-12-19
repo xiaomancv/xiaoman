@@ -308,8 +308,8 @@ chmod +x "$WORK/pkg/scripts/"*.sh 2>/dev/null || true
 if [ "$ARCH_TOKEN" = "arm64" ]; then
   KERNEL_ARM_URL="${XIAOMAN_KERNEL_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/kernel-arm64-15/zeroclaw-aarch64-musl}"
   KERNEL_ARM_SHA="${XIAOMAN_KERNEL_ARM64_SHA256:-66e1b4aeac81a5bf8026b2192464d1917f04567ab909c078408075ba82713fcd}"
-  MAGPIE_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.34/magpie-linux-arm64}"
-  MAGPIE_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-f0aad5207c4a46838e680d4e05f0e910215a4f907ce4d79e4191bdee174cf966}"
+  MAGPIE_ARM_URL="${XIAOMAN_MAGPIE_ARM64_URL:-https://github.com/xiaomancv/xiaoman/releases/download/magpie-20261218.35/magpie-linux-arm64}"
+  MAGPIE_ARM_SHA="${XIAOMAN_MAGPIE_ARM64_SHA256:-4068f32d0499849acfd5b1af01f1a6cd2501ac6c3fd3271a9713f98309ed5972}"
   ensure_arm() {
     local rel="$1" url="$2" want="$3" act=""
     [ -f "$WORK/pkg/$rel" ] && act="$(sha256sum "$WORK/pkg/$rel" | cut -d' ' -f1)"

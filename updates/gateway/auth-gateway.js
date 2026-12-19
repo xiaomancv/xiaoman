@@ -2664,6 +2664,56 @@ async function enableStreamProxy(upstreamBase) {
   return { ok: false, detail: "流式代理启动了但端口没起来" };
 }
 
+// 开机/定时流式适配自愈。控制台保存模型那一刻的自动适配只覆盖「保存」动作——
+// 从旧版本升上来的机器、或绕过控制台改的配置，uri 仍直连只收流式的上游，
+// 真实 turn 一样被拒（QQ 报「所选模型提供商拒绝了请求」）。这里定期扫全部
+// openai 类供应商：wire_api=responses、uri 不在本机、探测出 streamRequired
+// 的，自动启用代理并改写 uri；已接代理的反向核对 PROXY_UPSTREAM 没跟丢。
+async function healStreamProxyOnBoot() {
+  const token = loadKernelToken();
+  if (!token) return;
+  const headers = { authorization: `Bearer ${token}` };
+  let list;
+  try {
+    list = await postUpstream("/api/config/list?prefix=providers.models", headers, "", "GET");
+  } catch { return; }
+  const entries = configEntries(list);
+  const refs = new Set();
+  for (const e of entries) {
+    const m = e && e.populated && String(e.path || "").match(/^providers\.models\.([^.]+)\.([^.]+)\.(uri|wire_api|model)$/);
+    if (m) refs.add(`${m[1]}.${m[2]}`);
+  }
+  for (const ref of refs) {
+    try {
+      const info = providerEndpoint(entries, ref);
+      if (!info.uri || info.wireApi !== "responses") continue;
+      if (/^http:\/\/(127\.0\.0\.1|localhost)/i.test(info.uri)) continue;
+      if (!/^https?:\/\//i.test(info.uri)) continue;
+      const key = getModelKey(ref);
+      if (!key) continue;
+      const probe = await probeEndpoint(info.uri, { apiKey: key, model: info.model, wireApi: "responses" }).catch(() => null);
+      if (!probe || !probe.streamRequired) continue;
+      const enabled = await enableStreamProxy(info.uri).catch((e) => ({ ok: false, detail: String(e && e.message || e) }));
+      if (!enabled.ok) {
+        console.warn(`[xiaoman] 流式自愈 ${ref}：${enabled.detail || "启用代理失败"}`);
+        continue;
+      }
+      const put = await postUpstream("/api/config/prop", headers, JSON.stringify({
+        path: `providers.models.${ref}.uri`, value: `${STREAM_PROXY_LOCAL}/v1`,
+      }), "PUT");
+      if (put.status >= 200 && put.status < 300) {
+        await sanitizeConfigForReload(headers);
+        await applyConfigOrRecover(headers);
+        console.log(`[xiaoman] 流式自愈：${ref} 已自动接入本机流式代理，真实上游 ${info.uri}`);
+      } else {
+        console.warn(`[xiaoman] 流式自愈 ${ref}：写 uri 失败 HTTP ${put.status}`);
+      }
+    } catch (error) {
+      console.warn(`[xiaoman] 流式自愈 ${ref} 出错：${String(error && error.message || error)}`);
+    }
+  }
+}
+
 // 前缀端点是否可用。判定标准是「按当前配置真能调通」，不是「端口开着」：
 //   1) GET /models 只用来判地址是否可达、没配 Key 时给 needkey；
 //   2) 真正决定绿/红点的是按 wire_api 发的一次最小调用（带配置里的模型名）；
@@ -4146,6 +4196,10 @@ if (require.main === module) {
   ensureLocalPairing();
   // 启动后修一次坏配置（model_provider 指向没有 model 名的供应商等）。
   setTimeout(() => { healConfigOnBoot().catch(() => {}); }, 6000);
+  // 只收流式请求的站点（如 OpenMinds）：开机与定期各扫一遍，直连的自动接入
+  // 本机流式代理——不能指望客户进控制台重新保存一次模型。
+  setTimeout(() => { healStreamProxyOnBoot().catch(() => {}); }, 20000);
+  setInterval(() => { healStreamProxyOnBoot().catch(() => {}); }, 10 * 60 * 1000);
   // 内核可能晚于网关启动，或中途重启；定期补一次配对，安装码也就有了。
   setInterval(() => { ensureLocalPairing().catch(() => {}); }, 60 * 1000);
   // 启动后立刻检查一次内核，别等 15 秒的定时器——客户打开控制台时内核就该在。

@@ -3616,7 +3616,12 @@ async function handleModelsApi(req, res, action) {
         if (!r) return sendJson(res, 200, { ok: false, error: "地址不可达（域名解析失败或网络不通）" });
         const text = await r.text().catch(() => "");
         if (r.status === 401 || r.status === 403) return sendJson(res, 200, { ok: false, error: "获取模型列表被拒（HTTP " + r.status + "）。该站点可能不开放 /models，直接手填模型名后用测试验证。" });
-        if (r.status < 200 || r.status >= 300) return sendJson(res, 200, { ok: false, error: `HTTP ${r.status}：${text.slice(0, 160)}` });
+        if (r.status < 200 || r.status >= 300) {
+          // 返回 HTML 页面（代理没实现、地址填成了网页等）时别把整段网页塞给前端。
+          const isHtml = /^\s*<(!doctype|html)/i.test(text);
+          const brief = isHtml ? `HTTP ${r.status}（返回的是网页不是接口，检查接口地址或该站点不开放模型列表）` : `HTTP ${r.status}：${text.slice(0, 160)}`;
+          return sendJson(res, 200, { ok: false, error: brief });
+        }
         let ids = [];
         try {
           const j = JSON.parse(text);

@@ -513,6 +513,21 @@ if [ -n "$SETUP_CODE" ]; then
 else
   log "安装码还没生成（网关可能刚起来），在服务器执行：cat $SETUP_CODE_FILE"
 fi
+
+# 一次性配对码：reset-password 等找回流程要用它，10 分钟过期。
+# 没有安装码时（网关刚起来还没落盘）它就是首次设密码的兜底凭据。
+PAIR_CODE=""
+if command -v node >/dev/null 2>&1 && [ -x "$APP_DIR/bin/zeroclaw" ]; then
+  PAIR_JSON="$(cd "$APP_DIR" && HOME="$DATA_ROOT" ./bin/zeroclaw gateway get-paircode --new --json 2>/dev/null || true)"
+  PAIR_CODE="$(printf '%s' "$PAIR_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).pairing_code||"")}catch{console.log("")}})' 2>/dev/null || true)"
+fi
+if [ -n "$PAIR_CODE" ]; then
+  printf '\033[1m  一次性配对码：\033[0m\033[36m%s\033[0m\033[2m（10 分钟内有效）\033[0m\n' "$PAIR_CODE"
+  log "首次设置密码填安装码即可；重置密码等场景用上面这串配对码，过期了在服务器执行："
+  log "  cd $APP_DIR && HOME=$DATA_ROOT ./bin/zeroclaw gateway get-paircode --new"
+else
+  log "一次性配对码（找回密码用，10 分钟有效）：cd $APP_DIR && HOME=$DATA_ROOT ./bin/zeroclaw gateway get-paircode --new"
+fi
 echo
 log "模型 API 在「设置 → 模型」里自己填（DeepSeek 等 OpenAI 兼容）。"
 log "装完自检：xiaoman-doctor"

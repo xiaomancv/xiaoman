@@ -96,17 +96,21 @@ if [ ! -f "$SETUPCODE_FLAG" ]; then
   done
   if [ -s "$DATA/auth-gateway/setup-code.json" ]; then
     SC_OUT="$(grep -oE '"code"[[:space:]]*:[[:space:]]*"[A-Za-z0-9]+"' "$DATA/auth-gateway/setup-code.json" | head -1 | sed 's/.*"\([A-Za-z0-9]\{6,\}\)".*/\1/')"
-    if [ -n "$SC_OUT" ]; then
-      echo "=============================================="
-      echo "  小满控制台安装码（首次设密码用，不会过期）："
-      echo ""
-      echo "          $SC_OUT"
-      echo ""
-      echo "  打开 http://<主机IP>:$GW_PORT 填入上面安装码并设置密码。"
-      echo "  忘了可在服务器执行：docker exec xiaoman cat $DATA/auth-gateway/setup-code.json"
-      echo "=============================================="
-      : > "$SETUPCODE_FLAG"
+    PC_OUT=""
+    PC_JSON="$(HOME="$ZC_HOME_DIR" ./bin/zeroclaw --config-dir "$ZC_HOME_DIR" gateway get-paircode --new --json 2>/dev/null || true)"
+    PC_OUT="$(printf '%s' "$PC_JSON" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).pairing_code||"")}catch{console.log("")}})' 2>/dev/null || true)"
+    echo "=============================================="
+    echo "  小满控制台安装码（首次设密码用，不会过期）："
+    echo ""
+    echo "          $SC_OUT"
+    echo ""
+    if [ -n "$PC_OUT" ]; then
+      echo "  一次性配对码（重置密码等场景用，10 分钟内有效）：$PC_OUT"
     fi
+    echo "  打开 http://<主机IP>:$GW_PORT 填入上面安装码并设置密码。"
+    echo "  忘了可在服务器执行：docker exec xiaoman cat $DATA/auth-gateway/setup-code.json"
+    echo "=============================================="
+    : > "$SETUPCODE_FLAG"
   else
     echo "[xiaoman] 安装码还没生成（网关未就绪），稍后执行：docker exec xiaoman cat $DATA/auth-gateway/setup-code.json"
   fi

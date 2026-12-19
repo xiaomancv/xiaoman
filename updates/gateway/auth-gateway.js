@@ -1578,13 +1578,27 @@ async function handleUpdateApi(req, res, action, url) {
       if (url && !/^https?:\/\//i.test(url) && !url.startsWith("/")) {
         return sendJson(res, 400, { error: "更新地址必须是 http(s):// 开头或本机绝对路径" });
       }
-      // URL 可临时覆盖：写入临时环境变量给子进程
-      const r = await runFile("bash", [XIAOMAN_UPDATE_SCRIPT, "download", url], {
-        env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
-        timeout: 300000,
-        maxBuffer: 4 * 1024 * 1024,
-      });
-      return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
+      // 后台下载：立即返回，前端轮询 /auth/update/progress 显示进度条。
+      // 慢源下 120MB 要几十分钟，同步等必然触发前端/网关超时。
+      try {
+        const r = await runFile("bash", [XIAOMAN_UPDATE_SCRIPT, "download-async", url], {
+          env: { ...process.env, HOME: process.env.HOME || "/opt/xiaoman" },
+          timeout: 60000,
+          maxBuffer: 4 * 1024 * 1024,
+        });
+        return sendJson(res, 200, { ok: true, output: String(r.stdout || "").trim(), state: readUpdateState() });
+      } catch (e) {
+        // download-async 自身很快返回，只在「已有下载正在进行」时报错。
+        return sendJson(res, 409, { ok: false, error: String((e && e.stderr) || (e && e.message) || e).slice(0, 300) });
+      }
+    }
+    if (action === "progress" && req.method === "GET") {
+      const progressFile = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "download-progress.json");
+      let p = { status: "idle", total: 0, done: 0, pct: 0, message: "" };
+      try { p = JSON.parse(fs.readFileSync(progressFile, "utf8")); } catch {}
+      // 下载完成后一并返回待应用版本，前端据此切到「重启生效」按钮。
+      const st = readUpdateState();
+      return sendJson(res, 200, { ...p, pending: st.pending || "", state: st.status || "idle" });
     }
     if (action === "apply" && req.method === "POST") {
       const state = readUpdateState();
@@ -3041,6 +3055,39 @@ async function handleChatSetting(req, res) {
   }
 }
 
+// QQ 用户白名单：控制台直接增减 peer_groups.qq_default.external_peers，
+// 不用回插件页重填 AppSecret 再去后台改配置。
+const QQ_PEERS_PATH = "peer_groups.qq_default.external_peers";
+async function handleChatPeers(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    if (req.method === "GET") {
+      const list = await readConfigList(QQ_PEERS_PATH, headers);
+      return sendJson(res, 200, { ok: true, peers: list });
+    }
+    if (req.method === "POST") {
+      const body = await readJson(req);
+      const asList = (v) => Array.isArray(v) ? v.map(String).filter(Boolean)
+        : String(v || "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      const add = asList(body && body.add);
+      const remove = asList(body && body.remove);
+      if (!add.length && !remove.length) return sendJson(res, 400, { error: "没有要增删的 openid" });
+      const list = await readConfigList(QQ_PEERS_PATH, headers);
+      const next = list.filter((v) => !remove.includes(v));
+      for (const item of add) if (item && !next.includes(item)) next.push(item);
+      await writeConfigList(QQ_PEERS_PATH, next, headers);
+      await sanitizeConfigForReload(headers);
+      const applied = await applyConfigOrRecover(headers);
+      return sendJson(res, 200, { ok: true, peers: next, applied: applied.via });
+    }
+    return sendJson(res, 405, { error: "只支持 GET / POST" });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "白名单操作失败" });
+  }
+}
+
 // provider 是否带 model 名。内核解析 model_provider 时必须有 model，
 // 缺了会在初始化 agent 时直接失败。
 async function providerHasModel(ref, headers) {
@@ -3243,7 +3290,7 @@ async function handleModelsApi(req, res, action) {
       // 真实上游地址写在代理的 PROXY_UPSTREAM 里，由代理注入 stream=true。
       let streamAdapted = false;
       let streamDetail = "";
-      if (!isProviderPlaceholder && effectiveKey && wireApi) {
+      if (effectiveKey && wireApi) {
         const probe = await probeEndpoint(baseUri, { apiKey: effectiveKey, model: isProviderPlaceholder ? "" : model, wireApi }).catch(() => null);
         if (probe && probe.streamRequired) {
           const enabled = await enableStreamProxy(baseUri).catch((e) => ({ ok: false, detail: String(e && e.message || e) }));
@@ -3569,7 +3616,12 @@ async function handleModelsApi(req, res, action) {
         if (!r) return sendJson(res, 200, { ok: false, error: "地址不可达（域名解析失败或网络不通）" });
         const text = await r.text().catch(() => "");
         if (r.status === 401 || r.status === 403) return sendJson(res, 200, { ok: false, error: "获取模型列表被拒（HTTP " + r.status + "）。该站点可能不开放 /models，直接手填模型名后用测试验证。" });
-        if (r.status < 200 || r.status >= 300) return sendJson(res, 200, { ok: false, error: `HTTP ${r.status}：${text.slice(0, 160)}` });
+        if (r.status < 200 || r.status >= 300) {
+          // 返回 HTML 页面（代理没实现、地址填成了网页等）时别把整段网页塞给前端。
+          const isHtml = /^\s*<(!doctype|html)/i.test(text);
+          const brief = isHtml ? `HTTP ${r.status}（返回的是网页不是接口，检查接口地址或该站点不开放模型列表）` : `HTTP ${r.status}：${text.slice(0, 160)}`;
+          return sendJson(res, 200, { ok: false, error: brief });
+        }
         let ids = [];
         try {
           const j = JSON.parse(text);
@@ -4171,6 +4223,7 @@ c.commit(); print(cur.rowcount)
     return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));
   }
   if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
+  if (url.pathname === "/auth/chat/peers") return handleChatPeers(req, res);
   const modelProxy = url.pathname.match(/^\/model-proxy\/([A-Za-z0-9_-]+)\/v1\/chat\/completions\/?$/);
   if (modelProxy && req.method === "POST") {
     return handleResponsesProxy(req, res, modelProxy[1], url.searchParams.get("up") || "");
@@ -4196,10 +4249,10 @@ if (require.main === module) {
   ensureLocalPairing();
   // 启动后修一次坏配置（model_provider 指向没有 model 名的供应商等）。
   setTimeout(() => { healConfigOnBoot().catch(() => {}); }, 6000);
-  // 只收流式请求的站点（如 OpenMinds）：开机与定期各扫一遍，直连的自动接入
-  // 本机流式代理——不能指望客户进控制台重新保存一次模型。
+  // 只收流式请求的站点（如 OpenMinds）：开机扫一遍，直连的自动接入本机流式
+  // 代理——不能指望客户进控制台重新保存一次模型。新建/编辑模型时的探测由
+  // 保存动作自带（POST custom 的 streamRequired 分支），不做定时轮询。
   setTimeout(() => { healStreamProxyOnBoot().catch(() => {}); }, 20000);
-  setInterval(() => { healStreamProxyOnBoot().catch(() => {}); }, 10 * 60 * 1000);
   // 内核可能晚于网关启动，或中途重启；定期补一次配对，安装码也就有了。
   setInterval(() => { ensureLocalPairing().catch(() => {}); }, 60 * 1000);
   // 启动后立刻检查一次内核，别等 15 秒的定时器——客户打开控制台时内核就该在。

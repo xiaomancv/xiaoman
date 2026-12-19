@@ -130,14 +130,19 @@ def build_response(completed, text, model):
     return resp
 
 
-def proxy_upstream(path, body, headers):
+def upstream_url(path):
     # 上游基址可能自带版本段，请求路径也可能带 —— 只保留一份，
     # 否则会拼出 /v1/v1/responses 这种上游不认的路径。
     # 上游没带版本段时沿用请求里的（openminds 就是这种：基址 https://openminds.one，
     # 端点却在 /v1/responses）。
     root, base_version = split_upstream(UPSTREAM)
     request_version, endpoint = split_path(path)
-    url = f"{root}{base_version or request_version}{endpoint}"
+    query = ("?" + path.split("?", 1)[1]) if "?" in path else ""
+    return f"{root}{base_version or request_version}{endpoint}{query}"
+
+
+def proxy_upstream(path, body, headers):
+    url = upstream_url(path)
     payload = json.dumps(body).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
     req.add_header("Content-Type", "application/json")
@@ -204,8 +209,52 @@ def handle(handler):
     handler.wfile.write(payload)
 
 
+def handle_get(handler):
+    """GET 原样转发给上游（主要是 /v1/models）。
+
+    控制台的「获取模型」会对当前接口地址发 GET /v1/models。供应商接入本机
+    流式代理后接口地址就是 127.0.0.1:9801，代理得把这类只读请求转给真实上游，
+    否则会落到 BaseHTTPRequestHandler 默认的 501 HTML。
+    """
+    url = upstream_url(handler.path)
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("User-Agent", UA)
+    auth = handler.headers.get("authorization") or handler.headers.get("Authorization")
+    if auth:
+        req.add_header("Authorization", auth)
+    try:
+        resp = urllib.request.urlopen(req, timeout=TIMEOUT)
+    except urllib.error.HTTPError as err:
+        detail = err.read()
+        ctype = err.headers.get("Content-Type") or "application/json"
+        handler.send_response(err.code)
+        handler.send_header("Content-Type", ctype)
+        handler.send_header("Content-Length", str(len(detail)))
+        handler.end_headers()
+        handler.wfile.write(detail)
+        return
+    except urllib.error.URLError as err:
+        payload = json.dumps({"error": {"message": f"upstream unreachable: {err}"}}).encode()
+        handler.send_response(502)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(payload)))
+        handler.end_headers()
+        handler.wfile.write(payload)
+        return
+    raw = resp.read()
+    ctype = resp.headers.get("Content-Type") or "application/json"
+    handler.send_response(resp.status)
+    handler.send_header("Content-Type", ctype)
+    handler.send_header("Content-Length", str(len(raw)))
+    handler.end_headers()
+    handler.wfile.write(raw)
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        handle_get(self)
 
     def do_POST(self):
         handle(self)

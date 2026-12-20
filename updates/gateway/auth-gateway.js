@@ -1005,7 +1005,13 @@ function proxyUpgrade(req, clientSocket, head) {
     upstream.write(`${req.method} ${targetPath} HTTP/1.1\r\nHost: ${UPSTREAM_HOST}:${UPSTREAM_PORT}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`);
     if (head && head.length) upstream.write(head);
     clientSocket.pipe(upgrade);
-    upgrade.pipe(clientSocket);
+    if (url.pathname === "/ws/chat" && session) {
+      // 审批中继：上游→浏览器方向不再裸 pipe，改为按 WS 帧切分转发并 tap
+      // approval_request（见下方 attachWsApprovalTap）；浏览器→上游仍走 pipe。
+      attachWsApprovalTap(upstream, clientSocket, session);
+    } else {
+      upgrade.pipe(clientSocket);
+    }
   });
   const upgrade = upstream;
   const close = () => {
@@ -1014,6 +1020,270 @@ function proxyUpgrade(req, clientSocket, head) {
   };
   upgrade.on("error", close);
   clientSocket.on("error", close);
+}
+
+// ===== 审批中继：内核 approval_request → QQ 推送 → QQ 回复 1/2/3 → 回写审批 =====
+// 网页 WS 是内核审批的唯一通道（WsApprovalChannel）。这里在网关侧 tap 上游→浏览器
+// 的 WS 帧：看到 approval_request 就记 pending 并推 QQ；轮询 QQ 会话里白名单用户
+// 新回的 1/2/3（1=允许 2=拒绝 3=永久允许），把 approval_response 注入上游 socket。
+// 已知限制：QQ 里的「1」同时会进会话让 agent 跑一轮（内核 qq.rs 原生拦截是后续方案）。
+
+const pendingApprovals = new Map(); // request_id -> entry
+let qqApprovalPollTimer = null;
+
+const APPROVAL_TOOL_LABELS = {
+  shell: "执行命令", file_write: "写入文件", file_edit: "编辑文件", file_read: "读取文件",
+  memory_write: "写记忆", spawn_subagent: "启动子代理", delegate: "委派任务",
+  web_fetch: "抓取网页", web_search: "联网搜索", browser: "操作浏览器",
+  code_execution: "执行代码", image: "生成图片", git_operations: "执行 git",
+};
+
+// 组一条「user:<openid>」收件人的 channel send 文本消息。白名单空或 CLI 失败返回 false。
+async function sendQqTextViaChannel(text, headers) {
+  const bin = resolveZcBin();
+  if (!bin) return false;
+  const zcHome = process.env.XIAOMAN_ZC_HOME || path.join(XIAOMAN_DATA_ROOT, ".zeroclaw");
+  let peers;
+  try { peers = await readConfigList(QQ_PEERS_PATH, headers); } catch { return false; }
+  const pick = peers.map((p) => String(p || "").trim()).find(Boolean);
+  if (!pick) return false;
+  const recipient = pick.startsWith("group:") || pick.startsWith("user:") ? pick : `user:${pick}`;
+  try {
+    await runFile(bin, [
+      "--config-dir", zcHome, "channel", "send",
+      "--channel-id", "qq", "--recipient", recipient, "--", text,
+    ], { timeout: 60000, maxBuffer: 1024 * 1024, env: { ...process.env, HOME: process.env.HOME || XIAOMAN_DATA_ROOT } });
+    return true;
+  } catch { return false; }
+}
+
+// 生成带掩码的客户端 WS 文本帧（网关注入 approval_response 用）。
+function encodeWsClientFrame(payload) {
+  const len = payload.length;
+  const mask = crypto.randomBytes(4);
+  let header;
+  if (len < 126) {
+    header = Buffer.from([0x81, 0x80 | len]);
+  } else if (len < 65536) {
+    header = Buffer.alloc(4);
+    header[0] = 0x81;
+    header[1] = 0x80 | 126;
+    header.writeUInt16BE(len, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = 0x81;
+    header[1] = 0x80 | 127;
+    header.writeBigUInt64BE(BigInt(len), 2);
+  }
+  const masked = Buffer.allocUnsafe(len);
+  for (let i = 0; i < len; i += 1) masked[i] = payload[i] ^ mask[i % 4];
+  return Buffer.concat([header, mask, masked]);
+}
+
+// 读 QQ 会话最后一条 user 消息的指纹（不存在会话返回 ""）。
+// 内核侧会话 key 派生（orchestrator conversation_history_key，Sender 范围）：
+// channel_scope="qq.default"（alias 固定 default）+ "_" + reply_target(chat_id=user:<openid>)
+// + "_" + sender(user_openid)，再过 sanitize（非 [A-Za-z0-9_-] 全替成 _）。
+// 即私聊会话 key = qq.default_user_<openid>_<openid>。
+async function fetchQqSessionLastUserFp(headers, openid) {
+  const bare = String(openid || "").replace(/^user:/, "").replace(/[^A-Za-z0-9_-]/g, "_");
+  const sk = `qq.default_user_${bare}_${bare}`;
+  try {
+    const r = await postUpstream(`/api/sessions/${encodeURIComponent(sk)}/messages`, headers, "", "GET");
+    if (r.status < 200 || r.status >= 300) return { fp: "", text: "", created: "" };
+    const list = Array.isArray(r.data) ? r.data : (r.data && r.data.messages) || [];
+    const last = list.filter((m) => String(m.role || "") === "user").pop();
+    if (!last) return { fp: "", text: "", created: "" };
+    const text = String(last.content || "").trim();
+    const created = String(last.created_at || "");
+    return { fp: `${created}|${text}`, text, created };
+  } catch { return { fp: "", text: "", created: "" }; }
+}
+
+// 上游→浏览器方向的 WS tap：101 响应头原样转发；之后的字节按帧切开，
+// 每帧原样转发给浏览器，FIN 文本帧尝试解析 JSON 找 approval_request。
+// 异常大帧/分片文本帧只转发不解析（内核发的 approval_request 是完整单帧）。
+function attachWsApprovalTap(upstream, clientSocket, session) {
+  let buf = Buffer.alloc(0);
+  let handshakeDone = false;
+  upstream.on("data", (chunk) => {
+    if (!handshakeDone) {
+      buf = Buffer.concat([buf, chunk]);
+      const idx = buf.indexOf("\r\n\r\n");
+      if (idx < 0) {
+        // 握手头没收全：攒着（防分片时被当 WS 帧切坏），过大就先透传。
+        if (buf.length > 16384) { clientSocket.write(buf); buf = Buffer.alloc(0); }
+        return;
+      }
+      handshakeDone = true;
+      clientSocket.write(buf.subarray(0, idx + 4));
+      buf = buf.subarray(idx + 4);
+    } else {
+      buf = Buffer.concat([buf, chunk]);
+    }
+    for (;;) {
+      if (buf.length < 2) return;
+      const b1 = buf[1];
+      let len = b1 & 0x7f;
+      let off = 2;
+      if (len === 126) { if (buf.length < 4) return; len = buf.readUInt16BE(2); off = 4; }
+      else if (len === 127) {
+        if (buf.length < 10) return;
+        const big = buf.readBigUInt64BE(2);
+        if (big > 64n * 1024n * 1024n) { clientSocket.write(buf); buf = Buffer.alloc(0); return; }
+        len = Number(big); off = 10;
+      }
+      if (buf.length < off + len) return;
+      const frame = buf.subarray(0, off + len);
+      buf = buf.subarray(off + len);
+      clientSocket.write(frame);
+      const opcode = frame[0] & 0x0f;
+      const fin = (frame[0] & 0x80) !== 0;
+      const masked = (b1 & 0x80) !== 0;
+      if (fin && opcode === 0x1 && !masked) {
+        let msg = null;
+        try { msg = JSON.parse(frame.subarray(off).toString("utf8")); } catch { /* 非 JSON 文本帧 */ }
+        if (msg && msg.type === "approval_request" && msg.request_id) {
+          onKernelApprovalRequest(msg, session, upstream).catch(() => {});
+        }
+      }
+    }
+  });
+}
+
+async function onKernelApprovalRequest(msg, session, upstream) {
+  const id = String(msg.request_id);
+  const entry = {
+    requestId: id,
+    tool: String(msg.tool || msg.tool_name || ""),
+    summary: String(msg.arguments_summary || ""),
+    timeoutSecs: Number(msg.timeout_secs) > 0 ? Number(msg.timeout_secs) : 120,
+    receivedAt: Date.now(),
+    token: session && session.token ? String(session.token) : "",
+    ws: upstream,
+    baseline: "",
+    baselineSet: false,
+  };
+  pendingApprovals.set(id, entry);
+  const label = APPROVAL_TOOL_LABELS[entry.tool] || entry.tool || "操作";
+  const text = [
+    `[小满审批] 请求${label}`,
+    entry.summary ? `详情：${entry.summary.slice(0, 300)}` : "",
+    `回复 1=允许 2=拒绝 3=永久允许（${entry.timeoutSecs}秒内）`,
+  ].filter(Boolean).join("\n");
+  const headers = { authorization: `Bearer ${entry.token}` };
+  // baseline 与推送异步做，不阻塞 WS 帧转发。
+  (async () => {
+    try {
+      const peers = await readConfigList(QQ_PEERS_PATH, headers);
+      const pick = peers.map((p) => String(p || "").trim()).find(Boolean);
+      if (pick) {
+        const bare = pick.replace(/^(user|group):/, "");
+        const last = await fetchQqSessionLastUserFp(headers, bare);
+        entry.baseline = last.fp;
+      }
+    } catch { /* 查不到 baseline 就留空，轮询按 created_at 兜底 */ }
+    entry.baselineSet = true;
+    await sendQqTextViaChannel(text, headers);
+  })().catch(() => {});
+  ensureQqApprovalPoll();
+}
+
+async function applyQqApprovalDecision(entry, digit) {
+  const decision = digit === "1" ? "approve" : digit === "2" ? "deny" : "always";
+  const label = digit === "1" ? "已允许" : digit === "2" ? "已拒绝" : "已永久允许该操作";
+  const headers = { authorization: `Bearer ${entry.token}` };
+  // 1) 注入 approval_response 到上游 socket（掩码客户端帧，与浏览器帧互不干扰）。
+  try {
+    entry.ws.write(encodeWsClientFrame(Buffer.from(
+      JSON.stringify({ type: "approval_response", request_id: entry.requestId, decision }), "utf8")));
+  } catch { /* socket 已断，内核侧会走超时 Deny */ }
+  pendingApprovals.delete(entry.requestId);
+  // 2) 永久允许：把工具追加进 auto_approve（同前端 persistAlwaysAllow）。
+  if (decision === "always" && entry.tool) {
+    try {
+      const propPath = (p) => `/api/config/prop?path=${encodeURIComponent(p)}`;
+      const rpRes = await postUpstream(propPath(`agents.${DEFAULT_AGENT}.risk_profile`), headers, "", "GET");
+      const rp = String((rpRes.data && (rpRes.data.value ?? rpRes.data.data)) || "") || "default";
+      const listRes = await postUpstream(`/api/config/list?prefix=${encodeURIComponent(`risk_profiles.${rp}.auto_approve`)}`, headers, "", "GET");
+      const listEntry = ((listRes.data && listRes.data.entries) || []).find((x) => x.path === `risk_profiles.${rp}.auto_approve`);
+      let cur = [];
+      if (listEntry && listEntry.populated) {
+        const v = listEntry.value;
+        if (Array.isArray(v)) cur = v;
+        else if (typeof v === "string" && v.trim().startsWith("[")) {
+          try { cur = JSON.parse(v); } catch { cur = []; }
+        } else if (typeof v === "string" && v.trim()) {
+          cur = v.split(",").map((s) => s.trim()).filter(Boolean);
+        }
+      }
+      if (!cur.includes(entry.tool)) {
+        const w = await writeChatSettingEntry(headers, `risk_profiles.${rp}.auto_approve`, [...cur, entry.tool]);
+        if (w.status === 200) {
+          await sanitizeConfigForReload(headers);
+          await applyConfigOrRecover(headers);
+        }
+      }
+    } catch { /* 追加失败不影响本次审批结果 */ }
+  }
+  // 3) QQ 确认回执。
+  await sendQqTextViaChannel(`[小满审批] ${label}${entry.summary ? `：${entry.summary.slice(0, 120)}` : ""}`, headers).catch(() => {});
+}
+
+function ensureQqApprovalPoll() {
+  if (qqApprovalPollTimer) return;
+  qqApprovalPollTimer = setInterval(() => {
+    pollQqApprovals().catch(() => {});
+  }, 2000);
+  if (qqApprovalPollTimer.unref) qqApprovalPollTimer.unref();
+}
+
+async function pollQqApprovals() {
+  const now = Date.now();
+  for (const [id, e] of pendingApprovals) {
+    // 内核超时后会自己 Deny，这里多留 10 秒余量再清，晚到的 QQ 回复直接忽略。
+    if (now - e.receivedAt > (e.timeoutSecs + 10) * 1000) pendingApprovals.delete(id);
+  }
+  if (!pendingApprovals.size) {
+    if (qqApprovalPollTimer) { clearInterval(qqApprovalPollTimer); qqApprovalPollTimer = null; }
+    return;
+  }
+  const withToken = [...pendingApprovals.values()].find((e) => e.token);
+  if (!withToken) return;
+  const headers = { authorization: `Bearer ${withToken.token}` };
+  let peers;
+  try { peers = await readConfigList(QQ_PEERS_PATH, headers); } catch { return; }
+  for (const peer of peers) {
+    const raw = String(peer || "").trim();
+    if (!raw || raw.startsWith("group:")) continue; // 只认私聊回复
+    const bare = raw.replace(/^user:/, "");
+    const last = await fetchQqSessionLastUserFp(headers, bare);
+    if (!last.fp || !/^[123]$/.test(last.text)) continue;
+    for (const [, e] of [...pendingApprovals]) {
+      if (!e.baselineSet) continue;
+      if (last.fp === e.baseline) continue; // 审批前的旧消息不算回复
+      if (last.created) {
+        const t = Date.parse(last.created);
+        if (Number.isFinite(t) && t < e.receivedAt - 3000) continue;
+      }
+      await applyQqApprovalDecision(e, last.text);
+    }
+  }
+}
+
+// 调试端点：看当前挂起的审批与 QQ 中继状态。
+async function handleChatApprovals(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  const pending = [...pendingApprovals.values()].map((e) => ({
+    request_id: e.requestId,
+    tool: e.tool,
+    summary: e.summary,
+    age_ms: Date.now() - e.receivedAt,
+    timeout_secs: e.timeoutSecs,
+    baseline_set: e.baselineSet,
+  }));
+  return sendJson(res, 200, { ok: true, pending });
 }
 
 async function handleSetup(req, res) {
@@ -2566,6 +2836,10 @@ const CHAT_SETTING_PATHS = [
   /^risk_profiles\.[A-Za-z0-9_]+\.auto_approve$/,
   /^risk_profiles\.[A-Za-z0-9_]+\.always_ask$/,
   /^risk_profiles\.[A-Za-z0-9_]+\.allowed_commands$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.allowed_tools$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.excluded_tools$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.block_high_risk_commands$/,
+  /^risk_profiles\.[A-Za-z0-9_]+\.delegation_policy(\.mode)?$/,
 ];
 
 // 概览页要显示「当前 agent 实际配置的模型」。内核 /api/status 的 model 字段只是
@@ -3025,6 +3299,29 @@ async function handleDashboardModel(req, res, agentParam) {
   }
 }
 
+// 单条设置写入：校验白名单 → 归一化 value → PUT /api/config/prop。
+// 供 handleChatSetting（单条）与 handleChatSettings（批量）共用；批量版写完才统一
+// reload，避免切一个档位连写 6 个字段触发 6 次内核热载。
+async function writeChatSettingEntry(headers, path, rawValue) {
+  // Vec<String> 字段（auto_approve/allowed_commands/…）内核只收真 JSON 数组。
+  // 前端发的是 JSON 数组文本串，直接 String() 会变成 "a,b,c" 被 value_type_mismatch 拒掉。
+  let value = rawValue;
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (t.startsWith("[") || t.startsWith("{")) {
+      try { value = JSON.parse(t); } catch { /* 保留原字符串 */ }
+    } else if (t === "true" || t === "false") {
+      value = t === "true";
+    }
+  } else if (value === undefined || value === null) {
+    value = "";
+  }
+  if (!CHAT_SETTING_PATHS.some((re) => re.test(path))) return { status: 400, data: { error: "不支持的设置项" } };
+  const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
+  if (put.status < 200 || put.status >= 300) return { status: put.status, data: put.data || { error: "写入失败" } };
+  return { status: 200, data: { ok: true } };
+}
+
 async function handleChatSetting(req, res) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
@@ -3032,26 +3329,38 @@ async function handleChatSetting(req, res) {
   const headers = { authorization: `Bearer ${session.token}` };
   try {
     const body = await readJson(req);
-    const path = String(body.path || "");
-    // Vec<String> 字段（auto_approve/allowed_commands/…）内核只收真 JSON 数组。
-    // 前端发的是 JSON 数组文本串，直接 String() 会变成 "a,b,c" 被 value_type_mismatch 拒掉。
-    let value = body.value;
-    if (typeof value === "string") {
-      const t = value.trim();
-      if (t.startsWith("[") || t.startsWith("{")) {
-        try { value = JSON.parse(t); } catch { /* 保留原字符串 */ }
-      }
-    } else if (value === undefined || value === null) {
-      value = "";
-    }
-    if (!CHAT_SETTING_PATHS.some((re) => re.test(path))) return sendJson(res, 400, { error: "不支持的设置项" });
-    const put = await postUpstream("/api/config/prop", headers, JSON.stringify({ path, value }), "PUT");
-    if (put.status < 200 || put.status >= 300) return sendJson(res, put.status, put.data || { error: "写入失败" });
+    const result = await writeChatSettingEntry(headers, String(body.path || ""), body.value);
+    if (result.status < 200 || result.status >= 300) return sendJson(res, result.status, result.data);
     await sanitizeConfigForReload(headers);
     const applied = await applyConfigOrRecover(headers);
     return sendJson(res, 200, { ok: true, applied: applied.via, detail: applied.reload_error || "" });
   } catch (error) {
     return sendJson(res, 500, { error: error.message || "设置失败" });
+  }
+}
+
+// 批量设置：body { settings: [{path, value}, ...] }。全部写完统一 reload 一次。
+// 任何一条失败即中止并报错（前面已写的字段保留——切档字段都幂等，重试无副作用）。
+async function handleChatSettings(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "只支持 POST" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    const body = await readJson(req);
+    const settings = Array.isArray(body.settings) ? body.settings : [];
+    if (!settings.length) return sendJson(res, 400, { error: "settings 不能为空" });
+    for (const item of settings) {
+      const result = await writeChatSettingEntry(headers, String((item && item.path) || ""), item && item.value);
+      if (result.status < 200 || result.status >= 300) {
+        return sendJson(res, result.status, { error: (result.data && result.data.error) || "写入失败", path: item && item.path });
+      }
+    }
+    await sanitizeConfigForReload(headers);
+    const applied = await applyConfigOrRecover(headers);
+    return sendJson(res, 200, { ok: true, applied: applied.via, detail: applied.reload_error || "", count: settings.length });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "批量设置失败" });
   }
 }
 
@@ -4295,6 +4604,8 @@ c.commit(); print(cur.rowcount)
     return handleModelsApi(req, res, url.pathname.slice("/auth/models/".length));
   }
   if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
+  if (url.pathname === "/auth/chat/settings") return handleChatSettings(req, res);
+  if (url.pathname === "/auth/chat/approvals") return handleChatApprovals(req, res);
   if (url.pathname === "/auth/chat/peers") return handleChatPeers(req, res);
   if (url.pathname === "/auth/chat/deliver") return handleChatDeliver(req, res);
   const modelProxy = url.pathname.match(/^\/model-proxy\/([A-Za-z0-9_-]+)\/v1\/chat\/completions\/?$/);

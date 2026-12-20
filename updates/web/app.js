@@ -2372,12 +2372,19 @@ const THINKING_LEVELS = [
   ["medium", "中"], ["high", "高"], ["max", "最高"],
 ];
 const AUTONOMY_LEVELS = [
-  ["readonly", "只读"], ["supervised", "监督"], ["full", "全权限"],
+  ["readonly", "只读", "禁写禁命令，只看不动"],
+  ["supervised", "监督", "工具全放行；危险命令弹审批，可 QQ 回 1/2/3 授权"],
+  ["full", "全权限", "全自动：重定向/写文件/子代理全通，高危不弹审批（无人值守）"],
 ];
 
-// 档位预设：切档时连白名单和工具一起写，避免「全权限」后还要逐条授权命令。
-// 参考 Claude Code 的三档语义：只读=禁写禁命令；监督=常用命令+工具放行，其余审批；
-// 全权限=常用命令与工具全放行，免审批。
+// 档位预设：切档时连白名单、工具挂载和审批策略一起写，一次批量提交。
+// 参考 Claude Code 的三档语义：
+//   只读=禁写禁命令；监督=工具全挂（含 file_write）+ 常用命令直过、危险命令弹审批
+//   （审批会推 QQ，回 1/2/3 授权）；全权限=真全自动（工具全挂、重定向通、子代理通、
+//   高危不弹，对应 bypassPermissions 无人值守模式）。
+// allowed_tools=[] 是「不限挂载」（内核 effective_allowed_tools：空= None）——
+// 这是修「file_write 没挂载」的关键：老模板里 allowed_tools=["shell","memory"]
+// 会把其他工具全过滤掉，而旧切档只写 auto_approve（审批豁免）根本碰不到挂载。
 const AUTONOMY_PRESETS = {
   readonly: {
     commands: [],
@@ -2388,16 +2395,30 @@ const AUTONOMY_PRESETS = {
     tools: ["shell", "memory", "file_read", "file_write", "browser", "web_search"],
   },
   full: {
-    commands: ["ls", "cat", "git", "pwd", "echo", "find", "grep", "head", "tail", "wc", "date", "which", "whoami", "cd", "curl", "wget", "python", "python3", "pip", "pip3", "node", "npm", "bun", "bash", "sh", "mkdir", "cp", "mv", "touch", "chmod", "chown", "rm", "rmdir", "tee", "sed", "awk", "tar", "unzip", "zip", "gzip", "systemctl", "service", "ps", "kill", "pkill", "ss", "netstat", "ping", "ssh", "scp", "rsync", "docker", "make", "gcc", "cargo", "go", "jq", "sort", "uniq", "xargs", "env", "export", "source", "sleep", "printf", "test", "true", "false"],
+    commands: ["*"],
     tools: ["shell", "memory", "file_read", "file_write", "browser", "web_search", "web_fetch", "image", "code_execution"],
   },
 };
 
 async function applyAutonomyPreset(rp, level) {
   const preset = AUTONOMY_PRESETS[level] || AUTONOMY_PRESETS.supervised;
-  await writeChatSetting(`risk_profiles.${rp}.level`, level);
-  await writeChatSetting(`risk_profiles.${rp}.allowed_commands`, JSON.stringify(preset.commands));
-  await writeChatSetting(`risk_profiles.${rp}.auto_approve`, JSON.stringify(preset.tools));
+  const settings = [
+    { path: `risk_profiles.${rp}.level`, value: level },
+    { path: `risk_profiles.${rp}.allowed_commands`, value: JSON.stringify(preset.commands) },
+    { path: `risk_profiles.${rp}.auto_approve`, value: JSON.stringify(preset.tools) },
+  ];
+  // 只读档不放开挂载（保留 profile 现值，file_write 等自然不在），监督/全权限才不限挂载。
+  if (level !== "readonly") {
+    settings.push({ path: `risk_profiles.${rp}.allowed_tools`, value: "[]" });
+  }
+  if (level === "full") {
+    // full = trusted escape hatch：allowed_commands=["*"] + block_high_risk=false
+    // 一起才解锁 shell 重定向等语法闸（内核 policy.rs 只认这对组合）。
+    // delegation_policy.mode 是 prop 叶子，值 "allow" 放开子代理/团队工具。
+    settings.push({ path: `risk_profiles.${rp}.block_high_risk_commands`, value: "false" });
+    settings.push({ path: `risk_profiles.${rp}.delegation_policy.mode`, value: "allow" });
+  }
+  await api("/auth/chat/settings", { method: "POST", body: { settings } });
   state.allowedCommands = preset.commands.slice();
   state.autoApprove = preset.tools.slice();
 }
@@ -2497,11 +2518,14 @@ async function loadChatSettings() {
   state.autonomyLevel = AUTONOMY_LEVELS.some(([value]) => value === autonomyLevel) ? autonomyLevel : "supervised";
   state.autoApprove = parseStrArray(chat.auto_approve);
   state.allowedCommands = parseStrArray(chat.allowed_commands);
-  // 老配置只把 level 改成 full 而白名单还是初始几条时，自动补齐预设，免得逐条授权。
-  if (state.autonomyLevel === "full" && state.allowedCommands.length < AUTONOMY_PRESETS.full.commands.length) {
-    const merged = [...new Set([...state.allowedCommands, ...AUTONOMY_PRESETS.full.commands])];
-    applyAutonomyPreset(state.riskProfile, "full").catch(() => {});
-    state.allowedCommands = merged;
+  // 老配置只把 level 改成 full 而没带 trusted escape hatch（allowed_commands=["*"] +
+  // block_high_risk=false）时，自动补写一遍预设——否则重定向/高危命令仍被拦，
+  // 表现为「档位是 full 却这个不让跑」。
+  if (state.autonomyLevel === "full") {
+    const legacyFull = !state.allowedCommands.includes("*")
+      || String(chat.block_high_risk_commands) === "true";
+    if (legacyFull) applyAutonomyPreset(state.riskProfile, "full").catch(() => {});
+    state.allowedCommands = ["*"];
     state.autoApprove = [...new Set([...state.autoApprove, ...AUTONOMY_PRESETS.full.tools])];
   }
   state.alwaysAsk = parseStrArray(chat.always_ask);
@@ -2796,7 +2820,7 @@ function renderConversation() {
             <button class="composer-chip" id="context-btn" title="上下文">${contextNumbers().percent}%</button>
             <select id="model-select" class="composer-select model-select" title="模型">${renderModelOptions()}</select>
             <select id="thinking-select" class="composer-select" title="思考程度">${THINKING_LEVELS.map(([value, label]) => `<option value="${value}" ${value === state.thinkingLevel ? "selected" : ""}>${label}</option>`).join("")}</select>
-            <select id="autonomy-select" class="composer-select" title="权限">${AUTONOMY_LEVELS.map(([value, label]) => `<option value="${value}" ${value === state.autonomyLevel ? "selected" : ""}>${label}</option>`).join("")}</select>
+            <select id="autonomy-select" class="composer-select" title="权限">${AUTONOMY_LEVELS.map(([value, label, tip]) => `<option value="${value}" title="${escapeHtml(tip || label)}" ${value === state.autonomyLevel ? "selected" : ""}>${label}</option>`).join("")}</select>
             <span class="upload-hint" id="upload-status"></span>
             <button class="send-round" id="send-stop-btn" title="发送 / 叫停">↑</button>
           </div>
@@ -3581,12 +3605,16 @@ function renderApprovalCard(message, index) {
   const allowHint = live && toolKey === "shell"
     ? `<div class="approval-hint">当前档位 ${escapeHtml(autonomyLabel())}；即使允许，命令也必须在允许清单内（现 ${state.allowedCommands.length || 0} 条）。</div>`
     : "";
+  const qqHint = live
+    ? `<div class="approval-hint">也可在 QQ 回复 <b>1</b>=允许 <b>2</b>=拒绝 <b>3</b>=永久允许</div>`
+    : "";
   return `
     <div class="msg approval${live ? " live" : " settled"}">
       <div class="role">需要你确认 ${levelTag}</div>
       <div class="approval-head">小满想<b>${escapeHtml(toolName)}</b></div>
       ${summaryBlock}
       ${allowHint}
+      ${qqHint}
       ${buttons}
     </div>`;
 }

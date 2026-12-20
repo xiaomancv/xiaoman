@@ -33,6 +33,11 @@ DL_DONE=0
 DL_PREV_DONE=0
 DL_FILE=""
 DL_SPEED=0
+# 只有真下载（download）才写进度。check / check-fast 也走 fetch_url，若让它们的
+# watchdog 写进度，会把 download-progress.json 写成 "downloading / 正在下载 文件"
+# （total=0）且从不清理：下一回 download-async 撞上假锁报 409，前端接管后轮询这份
+# 永不变化的状态，进度条永远停在 0%（.52 根因）。
+DL_WRITE_PROGRESS=0
 write_progress() {
   local status="${1:-downloading}" msg="${2:-}"
   [ -z "$PROGRESS" ] && return 0
@@ -108,7 +113,7 @@ fetch_url() {
     curl -fsSL --retry 1 --connect-timeout 20 --speed-limit 1024 --speed-time 600 -C - -o "$dst" "$u" &
     local curl_pid=$!
     local wd_pid=""
-    if [ -n "${PROGRESS:-}" ]; then
+    if [ "$DL_WRITE_PROGRESS" = "1" ] && [ -n "${PROGRESS:-}" ]; then
       (
         local last_bytes=0 last_ts="" speed=0 now_ts cur
         # 断点续传时目标文件已有 DL_BASE 字节，第一次采样从它起算，速度不会虚高。
@@ -125,7 +130,7 @@ fetch_url() {
           fi
           last_bytes="$cur"; last_ts="$now_ts"
           DL_DONE=$(( ${DL_PREV_DONE:-0} + cur )) DL_SPEED="$speed" DL_FILE="${DL_CUR_NAME:-}" \
-            write_progress downloading "正在下载 ${DL_CUR_NAME:-文件}"
+            write_progress downloading "正在下载 ${DL_CUR_NAME:-更新清单}"
           sleep 2
         done
       ) &
@@ -449,9 +454,14 @@ case "$ACTION" in
     if [ "$NEW_VER" = "$OLD_VER" ]; then echo "NO_UPDATE"; else echo "UPDATE_AVAILABLE $OLD_VER $NEW_VER"; fi
     ;;
   download)
+    DL_WRITE_PROGRESS=1
     TMP="$(mktemp -d /tmp/xm-dl.XXXXXX)"; trap 'rm -rf "$TMP"' EXIT
+    DL_CUR_NAME="manifest.json"; DL_FILE="manifest.json"
+    write_progress downloading "正在拉取更新清单"
     fetch manifest.json "$TMP/manifest.json" || die "拉取 manifest 失败"
+    DL_CUR_NAME="VERSION"; DL_FILE="VERSION"
     fetch VERSION "$TMP/VERSION" || die "拉取 VERSION 失败"
+    DL_CUR_NAME=""
     NEW_VER="$(tr -d '\r\n' < "$TMP/VERSION")"
     [ -s "$TMP/manifest.json" ] || die "manifest 为空"
     filelist "$TMP/manifest.json" > "$TMP/filelist"
@@ -465,6 +475,7 @@ case "$ACTION" in
       case "$size" in ''|*[!0-9]*) size=0;; esac
       DL_TOTAL=$((DL_TOTAL + size))
     done < "$TMP/filelist"
+    DL_FILE=""
     write_progress downloading "准备下载"
     # 下载前先测速镜像池：抽风的镜像直接踢掉，能用的按速度排序。
     # 拿清单里第一个 GitHub 大文件当探测目标（真实测速，避免拿小文件测出假速度）。
@@ -550,9 +561,35 @@ case "$ACTION" in
         };
         process.stdout.write(verdict());
       ' 2>/dev/null || echo free)"
+      # 进度文件写着 downloading 还不够：必须真有下载进程在跑。旧版 check-fast 会
+      # 写出「正在下载 文件 / total=0」的假进度（.52 根因），进程早没了但 10 分钟内
+      # 看着像活的，会把重试挡成 409、前端接管后卡在 0%。无存活进程一律当残留接管。
+      # 不依赖 pgrep（精简系统可能没有），直接扫 /proc。
+      if [ "$lock_check" = "running" ]; then
+        _dl_alive=0
+        for _p in /proc/[0-9]*; do
+          [ -r "$_p/cmdline" ] || continue
+          # 按 argv 精确比较动作名：download-async（就是本进程自己）不算下载进程，
+          # 否则永远判「有进程在跑」，残留锁永远接管不了。
+          _has=0
+          while IFS= read -r _a; do
+            case "$_a" in
+              _download-bg|download) _has=1; break;;
+            esac
+          done < <(tr '\0' '\n' < "$_p/cmdline" 2>/dev/null || true)
+          [ "$_has" = "1" ] || continue
+          if tr '\0' ' ' < "$_p/cmdline" 2>/dev/null | grep -q "update\.sh"; then
+            _dl_alive=1; break
+          fi
+        done
+        if [ "$_dl_alive" != "1" ]; then
+          lock_check="stale"
+          log "进度文件显示下载中但已无下载进程（残留进度），自动接管重新下载"
+        fi
+      fi
       case "$lock_check" in
         running) die "已有更新正在下载中（若确认卡死可执行：bash $0 cancel 后重试）" ;;
-        stale)   log "上次下载已停滞超过 10 分钟（进程可能被杀），自动接管重新下载" ;;
+        stale)   log "上次下载已停滞超过 10 分钟或进程已退出，自动接管重新下载" ;;
       esac
     fi
     write_progress downloading "准备下载"

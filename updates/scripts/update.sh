@@ -665,7 +665,15 @@ case "$ACTION" in
     fi
     ;;
   cancel)
-    pkill -f "bash $0 _download-bg" 2>/dev/null || true
+    # 必须杀整棵下载进程树：只杀 _download-bg 父进程会留下孤儿 download 子进程
+    # （连同它的 curl/watchdog），孤儿继续把进度写回 downloading，锁几秒内就回来
+    # ——用户实测「清锁后还是 409」的根因（.48）。
+    # 模式里的 [.] 是防自杀：pkill -f 会匹配到执行本命令的 shell 自身命令行。
+    pkill -f "update[.]sh _download-bg" 2>/dev/null || true
+    pkill -f "update[.]sh download" 2>/dev/null || true
+    pkill -f "/tmp/xm-d[l]" 2>/dev/null || true
+    # 等 watchdog 走完最后一个周期再删进度文件，防止它把文件写回来
+    sleep 1
     rm -rf "$STAGE"; rm -f "$PROGRESS"; write_state idle "" "已取消更新"; log "已取消待应用更新"
     ;;
   progress)

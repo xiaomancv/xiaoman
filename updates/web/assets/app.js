@@ -2417,6 +2417,11 @@ async function applyAutonomyPreset(rp, level) {
     // delegation_policy.mode 是 prop 叶子，值 "allow" 放开子代理/团队工具。
     settings.push({ path: `risk_profiles.${rp}.block_high_risk_commands`, value: "false" });
     settings.push({ path: `risk_profiles.${rp}.delegation_policy.mode`, value: "allow" });
+  } else if (level === "supervised") {
+    // 从 full 切回监督档必须把这两个开关写回去，否则高危命令不再弹审批
+    // （block_high_risk=false 是留在 profile 里的持久状态）。
+    settings.push({ path: `risk_profiles.${rp}.block_high_risk_commands`, value: "true" });
+    settings.push({ path: `risk_profiles.${rp}.delegation_policy.mode`, value: "forbidden" });
   }
   await api("/auth/chat/settings", { method: "POST", body: { settings } });
   state.allowedCommands = preset.commands.slice();

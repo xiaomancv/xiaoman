@@ -3058,6 +3058,78 @@ async function handleChatSetting(req, res) {
 // QQ 用户白名单：控制台直接增减 peer_groups.qq_default.external_peers，
 // 不用回插件页重填 AppSecret 再去后台改配置。
 const QQ_PEERS_PATH = "peer_groups.qq_default.external_peers";
+
+// 网页端消息投递到 QQ。
+//
+// 为什么需要这个：网页聊天走内核的 /ws/chat，入口把 agent 的通道身份固定成
+// "wss"（上游 WS_CHANNEL_KEY），而这个身份的 supports_outbound_send() 是 false
+// ——内核认为 WS 这条链路没有可投递的出口，回复只留在网页里。QQ 消息反过来
+// 自带 peer 上下文（user_openid / group_openid），所以 QQ → 网页通、网页 → QQ 不通。
+// 白名单写得再对也改变不了这一点。
+//
+// 这里走内核 CLI 的 `channel send`：它是内核自己的主动投递路径，能过 QQ
+// 开放平台的机器人主动消息配额。收件人格式上游有明确定义——
+// 私聊 user:<user_openid>、群 group:<group_openid>（不是 member_openid）。
+async function handleChatDeliver(req, res) {
+  const session = getSession(req);
+  if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "只支持 POST" });
+  const headers = { authorization: `Bearer ${session.token}` };
+  try {
+    const body = await readJson(req);
+    const text = String(body && body.text || "").trim();
+    if (!text) return sendJson(res, 400, { error: "要投递的内容是空的" });
+    const bin = resolveZcBin();
+    if (!bin) return sendJson(res, 503, { error: "找不到内核程序，无法投递" });
+    const zcHome = process.env.XIAOMAN_ZC_HOME || path.join(XIAOMAN_DATA_ROOT, ".zeroclaw");
+
+    // 收件人：前端指定优先，否则取白名单第一个。
+    // 白名单里可能混着 member_openid（群成员），那种地址当私聊收件人是发不出去的，
+    // 所以带前缀的条目一律按原样用，裸值一律当 user: 处理。
+    let recipient = String(body && body.recipient || "").trim();
+    if (!recipient) {
+      const peers = await readConfigList(QQ_PEERS_PATH, headers);
+      const pick = peers.map((p) => String(p || "").trim()).find(Boolean);
+      if (!pick) {
+        return sendJson(res, 400, {
+          error: "QQ 白名单是空的，先在插件页填一个 openid",
+          hint: "白名单在「插件 → QQ 渠道设置」里填，或用控制台 QQ 白名单那栏加",
+        });
+      }
+      recipient = pick.startsWith("group:") || pick.startsWith("user:") ? pick : `user:${pick}`;
+    } else if (!recipient.startsWith("group:") && !recipient.startsWith("user:")) {
+      recipient = `user:${recipient}`;
+    }
+
+    const channelId = String(body && body.channel || "qq").trim() || "qq";
+    // 用 `--` 结束选项解析，正文放在 `--` 之后。
+    // 不加 `--` 的话，正文以 `-` 开头（模型的列表回复很常见）会被 clap
+    // 当成未知选项直接报错，整条消息发不出去。
+    const result = await runFile(bin, [
+      "--config-dir", zcHome,
+      "channel", "send",
+      "--channel-id", channelId,
+      "--recipient", recipient,
+      "--", text,
+    ], {
+      timeout: 60000,
+      maxBuffer: 1024 * 1024,
+      env: { ...process.env, HOME: process.env.HOME || XIAOMAN_DATA_ROOT },
+    }).catch((error) => {
+      const detail = String(error.stderr || error.message || error).trim().slice(0, 300);
+      throw new Error(`投递失败：${detail}`);
+    });
+    return sendJson(res, 200, {
+      ok: true,
+      recipient,
+      channel: channelId,
+      output: String(result.stdout || "").trim().slice(0, 200),
+    });
+  } catch (error) {
+    return sendJson(res, 500, { error: error.message || "投递失败" });
+  }
+}
+
 async function handleChatPeers(req, res) {
   const session = getSession(req);
   if (!session) return sendJson(res, 401, { error: "请先登录控制台" });
@@ -4224,6 +4296,7 @@ c.commit(); print(cur.rowcount)
   }
   if (url.pathname === "/auth/chat/setting") return handleChatSetting(req, res);
   if (url.pathname === "/auth/chat/peers") return handleChatPeers(req, res);
+  if (url.pathname === "/auth/chat/deliver") return handleChatDeliver(req, res);
   const modelProxy = url.pathname.match(/^\/model-proxy\/([A-Za-z0-9_-]+)\/v1\/chat\/completions\/?$/);
   if (modelProxy && req.method === "POST") {
     return handleResponsesProxy(req, res, modelProxy[1], url.searchParams.get("up") || "");

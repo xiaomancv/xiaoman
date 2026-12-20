@@ -26,6 +26,7 @@ model_provider = "openai.default"
 risk_profile = "agent_complex_agent"
 runtime_profile = "agent_complex_agent"
 skill_bundles = ["agent_complex_agent"]
+delegates = ["simple_agent"]
 
 [agents.complex_agent.identity]
 format = "openclaw"

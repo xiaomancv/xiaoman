@@ -532,9 +532,28 @@ case "$ACTION" in
     # 后台下载：立即返回，真正的下载丢到独立进程，进度写 PROGRESS 文件供前端轮询。
     # 用 setsid 脱离网关进程的 cgroup，避免网关重启把下载一起杀掉。
     # 先清掉旧进度与上一次的半成品，防止残留状态误导前端。
+    # 锁判定必须带新鲜度：setsid 进程被 SIGHUP/断电杀死后进度文件会永远停在
+    # downloading，只看状态会把后续所有重试挡成 409「已有更新正在下载中」，
+    # 热更通道就此堵死（.45 用户实测）。updated_at 超过 10 分钟没动 = 下载已死，
+    # 自动接管重新下载；真在下载时 write_progress 每个文件都会刷新 updated_at，
+    # 10 分钟远大于单个文件的重试周期，不会误判活进程。
     if [ -f "$PROGRESS" ]; then
-      running="$(PROGRESS_FILE="$PROGRESS" node -e 'const fs=require("fs");try{const o=JSON.parse(fs.readFileSync(process.env.PROGRESS_FILE,"utf8"));process.stdout.write(o.status==="downloading"?"1":"0")}catch{process.stdout.write("0")}' 2>/dev/null || echo 0)"
-      [ "$running" = "1" ] && die "已有更新正在下载中"
+      lock_check="$(PROGRESS_FILE="$PROGRESS" node -e '
+        const fs=require("fs");
+        const verdict=()=>{
+          try{
+            const o=JSON.parse(fs.readFileSync(process.env.PROGRESS_FILE,"utf8"));
+            if(o.status!=="downloading") return "free";
+            const age=Date.now()-new Date(o.updated_at||0).getTime();
+            return age>10*60*1000?"stale":"running";
+          }catch{return "free";}
+        };
+        process.stdout.write(verdict());
+      ' 2>/dev/null || echo free)"
+      case "$lock_check" in
+        running) die "已有更新正在下载中（若确认卡死可执行：bash $0 cancel 后重试）" ;;
+        stale)   log "上次下载已停滞超过 10 分钟（进程可能被杀），自动接管重新下载" ;;
+      esac
     fi
     write_progress downloading "准备下载"
     LOGF="$DATA_ROOT/download.log"

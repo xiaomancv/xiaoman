@@ -1866,6 +1866,35 @@ async function handleUpdateApi(req, res, action, url) {
       const progressFile = path.join(process.env.XIAOMAN_DATA_ROOT || "/opt/xiaoman", "download-progress.json");
       let p = { status: "idle", total: 0, done: 0, pct: 0, message: "" };
       try { p = JSON.parse(fs.readFileSync(progressFile, "utf8")); } catch {}
+      // 残留进度自愈：进度写着 downloading 但没有下载进程在跑，说明是死掉的旧任务
+      // （或旧版 check-fast 写的假进度），直接回 idle 让前端/用户能重新点下载，
+      // 而不是轮询一份永不变化的 0%。真实下载有 update.sh _download-bg / download 进程。
+      if (p && p.status === "downloading") {
+        const age = Date.now() - new Date(p.updated_at || 0).getTime();
+        const stale = !(age >= 0) || age > 10 * 60 * 1000;
+        let alive = false;
+        if (!stale) {
+          try {
+            const pidDirs = fs.readdirSync("/proc").filter((n) => /^\d+$/.test(n));
+            for (const pid of pidDirs) {
+              let cmd = "";
+              try {
+                cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ").trim();
+              } catch { continue; }
+              const argv = cmd.split(/\s+/);
+              if (!argv.some((a) => /update\.sh$/.test(a))) continue;
+              // 只有 download / _download-bg 是真正的下载进程；download-async 是
+              // 请求入口（短命），不能算作活进程。
+              if (argv.includes("download") || argv.includes("_download-bg")) { alive = true; break; }
+            }
+          } catch {
+            alive = true; // 读不到 /proc 时保守认为在跑，不退化成误判
+          }
+        }
+        if (!alive) {
+          p = { ...p, status: "idle", message: "上次下载任务已退出", updated_at: p.updated_at || "" };
+        }
+      }
       // 下载完成后一并返回待应用版本，前端据此切到「重启生效」按钮。
       const st = readUpdateState();
       return sendJson(res, 200, { ...p, pending: st.pending || "", state: st.status || "idle" });

@@ -1938,10 +1938,13 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
       let p = null;
       try { p = await api("/auth/update/progress", { timeoutMs: 15000 }); } catch {}
       const age = p && p.updated_at ? Date.now() - new Date(p.updated_at).getTime() : Infinity;
-      if (p && p.status === "downloading" && age > 10 * 60 * 1000) {
+      // 网关已把「无存活下载进程」的残留进度判成 idle，这里把 idle/过期都当死锁处理：
+      // cancel 清锁后重试一次，不让一份残留进度把用户挡在 409 外。
+      const locking = p && p.status === "downloading";
+      if (!locking || age > 10 * 60 * 1000) {
         await api("/auth/update/cancel", { method: "POST" }).catch(() => {});
         r = await api("/auth/update/download", { method: "POST", body: { url } });
-      } else if (p && p.status === "downloading") {
+      } else if (locking) {
         tookOver = true;
         if (setMsg) setMsg("已有下载正在进行，进度见下方。");
       } else {
@@ -1951,6 +1954,7 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
     if (!tookOver && setOutput) setOutput(r.output || "已在后台开始下载");
     // 轮询进度：每 2 秒一次，直到终态（done/error）。不限总时长，慢源想下多久就下多久。
     let idleCount = 0;
+    let restarted = 0;
     for (;;) {
       let p;
       try {
@@ -1979,7 +1983,23 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
       if (p.status === "error") {
         throw new Error(p.message || "下载失败，详情见 download.log");
       }
-      if (p.status === "idle" && ++idleCount > 10) throw new Error("下载任务未启动");
+      // 后台下载进程已退出（网关判定无存活进程时返回 idle）：清掉残留锁再重试一次，
+      // 而不是抛「下载任务未启动」把用户留在原地。
+      if (p.status === "idle" && ++idleCount > 2) {
+        if (restarted < 1) {
+          restarted += 1;
+          idleCount = 0;
+          await api("/auth/update/cancel", { method: "POST" }).catch(() => {});
+          try {
+            const rr = await api("/auth/update/download", { method: "POST", body: { url } });
+            if (setOutput) setOutput((rr && rr.output) || "下载进程已退出，已自动重新开始下载");
+            continue;
+          } catch {
+            throw new Error("下载任务未启动");
+          }
+        }
+        throw new Error("下载任务未启动");
+      }
       if (p.status !== "idle") idleCount = 0;
       await new Promise((resolve) => setTimeout(resolve, 2000));
     }

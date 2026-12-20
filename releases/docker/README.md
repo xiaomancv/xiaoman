@@ -8,7 +8,7 @@
 
 ```bash
 docker load -i xiaoman-docker-<版本>.tar.gz
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
+docker run -d --name xiaoman --restart unless-stopped -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
 ```
 
 打开 `http://<宿主机>:42717` 即可开始配置。镜像内置的内核已带原生 QQ 通道；插件市场安装「QQ 渠道设置」只装扫码界面，扫码后写原生 `[channels.qq.default]` 并自动重启内核。
@@ -28,7 +28,7 @@ docker compose logs -f
 
 ```bash
 docker build -t xiaoman:latest -f Dockerfile .
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data xiaoman:latest
+docker run -d --name xiaoman --restart unless-stopped -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data xiaoman:latest
 ```
 
 arm64 主机直接在本机构建即可（Dockerfile 按 manifest `alts` 或架构感知下载；当前默认 UPDATES_URL 已指向 Gitee）。

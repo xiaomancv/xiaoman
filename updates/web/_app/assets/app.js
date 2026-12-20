@@ -1389,6 +1389,14 @@ const state = {
   // 内核裁剪历史后，之前注在老轮次里的人设块会被一起丢掉，人设随之失效。
   // 收到裁剪信号就把这个会话的人设标记为「已失效」，下一条消息重新注一次。
   personaStale: {},
+  // 网页回复自动投递到 QQ：网页走内核 /ws/chat，这条链路没有可投递的出口
+  // （内核把 WS 入口的通道身份固定成 wss，supports_outbound_send 为 false），
+  // 回复默认只留在网页。每轮回复完成后由前端显式调 /auth/chat/deliver
+  // 走内核 channel send 投递到 QQ，收件人恒为空=网关取 QQ 白名单第一条。
+  // 已投递到 QQ 的那条回复正文。同一条回复只投一次——
+  // 正常路径是 WS done 帧触发，兜底路径是轮询库补抓回复，
+  // 两条路径可能都跑到，指纹比对挡住重复投递（QQ 主动消息配额有限）。
+  lastDeliveredQQ: "",
 };
 
 const app = document.getElementById("app");
@@ -1668,62 +1676,61 @@ async function loginView(message = "", extra = null) {
   }
   const code = pairCodeFromUrl();
   // 服务端给的「下一步怎么做」：提示 + 可复制的命令。
-  const hint = extra && extra.hint ? `<p class="hint-inline">${escapeHtml(extra.hint)}</p>` : "";
+  const hint = extra && extra.hint ? `<div class="login-note">${escapeHtml(extra.hint)}</div>` : "";
   const cmd = extra && extra.command
-    ? `<div class="field"><label for="fix-command">在服务器执行</label>
-        <textarea id="fix-command" class="code-input" rows="2" readonly>${escapeHtml(extra.command)}</textarea>
-        <div class="actions"><button class="btn" id="copy-command">复制命令</button></div></div>`
+    ? `<div class="login-note"><div class="login-note-label">在服务器执行</div>
+        <div class="login-cmd-row"><code>${escapeHtml(extra.command)}</code><button class="btn btn-sm" id="copy-command" type="button">复制</button></div></div>`
     : "";
-  // 首次进入：主路径是安装码（装完终端里打印的 8 位字符，不会过期）。
-  // 内核的一次性配对码 10 分钟就过期、服务没起还取不出来，只作为兜底折叠在下面。
+  // 首次进入分两步引导：① 设密码 ② 填安装码授权。分开展示比一长串表单好填，
+  // 安装码来源（容器日志/裸机终端）按安装方式给出可复制的取码命令，折叠收纳。
   const setupBlock = status.configured ? "" : `
-          <div class="field">
-            <label for="setup-code">安装码</label>
-            <input id="setup-code" class="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
-                   placeholder="安装结束时终端里打印的那 8 位字符">
-            <p class="hint-inline">装小满时终端最后会打印一串安装码，填这里。它不会过期。</p>
-          </div>
-          <details class="setup-details">
-            <summary class="details-toggle">安装码找不到？各情况的取码命令都在这里（可复制）</summary>
-            <div class="field">
-              <label for="pair-code">一次性配对码</label>
-              <input id="pair-code" type="text" autocomplete="off" spellcheck="false"
-                     placeholder="内核的一次性配对码（10 分钟内有效）">
+          <div class="login-steps">
+            <div class="login-step">
+              <div class="login-step-head"><span class="login-step-no">1</span>设置登录密码</div>
+              <input id="login-password" type="password" autocomplete="new-password" placeholder="至少 8 位，之后在任意设备用它登录">
             </div>
-            <p class="hint-inline">按你的安装方式，SSH 到服务器复制对应命令执行。安装码不会过期，配对码 10 分钟有效。</p>
-            ${RECOVER_CMDS.map((r, i) => `
-            <div class="field">
-              <label for="recover-cmd-${i}">${escapeHtml(r.label)}</label>
-              <textarea id="recover-cmd-${i}" class="code-input" rows="2" readonly>${escapeHtml(r.cmd)}</textarea>
-              <div class="actions"><button class="btn" id="copy-recover-${i}">复制命令</button></div>
-            </div>`).join("")}
-          </details>`;
+            <div class="login-step">
+              <div class="login-step-head"><span class="login-step-no">2</span>填安装码授权本机</div>
+              <input id="setup-code" class="setup-code" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false"
+                     placeholder="8 位大写字母数字，不会过期">
+              <details class="login-more">
+                <summary>装在哪里、安装码去哪找</summary>
+                <p class="login-more-hint">安装码在安装结束时打印：裸机看终端，Docker 用 <code>docker logs xiaoman</code> 往后翻。找不到就按下面命令取：</p>
+                ${RECOVER_CMDS.map((r, i) => `
+                <div class="login-cmd-block"><div class="login-note-label">${escapeHtml(r.label)}</div>
+                  <div class="login-cmd-row"><code>${escapeHtml(r.cmd)}</code><button class="btn btn-sm" id="copy-recover-${i}" type="button">复制</button></div></div>`).join("")}
+                <div class="login-cmd-block"><div class="login-note-label">手上有一次性配对码（10 分钟有效）也可以用</div>
+                  <input id="pair-code" type="text" autocomplete="off" spellcheck="false" placeholder="没有就不用管，留空即可">
+                </div>
+              </details>
+            </div>
+          </div>`;
   app.innerHTML = `
     <div class="login-wrap">
       <div class="login-card">
-        <h1>小满控制台</h1>
-        <p>${status.configured ? "输入密码进入，换设备也能用。" : "首次进入：填安装码，设一个密码。"}</p>
+        <div class="login-brand">
+          <span class="login-logo" aria-hidden="true">小</span>
+          <h1>小满控制台</h1>
+        </div>
+        <p class="login-sub">${status.configured ? "输入密码进入，换设备也能用。" : "首次进入，两步完成设置。之后换设备只用密码。"}</p>
         ${message ? `<div class="error">${escapeHtml(message)}</div>` : ""}
         ${hint}
         ${cmd}
+        ${status.configured ? `
         <div class="field">
           <label for="login-password">登录密码</label>
-          <input id="login-password" type="password" autocomplete="current-password" placeholder="${status.configured ? "输入密码" : "至少 8 位，之后在任意设备用" }">
-        </div>
-        ${setupBlock}
+          <input id="login-password" type="password" autocomplete="current-password" placeholder="输入密码">
+        </div>` : setupBlock}
         <button class="btn primary block" id="login-btn">${status.configured ? "进入控制台" : "设置密码并进入"}</button>
-        <p class="hint-inline">
-          ${status.configured ? "密码在远端校验，浏览器不保存 token。" : "首次填安装码设密码，以后换设备只用密码。密码只存在服务端加密文件里。"}
-        </p>
+        <p class="login-foot">${status.configured ? "密码在服务端校验，浏览器不保存明文。" : "密码只存在服务端加密文件里；安装码证明你就在这台服务器上。"}</p>
       </div>
     </div>`;
   const copyBtn = document.getElementById("copy-command");
   if (copyBtn) {
     copyBtn.onclick = async () => {
-      const box = document.getElementById("fix-command");
+      const box = copyBtn.closest(".login-cmd-row").querySelector("code");
       if (!box) return;
-      box.select();
-      try { await navigator.clipboard.writeText(box.value); copyBtn.textContent = "已复制"; }
+      try { await navigator.clipboard.writeText(box.textContent); copyBtn.textContent = "已复制"; }
       catch { copyBtn.textContent = "请手动复制"; }
     };
   }
@@ -1731,10 +1738,9 @@ async function loginView(message = "", extra = null) {
     const btn = document.getElementById(`copy-recover-${i}`);
     if (!btn) return;
     btn.onclick = async () => {
-      const box = document.getElementById(`recover-cmd-${i}`);
+      const box = btn.closest(".login-cmd-row").querySelector("code");
       if (!box) return;
-      box.select();
-      try { await navigator.clipboard.writeText(box.value); btn.textContent = "已复制"; }
+      try { await navigator.clipboard.writeText(box.textContent); btn.textContent = "已复制"; }
       catch { btn.textContent = "请手动复制"; }
     };
   });
@@ -3691,6 +3697,43 @@ function appendMessage(role, content) {
   renderMessages();
 }
 
+// ── 网页回复投递到 QQ ──────────────────────────────────────
+// 网页聊天走内核 /ws/chat，这条链路的通道身份被内核固定成 wss，
+// supports_outbound_send 是 false——内核认为这条链路没有可投递的出口，
+// 所以回复默认只留在网页，QQ 那边收不到。
+// 唯一的出路是显式调内核 CLI 的 channel send，它走渠道自身的出站逻辑。
+// 注意：主动消息（不带 msg_id 的那种）占 QQ 机器人的主动消息配额。
+// 自动投递常开，成功时静默（每轮都弹系统消息太吵），只在失败时提示。
+async function deliverToQQ(text, options = {}) {
+  const content = String(text || "").trim();
+  if (!content) return false;
+  const recipient = String(options.recipient ?? "").trim();
+  try {
+    await api("/auth/chat/deliver", {
+      method: "POST",
+      body: { text: content, recipient, channel: options.channel || "qq" },
+      timeoutMs: 60000,
+    });
+    return true;
+  } catch (error) {
+    appendMessage("system", `回复自动发到 QQ 失败：${error.message}`);
+    return false;
+  }
+}
+
+// 自动投递：只发本轮最后一条 assistant 回复，失败不重试——
+// 主动消息配额有限，重试只会更快撞上限。
+async function autoDeliverToQQ() {
+  const reply = state.messages.filter((m) => m.role === "assistant").at(-1)?.content || "";
+  if (!reply) return;
+  // 指纹比对：正常路径是 WS done 帧，兜底路径是轮询库补抓回复，
+  // 两条路径可能都跑到，同一条回复只投一次。
+  const fingerprint = reply.trim().slice(-200);
+  if (state.lastDeliveredQQ === fingerprint) return;
+  state.lastDeliveredQQ = fingerprint;
+  await deliverToQQ(reply);
+}
+
 async function syncMissedReply() {
   if (!state.sessionId || !state.busy) return;
   // 停在内核审批上时没有回复可补，也不该被当成生成超时。
@@ -3731,6 +3774,8 @@ async function syncMissedReply() {
   state.streamingIndex = null;
   if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
   setBusy(false);
+  // 这条回复是补抓来的（没收到 done 帧），同样自动投一份到 QQ。
+  await autoDeliverToQQ();
 }
 
 function setConnection(connected, text) {
@@ -3846,6 +3891,8 @@ function connectChat(options = {}) {
         }
         state.statsSessionId = state.sessionId;
         saveTurnStats(state.sessionId);
+        // 回复生成完自动投递一份到 QQ（投递逻辑挂在回合结束的 done 帧上）。
+        autoDeliverToQQ();
       }
       if (state.turnTimer) { clearInterval(state.turnTimer); state.turnTimer = null; }
       if (state.syncTimer) { clearInterval(state.syncTimer); state.syncTimer = null; }

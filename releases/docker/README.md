@@ -46,7 +46,7 @@ arm64 主机直接在本机构建即可（Dockerfile 按 manifest `alts` 或架�
 | `AUTH_GATEWAY_PORT` | 42717 | 网关端口 |
 | `MAGPIE_PORT` | 4430 | magpie 端口 |
 | `XIAOMAN_BIND_HOST` | 0.0.0.0 | 监听地址 |
-| `MAGPIE_WEB_KEY` | 空 | 留空自动生成；需固定填 16+ 位 |
+| `MAGPIE_WEB_KEY` | 空 | 留空时首次启动生成并持久化到数据卷 `.env`，之后重启/重建容器复用同一个；需自己指定时填 16+ 位 |
 
 ## 双源构建
 

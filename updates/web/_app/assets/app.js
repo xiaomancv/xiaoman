@@ -1926,21 +1926,29 @@ async function runUpdateDownload(button, setMsg, setOutput, after) {
     const preset = (sources.find((s) => s.id === current) || {}).url || "";
     const url = (custom && custom.value.trim()) || preset;
     let r;
+    let tookOver = false;
     try {
       r = await api("/auth/update/download", { method: "POST", body: { url } });
     } catch (e) {
-      // 409 = 脚本认为「已有更新正在下载中」。旧版进度文件被杀死的下载占住时
-      // 会永远 409，直接重试只会重复报错。先查进度的新鲜度：updated_at 超过
-      // 10 分钟没动就是死锁，网关侧 cancel 清锁后再试一次；还 409 才是真并发。
+      // 409 = 已有下载占着锁。查进度分两种情况：updated_at 超过 10 分钟没动
+      // 是死锁，网关侧 cancel 清锁后重试一次；还新鲜说明后台真在下——不报错，
+      // 直接接管下面的进度轮询。之前这里一律抛 409 显示成「下载失败」，用户
+      // 以为坏了，其实下载一直在跑（.48 实测根因之一）。
       if (!String(e.message || "").includes("409")) throw e;
       let p = null;
       try { p = await api("/auth/update/progress", { timeoutMs: 15000 }); } catch {}
       const age = p && p.updated_at ? Date.now() - new Date(p.updated_at).getTime() : Infinity;
-      if (!p || p.status !== "downloading" || age <= 10 * 60 * 1000) throw e;
-      await api("/auth/update/cancel", { method: "POST" }).catch(() => {});
-      r = await api("/auth/update/download", { method: "POST", body: { url } });
+      if (p && p.status === "downloading" && age > 10 * 60 * 1000) {
+        await api("/auth/update/cancel", { method: "POST" }).catch(() => {});
+        r = await api("/auth/update/download", { method: "POST", body: { url } });
+      } else if (p && p.status === "downloading") {
+        tookOver = true;
+        if (setMsg) setMsg("已有下载正在进行，进度见下方。");
+      } else {
+        throw e;
+      }
     }
-    if (setOutput) setOutput(r.output || "已在后台开始下载");
+    if (!tookOver && setOutput) setOutput(r.output || "已在后台开始下载");
     // 轮询进度：每 2 秒一次，直到终态（done/error）。不限总时长，慢源想下多久就下多久。
     let idleCount = 0;
     for (;;) {

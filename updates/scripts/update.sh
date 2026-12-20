@@ -611,6 +611,33 @@ case "$ACTION" in
     [ -d "$STAGE" ] || die "没有待应用的新版，请先下载"
     NEW_VER="$(cat "$STAGE/VERSION" 2>/dev/null || echo unknown)"
     BACKUP="$(cat "$STAGE/.backup-path" 2>/dev/null || true)"
+    # 容器模式不能走 stop→copy→start：网关一死 PID1(entrypoint) 的 wait -n 返回、
+    # 整个容器退出，apply 自己会被连带杀掉，永远走不到写状态——网页横幅永远停在
+    # 「已下载未生效」，且 stop 发生在拷贝前，文件也换不上。
+    # 顺序必须是：先删后拷铺文件（运行中二进制 unlink 后不再报 Text file busy）
+    # → 状态收尾 → 最后才杀网关让容器退出，靠 docker restart 策略拉起新版。
+    if [ -f /.dockerenv ] || [ "${XIAOMAN_CONTAINER:-}" = "1" ]; then
+      log "容器模式：铺放新版 $OLD_VER -> $NEW_VER"
+      (cd "$STAGE" && find . -type f ! -name '.backup-path' -print0) | while IFS= read -r -d '' rel; do
+        rel="${rel#./}"
+        mkdir -p "$APP_DIR/$(dirname "$rel")"
+        rm -f "$APP_DIR/$rel"
+        cp -f "$STAGE/$rel" "$APP_DIR/$rel"
+      done
+      if [ -f "$STAGE/scripts/stream_proxy.py" ]; then
+        cp -f "$STAGE/scripts/stream_proxy.py" "$DATA_ROOT/stream_proxy.py"
+        chmod 755 "$DATA_ROOT/stream_proxy.py"
+      fi
+      rm -rf "$STAGE"
+      write_state idle "" "已更新到 $NEW_VER" "$NEW_VER"
+      log "新版文件已就绪，重启容器加载新版"
+      # 杀网关触发容器退出；有 restart 策略会自动拉起（README 安装命令带 --restart）
+      for pid in /proc/[0-9]*; do
+        [ -r "$pid/cmdline" ] || continue
+        _proc_matches "${pid#/proc/}" "auth-gateway.js" && kill "${pid#/proc/}" 2>/dev/null || true
+      done
+      exit 0
+    fi
     log "应用新版 $OLD_VER -> $NEW_VER"
     stop_service
     # 只覆盖暂存里的程序文件，不碰 config/.env/data

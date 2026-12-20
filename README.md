@@ -33,7 +33,7 @@
 
 ```bash
 docker load -i xiaoman-docker-<版本>.tar.gz
-docker run -d --name xiaoman -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
+docker run -d --name xiaoman --restart unless-stopped -p 42717:42717 -v xiaoman-data:/opt/xiaoman-data ghcr.io/xiaomancv/xiaoman:<版本>
 ```
 
 也可自行从源码构建，详见 [releases/docker/README.md](releases/docker/README.md)。
